@@ -52,6 +52,7 @@ window.StudioEditors = (() => {
 
     function orderedRowControls(body, {count, move, remove, disabled = false, canRemove = true, tips = {}}) {
         let draggedRow, markedRow;
+        const positions = new WeakMap();
         function clearDropMarker() {
             markedRow?.removeAttribute("data-drop-edge");
             markedRow = null;
@@ -67,8 +68,8 @@ window.StudioEditors = (() => {
             if (!row?.classList.contains("build-order-row")) return null;
             const bounds = row.getBoundingClientRect();
             const after = event.clientY >= bounds.top + bounds.height / 2;
-            const source = Array.prototype.indexOf.call(body.children, draggedRow);
-            const boundary = Array.prototype.indexOf.call(body.children, row) + Number(after);
+            const source = positions.get(draggedRow);
+            const boundary = positions.get(row) + Number(after);
             const destination = boundary > source ? boundary - 1 : boundary;
             return {row, after, source, destination};
         }
@@ -97,6 +98,7 @@ window.StudioEditors = (() => {
         });
 
         return (row, index, label) => {
+            positions.set(row, index);
             row.classList.add("build-order-row");
             const controls = document.createElement("div");
             controls.className = "build-order-controls";

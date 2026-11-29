@@ -1187,7 +1187,8 @@ function production(target, selected) {
         tr.append(td); body.append(tr);
     });
     weightColumns.forEach(refreshShares);
-    wrap.append(table); panel.append(wrap);
+    wrap.append(table);
+    panel.append(gridTable(table, wrap, "production preferences", {isData: row => !row.querySelector("th[scope=row]")}).shell);
     appendRemainingScores();
     const factoryEntry = catalogUnit(state.factory);
     if (state.catalog && !factoryEntry) panel.append(notice("This factory was not found in the catalog; its build options are unknown.", true));
@@ -1238,9 +1239,8 @@ function responseView(panel, file, root) {
         vs.children.length !== ratio.children.length || vs.children.length !== importance.children.length) {
         panel.append(notice("Response lists are missing or misaligned. Inspect them in All files.", true)); return true;
     }
-    const table = element("table"), row = element("tr");
+    const table = element("table"), row = table.createTHead().insertRow(), body = table.createTBody();
     for (const name of ["Enemy role", "Investment ratio", "Response importance", ""]) row.append(element("th", "", name));
-    table.append(row);
     vs.children.forEach((entry, i) => {
         const tr = element("tr");
         for (const node of [entry.node, ratio.children[i].node, importance.children[i].node]) {
@@ -1258,9 +1258,11 @@ function responseView(panel, file, root) {
             } catch (error) { message(errorText(error), true); }
         }, "action", "Delete this enemy-role response and its ratio and importance together. The AI can still respond through other rules."));
         tr.append(remove);
-        table.append(tr);
+        body.append(tr);
     });
-    const wrap = element("div", "table-wrap"); wrap.append(table); panel.append(wrap);
+    const wrap = element("div", "table-wrap");
+    wrap.append(table);
+    panel.append(gridTable(table, wrap, "response rules").shell);
     const add = element("div", "row");
     const [roleLabel, roleInput] = textInput("Enemy role", "", "e.g. air");
     const [ratioLabel, ratioInput] = textInput("Investment ratio", "1");
@@ -1703,9 +1705,14 @@ function clusterDefenseView(panel, file, root) {
 
         actions.append(rowControls(row, index, `defense at position ${index + 1}`));
         row.append(actions, order, slot);
+        const names = [...(choices.get(node.value)?.values() || [])].join(" ");
+        gridData(row, {1: index + 1, 2: node.value});
+        row.dataset.gridSearch = `${index + 1} Slot ${node.value} ${names}`;
         body.append(row);
     }
-    if (sequence.children.length) panel.append(wrap);
+    if (sequence.children.length) panel.append(gridTable(table, wrap, "cluster defense order", {
+        actions: [0], searchText: row => row.dataset.gridSearch,
+    }).shell);
     else panel.append(element("p", "muted", "This order is empty."));
     if (choices.size) {
         let slot = null;
@@ -2758,10 +2765,12 @@ function renderLiveGames(container, games) {
         }
         table.createTBody();
         wrap.append(table);
-        container.append(element("h3", "", "Games in progress"), wrap);
+        container.liveGrid = gridTable(table, wrap, "games in progress", {rows: () => container.liveRows || []});
+        container.append(element("h3", "", "Games in progress"), container.liveGrid.shell);
     }
     const body = container.querySelector("tbody");
     body.replaceChildren();
+    container.liveRows = [];
     for (const game of games) {
         const row = body.insertRow();
         const title = element("th", "live-game-title", "Game ");
@@ -2787,7 +2796,10 @@ function renderLiveGames(container, games) {
         wall.append(element("span", "game-number", trackerClock(game.elapsed_seconds)), " wall");
         time.append(meter, wall);
         row.append(title, matchup, balance, time);
+        gridData(row, {0: game.index, 2: gridCombined(totals, "resources"), 3: elapsed});
+        container.liveRows.push(row);
     }
+    container.liveGrid.update();
 }
 
 function renderLiveTests(container, snapshot) {
@@ -2850,11 +2862,12 @@ function trackedGameDetails(body, game) {
                 }
                 row.append(cell);
             }
+            gridData(row, {1: first, 2: second});
             tbody.append(row);
         }
         table.append(thead, tbody);
         wrap.append(table);
-        body.append(wrap);
+        body.append(gridTable(table, wrap, "team totals").shell);
     } else {
         body.append(element("p", "muted", "Match statistics unavailable for this game."));
     }
@@ -2926,8 +2939,15 @@ function renderMatchTracker(container, snapshot) {
         const filter = dropdown("Show games", [["all", "All games"], ["pending", "Active and queued"],
             ["finished", "Finished"]], "all", () => renderMatchTracker(section.parentNode, state.match.snapshot));
         toolbar.append(element("h3", "", "Test runs"), filter);
-        section.append(toolbar, wrap);
-        matchTracker = {id: snapshot.id, section, tbody, rows: new Map(), filter: filter.querySelector("select")};
+        const rows = new Map();
+        const grid = gridTable(table, wrap, "test runs", {
+            rows: () => [...rows.values()].map(entry => entry.row),
+            eligible: row => row.matchesRunFilter,
+            follows: row => row.detailRow,
+            actions: [6],
+        });
+        section.append(toolbar, grid.shell);
+        matchTracker = {id: snapshot.id, section, tbody, rows, grid, filter: filter.querySelector("select")};
     }
     const {section, tbody, rows, filter} = matchTracker;
     if (section.parentNode !== container) container.replaceChildren(section);
@@ -2979,13 +2999,14 @@ function renderMatchTracker(container, snapshot) {
             detailCell.id = `match-tracker-game-${index}`;
             detailRow.append(detailCell);
             row.append(title, pid, statusCell, elapsed, profiles, winner, control);
+            row.detailRow = detailRow;
             tbody.append(row, detailRow);
             rows.set(index, {row, pid, status, elapsed, winner, control, cancel, detailRow, detailCell, detailed: false});
         }
         const row = rows.get(index);
         const pending = game.state === "queued" || trackedGameActive.has(game.state);
-        row.row.hidden = filter.value === "pending" ? !pending : filter.value === "finished" && pending;
-        row.detailRow.classList.toggle("match-tracker-filtered", row.row.hidden);
+        row.row.matchesRunFilter = filter.value === "pending" ? pending : filter.value !== "finished" || !pending;
+        gridData(row.row, {0: index, 1: game.pid, 3: game.elapsed_seconds});
         const statusLabel = trackedGameStatuses[game.state] || game.state;
         if (row.status.textContent !== statusLabel) {
             row.status.textContent = statusLabel;
@@ -3028,6 +3049,7 @@ function renderMatchTracker(container, snapshot) {
             }
         }
     }
+    matchTracker.grid.update();
 }
 
 function matchLogButton(runId, label = "View logs") {
@@ -3078,11 +3100,11 @@ function renderMatchHistory(container) {
         container.replaceChildren(element("p", "muted", "No recorded matches or benchmark series match the current filters."));
         return;
     }
-    const wrap = element("div", "table-wrap"), table = element("table"), head = element("tr");
+    const wrap = element("div", "table-wrap"), table = element("table");
+    const head = table.createTHead().insertRow(), body = table.createTBody();
     for (const label of ["When", "Run", "Map(s)", "Matchup", "Outcome", "Duration", "Checkpoint & Sync", "Logs"]) {
         head.append(element("th", "", label));
     }
-    table.append(head);
     for (const entry of entries) {
         const tr = element("tr");
         const when = entry.timestamp ? entry.timestamp.replace("T", " ").replace("+00:00", " UTC") : "—";
@@ -3134,10 +3156,11 @@ function renderMatchHistory(container) {
             element("td", "", typeof entry.elapsed_seconds === "number" ? `${entry.elapsed_seconds.toFixed(1)}s` : "—"),
             syncCell, logs
         );
-        table.append(tr);
+        gridData(tr, {0: entry.timestamp || null, 5: entry.elapsed_seconds});
+        body.append(tr);
     }
     wrap.append(table);
-    container.replaceChildren(wrap);
+    container.replaceChildren(gridTable(table, wrap, "match history", {actions: [7]}).shell);
 }
 function historyPagination(id, offset, nextOffset, load) {
     const row = element("div", "row");
@@ -4050,7 +4073,7 @@ function comparisonChanges(file, headings) {
         }
         body.append(row);
     }
-    return wrap;
+    return gridTable(table, wrap, `changes in ${file.path}`).shell;
 }
 function comparisonLines(file) {
     const diff = window.StudioEditors.lineDiff(file.left, file.right);
@@ -4075,7 +4098,10 @@ function comparisonLines(file) {
         }
         body.append(row);
     }
-    return view;
+    return gridTable(table, view, `line differences in ${file.path}`, {
+        isData: row => !row.classList.contains("comparison-hunk"),
+        hideSeparators: true,
+    }).shell;
 }
 function compareProfiles() {
     const activeProject = selectedProject();

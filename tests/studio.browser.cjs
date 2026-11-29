@@ -555,6 +555,32 @@ test("live progress retains focus on the experiment cancel control", async t => 
     await page.getByText(/650 metal.*1,700 energy/).waitFor();
 });
 
+test("live game results enable row controls at four games and retain them across updates", async t => {
+    const {fixture, page} = await workshop(t);
+    const games = Array.from({length: 5}, (_, index) => ({index: index + 1,
+        map: index % 2 ? "Second Map" : "Fixture Map", outcome: "timeout", simulated_seconds: 60 - index}));
+    fixture.snapshot = {id: "experiment-fixture", state: "running", operation: "experiment",
+        active_games: 1, parallel_games: 1, experiment: {mode: "tournament", id: "experiment-fixture",
+            minutes: 1, completed_games: 3, scheduled_games: 6, games: games.slice(0, 3)}};
+    await nav(page, "Tournaments & sweeps").press("Enter");
+    await page.getByText("Game results (3)", {exact: true}).waitFor();
+    const results = page.locator('details[data-section="games"]');
+    const filter = results.getByRole("searchbox", {name: "Filter game results"});
+    await filter.waitFor({state: "hidden"});
+    fixture.snapshot.experiment.completed_games = 4;
+    fixture.snapshot.experiment.games.push(games[3]);
+    await filter.fill("Second Map");
+    const sort = results.getByRole("button", {name: "Sort by Game time", exact: true});
+    await sort.click();
+    assert.equal(await results.locator("tbody tr:visible td:first-child").first().textContent(), "4");
+    await page.getByRole("button", {name: "Cancel experiment"}).focus();
+    fixture.snapshot.experiment.completed_games = 5;
+    fixture.snapshot.experiment.games.push(games[4]);
+    await page.getByText("Game results (5)", {exact: true}).waitFor();
+    assert.equal(await filter.inputValue(), "Second Map");
+    assert.deepEqual(await results.locator("tbody tr:visible td:first-child").allTextContents(), ["4", "2"]);
+});
+
 test("deleting a selected result keeps the other result until delete all is confirmed", async t => {
     const {page, requests} = await workshop(t, {savedExperiments: [
         {id: "first", started_at: "2026-09-25"}, {id: "second", started_at: "2026-09-24"},
@@ -600,17 +626,35 @@ test("managed installation removal targets the selected engine for a deleted pro
     });
 });
 
-test("storage cleanup selects unprotected runs and refreshes usage", async t => {
-    const {page, requests} = await workshop(t);
+test("storage sorting and filtering keep cleanup protection attached to the correct run", async t => {
+    const {fixture, page, requests} = await workshop(t);
+    fixture.runs = [
+        {id: "match-recorded", bytes: 100, has_replay: true, protected: true},
+        {id: "match-expired", bytes: 200, protected: false},
+        {id: "match-pinned", bytes: 50, pinned: true, protected: true},
+        {id: "match-old", bytes: 300, protected: false},
+    ];
     await nav(page, "Test match").press("Enter");
     await page.getByRole("button", {name: "Artifact storage"}).press("Enter");
     const recorded = page.getByRole("checkbox", {name: "Select match-recorded for cleanup"});
     const expired = page.getByRole("checkbox", {name: "Select match-expired for cleanup"});
     assert.equal(await recorded.isDisabled(), true);
+    await page.getByRole("button", {name: "Sort by Size", exact: true}).click();
+    const table = page.getByRole("table", {name: "artifact storage"});
+    assert.equal(await table.locator("tbody th").first().textContent(), "match-pinned");
+    assert.equal(await recorded.isDisabled(), true);
+    const filter = page.getByRole("searchbox", {name: "Filter artifact storage"});
+    await filter.fill("expired");
+    await expired.check();
+    await filter.fill("recorded");
+    const remove = page.getByRole("button", {name: "Delete selected artifacts"});
+    assert.equal(await remove.isDisabled(), true);
+    await filter.fill("expired");
+    assert.equal(await expired.isChecked(), false);
     await expired.check();
     page.once("dialog", dialog => dialog.accept());
-    await page.getByRole("button", {name: "Delete selected artifacts"}).press("Enter");
-    await page.getByRole("status").filter({hasText: /1 run.*100 B/}).waitFor();
+    await remove.press("Enter");
+    await page.getByRole("status").filter({hasText: /3 runs.*450 B/}).waitFor();
     assert.deepEqual(requests.find(request => request.pathname === "/api/storage")?.data,
         {action: "cleanup", ids: ["match-expired"]});
 });
@@ -898,6 +942,16 @@ test("the saved leaderboard groups matchup headings and fits the available width
     const wrap = history.getByRole("region", {name: "AI + faction vs. AI + faction", exact: true});
     const fits = region => region.evaluate(node => node.scrollWidth === node.clientWidth);
     assert.ok(await fits(wrap));
+
+    const matrixSort = history.getByRole("combobox", {name: "Sort AI + faction vs. AI + faction rows by"});
+    await matrixSort.selectOption({label: "Win rate vs. Fixture AI · hard · Cortex"});
+    assert.deepEqual(await pairings.locator("tbody tr").first().locator("th").allTextContents(), ["Other AI", "easy", "Cortex"]);
+    const matrixFilter = history.getByRole("searchbox", {name: "Filter AI + faction vs. AI + faction rows"});
+    await matrixFilter.fill("hard");
+    assert.equal(await pairings.locator("tbody tr").count(), 3);
+    await matrixFilter.fill("");
+    await matrixSort.selectOption({label: "Name"});
+    await history.getByRole("combobox", {name: "Sort direction for AI + faction vs. AI + faction rows"}).selectOption("asc");
 
     await page.setViewportSize({width: 375, height: 800});
     const columns = history.getByRole("combobox", {name: "Opponent columns for AI + faction vs. AI + faction"});

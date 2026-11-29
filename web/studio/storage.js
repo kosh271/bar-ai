@@ -18,10 +18,24 @@ function artifactStoragePanel() {
     usage.setAttribute("role", "status");
     feedback.setAttribute("role", "status");
     const table = experimentTable(["Select", "Run", "Size", "Protection", "Pin"]);
-    const tableWrap = experimentTableWrap(table);
     const rows = table.tBodies[0], actions = element("div", "row");
     const selection = new Set();
+    let records = [];
     let offset = 0, nextOffset = null, busy = false, data;
+    const wrap = element("div", "table-wrap");
+    wrap.append(table);
+    table.setAttribute("aria-label", "artifact storage");
+    const grid = gridTable(table, wrap, "artifact storage", {
+        rows: () => records.map(({row}) => row),
+        actions: [0, 4],
+        onHide(row) {
+            const input = row.cells[0].querySelector("input");
+            if (!input.checked) return;
+            input.checked = false;
+            selection.delete(row.cells[1].textContent);
+            updateControls();
+        },
+    });
     const updateControls = () => {
         remove.disabled = busy || !selection.size;
         previous.disabled = busy || offset === 0;
@@ -37,8 +51,8 @@ function artifactStoragePanel() {
         selection.clear();
         const plural = result.total_runs === 1 ? "run" : "runs";
         usage.textContent = `${result.total_runs} ${plural} · ${formatStorageBytes(result.total_bytes)} · ${result.protected_runs} protected`;
-        tableWrap.hidden = !result.runs.length;
-        rows.replaceChildren(...result.runs.map(run => {
+        grid.shell.hidden = !result.runs.length;
+        records = result.runs.map(run => {
             const row = element("tr");
             const selectCell = element("td"), input = element("input");
             input.type = "checkbox";
@@ -63,8 +77,11 @@ function artifactStoragePanel() {
             row.append(selectCell, element("th", "", run.id), element("td", "", formatStorageBytes(run.bytes)),
                 element("td", "", protections.join(", ") || (run.protected ? "Protected" : "—")), pinCell);
             row.cells[1].scope = "row";
-            return row;
-        }));
+            gridData(row, {2: run.bytes});
+            return {row, input, run};
+        });
+        rows.replaceChildren(...records.map(({row}) => row));
+        grid.update();
     }
     async function operate(action, restoreFocus = null) {
         if (busy) return;
@@ -76,9 +93,7 @@ function artifactStoragePanel() {
         finally {
             busy = false;
             updateControls();
-            for (const [index, input] of Array.from(rows.querySelectorAll('input[type="checkbox"]')).entries()) {
-                input.disabled = data.runs[index].protected;
-            }
+            for (const {input, run} of records) input.disabled = run.protected;
             restoreFocus?.()?.focus();
         }
     }
@@ -99,8 +114,8 @@ function artifactStoragePanel() {
         () => next.disabled ? previous : next));
     actions.append(remove, refresh, previous, next);
     details.append(summary, element("p", "muted", "Pin runs you want to keep. Replays are protected automatically. Cleanup is available when the current operation finishes."),
-        usage, tableWrap, actions, feedback);
-    tableWrap.hidden = true;
+        usage, grid.shell, actions, feedback);
+    grid.shell.hidden = true;
     details.addEventListener("toggle", () => { if (details.open && !data) operate(load); });
     updateControls();
     return details;

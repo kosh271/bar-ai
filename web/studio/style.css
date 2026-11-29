@@ -66,7 +66,6 @@
 .match-start-options legend { padding: 0 5px; }
 .match-start-options .row > label { min-width: 105px; }
 .match-start-options p { margin-top: 8px; }
-.match-tracker-filtered { display: none; }
 .match-tracker .table-wrap { border: 1px solid var(--line); border-radius: 8px; }
 .match-tracker-table { min-width: 710px; }
 .match-tracker-table > thead { background: #141d27; }
@@ -129,6 +128,34 @@
 .artifact-fingerprints dt{font-weight:600}
 .artifact-fingerprints dd{margin:0 0 8px;overflow-wrap:anywhere;font-family:monospace}
 .experiment-form > * + * { margin-top: 12px; }
+.data-grid-toolbar {
+    display: flex;
+    align-items: end;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    padding: 8px;
+    font-size: 12px;
+}
+.data-grid-toolbar[hidden], tr.data-grid-filtered, .data-grid tr[hidden] { display: none; }
+.data-grid-filter { display: grid; gap: 4px; min-width: 0; max-width: 100%; color: var(--muted); }
+.data-grid-filter :is(input[type=search], select) { width: min(18rem, 100%); padding: 5px 8px; }
+.data-grid-count { align-self: center; }
+button.data-grid-sort, .panel button.data-grid-sort {
+    display: inline-flex;
+    gap: 4px;
+    align-items: baseline;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    letter-spacing: inherit;
+    text-align: inherit;
+    text-transform: inherit;
+    cursor: pointer;
+}
+.data-grid-sort-mark { color: var(--muted); }
+[aria-sort] .data-grid-sort-mark { color: var(--orange); }
 .experiment-budget-fields { row-gap: 0; }
 .experiment-budget-fields > label { min-width: 0; }
 .experiment-replay-toggle {

@@ -761,12 +761,12 @@ function experimentMatrixSpans(entries, prefix) {
 function experimentMatrixTable(records, rows, columns, prefix) {
     const table = element("table", "experiment-matrix");
     table.setAttribute("aria-labelledby", `${prefix}-title`);
-    const depth = rows[0].path.length;
+    const depth = columns[0].path.length;
     const rowCols = element("colgroup", "matrix-row-labels");
     rowCols.span = depth;
     table.append(rowCols);
 
-    const left = experimentMatrixSpans(rows, `${prefix}-row`);
+    const left = rows.length ? experimentMatrixSpans(rows, `${prefix}-row`) : {paths: []};
     const top = experimentMatrixSpans(columns, `${prefix}-col`);
     function header(heading, level, axis) {
         const cell = element("th", `matrix-heading-level-${level + 1}`, heading.label);
@@ -818,7 +818,7 @@ function experimentMatrixTable(records, rows, columns, prefix) {
     return table;
 }
 
-function experimentMatrixView({title, headings, records}, firstOpponent) {
+function experimentMatrixView({title, headings, records}, firstOpponent, state) {
     const view = element("div", "experiment-matrix-view");
     view.dataset.matrix = title;
     const rows = [...headings].map(([key, path]) => ({key, path})).sort((a, b) => {
@@ -848,10 +848,61 @@ function experimentMatrixView({title, headings, records}, firstOpponent) {
 
     let capacity = 0;
     let pages = [];
+    let pageIndex = 0;
+    let filter;
+    if (rows.length > 3) {
+        filter = gridFilter(`${title} rows`, state, () => showPage(pageIndex));
+        const sort = element("label", "data-grid-filter", "Sort rows by");
+        const sortColumn = element("select");
+        sortColumn.setAttribute("aria-label", `Sort ${title} rows by`);
+        for (const [key, label] of [["", "Name"], ...rows.map(({key, path}) =>
+            [key, `Win rate vs. ${path.map(heading => heading.label).filter(Boolean).join(" · ")}`])]) {
+            const option = element("option", "", label);
+            option.value = key;
+            sortColumn.append(option);
+        }
+        sortColumn.value = headings.has(state.opponent) ? state.opponent : "";
+        const direction = element("label", "data-grid-filter", "Direction");
+        const order = element("select");
+        order.setAttribute("aria-label", `Sort direction for ${title} rows`);
+        for (const [value, label] of [["asc", "Ascending"], ["desc", "Descending"]]) {
+            const option = element("option", "", label);
+            option.value = value;
+            order.append(option);
+        }
+        order.value = state.descending ? "desc" : "asc";
+        sortColumn.addEventListener("change", () => {
+            state.opponent = sortColumn.value;
+            state.descending = Boolean(state.opponent);
+            order.value = state.descending ? "desc" : "asc";
+            showPage(pageIndex);
+        });
+        order.addEventListener("change", () => {
+            state.descending = order.value === "desc";
+            showPage(pageIndex);
+        });
+        sort.append(sortColumn);
+        direction.append(order);
+        filter.toolbar.insertBefore(sort, filter.toolbar.lastChild);
+        filter.toolbar.insertBefore(direction, filter.toolbar.lastChild);
+        view.insertBefore(filter.toolbar, wrap);
+    }
     function showPage(page) {
+        if (!pages.length) return;
+        pageIndex = page;
         const columns = pages[page];
+        const visible = filter && state.query ? rows.filter(({path}) =>
+            gridMatches(path.map(heading => heading.label).join(" "), state.query)) : [...rows];
+        if (filter && headings.has(state.opponent)) {
+            const rate = row => {
+                const stats = records.get(JSON.stringify([row.key, state.opponent]));
+                return stats && row.key !== state.opponent ? stats.wins / stats.games : null;
+            };
+            visible.sort((a, b) => gridCompare(rate(a), rate(b), state.descending));
+        } else if (filter && state.descending) visible.reverse();
+        filter?.showCount(visible.length, rows.length);
         view.dataset.firstOpponent = columns[0].key;
-        wrap.replaceChildren(experimentMatrixTable(records, rows, columns, prefix));
+        wrap.replaceChildren(experimentMatrixTable(records, visible, columns, prefix));
         select.value = String(page);
     }
     select.addEventListener("change", () => showPage(Number(select.value)));
@@ -900,7 +951,12 @@ function experimentMatrixView({title, headings, records}, firstOpponent) {
     return view;
 }
 
-function experimentMatchupMatrices(experiment, openSections, opponentColumns) {
+function experimentGridState(grids, name) {
+    if (!grids.has(name)) grids.set(name, {});
+    return grids.get(name);
+}
+
+function experimentMatchupMatrices(experiment, openSections, opponentColumns, grids) {
     const details = element("details", "experiment-matchups");
     details.dataset.section = "matchups";
     details.open = openSections?.has("matchups") ?? true;
@@ -910,7 +966,7 @@ function experimentMatchupMatrices(experiment, openSections, opponentColumns) {
     details.append(element("summary", "", "Matchup matrices"), legend);
     for (const [index, matrix] of experimentComparisons(experiment).entries()) {
         if (matrix.headings.size) {
-            details.append(experimentMatrixView(matrix, opponentColumns?.get(matrix.title)));
+            details.append(experimentMatrixView(matrix, opponentColumns?.get(matrix.title), experimentGridState(grids, matrix.title)));
         } else {
             details.append(element("h4", "", matrix.title), element("p", "muted",
                 index === 0 ? "No recorded AI profiles." : "No recorded factions."));
@@ -919,7 +975,7 @@ function experimentMatchupMatrices(experiment, openSections, opponentColumns) {
     return details;
 }
 
-function experimentResults(experiment, openSections = null, opponentColumns = null) {
+function experimentResults(experiment, openSections = null, opponentColumns = null, grids = new Map()) {
     const box = element("div");
     if (!experiment) return box;
     if (experiment.start_options) box.append(element("p", "muted", startingConditionsText(experiment.start_options)));
@@ -956,7 +1012,7 @@ function experimentResults(experiment, openSections = null, opponentColumns = nu
                     row.append(element("td", "", String(value)));
                 }
             }
-            details.append(experimentTableWrap(table));
+            details.append(experimentTableWrap(table, "scheduled games", grids));
         }
         details.addEventListener("toggle", renderSchedule);
         renderSchedule();
@@ -1000,9 +1056,10 @@ function experimentResults(experiment, openSections = null, opponentColumns = nu
                 row.engine_errors, row.error_free_games, row.failures, row.timeouts, ...pairedValues]) {
                 tr.append(element("td", "", String(value ?? "—")));
             }
+            gridData(tr, {4: row.win_rate, 5: row.average_duration_seconds, 12: row.paired_win_rate});
             table.tBodies[0].append(tr);
         }
-        box.append(element("h3", "", "Leaderboard"), experimentTableWrap(table));
+        box.append(element("h3", "", "Leaderboard"), experimentTableWrap(table, "leaderboard", grids));
         const winner = finalists.find(row => row.id === experiment.best_candidate_id && row.promotable);
         if (experiment.promotable && winner) box.append(button(
             `Promote ${winner.label} to a profile`, () => experimentPromotion(experiment, winner), "action",
@@ -1011,10 +1068,11 @@ function experimentResults(experiment, openSections = null, opponentColumns = nu
     }
     const games = experiment.games || [];
     if (games.length) {
-        box.append(experimentMatchupMatrices(experiment, openSections, opponentColumns));
+        box.append(experimentMatchupMatrices(experiment, openSections, opponentColumns, grids));
         const table = experimentTable(["Game", "Map", "Matchup", "Resources", "Damage dealt", "Game time", "Script errors", "Logs"]);
         table.classList.add("experiment-game-results");
-        table.tHead.rows[0].cells[3].title = "Metal produced + energy produced / 60";
+        table.tHead.rows[0].cells[3].title = "Metal produced + energy produced / 60. Sorting uses both sides combined.";
+        table.tHead.rows[0].cells[4].title = "Sorting uses both sides' damage combined.";
         const labels = new Map(finalists.map(row => [row.id, row.label]));
         for (const game of games) {
             const tr = element("tr"), logs = element("td");
@@ -1042,12 +1100,17 @@ function experimentResults(experiment, openSections = null, opponentColumns = nu
             if (phase) time.append(element("div", "muted", phase));
             tr.append(element("td", "", String(game.index)), element("td", "", game.map),
                 matchup, ...stats, time, element("td", "", String(scriptErrors)), logs);
+            const outcome = {side1: "Side 1 won", side2: "Side 2 won", draw: "Draw", timeout: "Timeout"}[game.outcome];
+            gridData(tr, {
+                0: game.index, 3: gridCombined(game.side_totals, "resources"), 4: gridCombined(game.side_totals, "damage"),
+                5: game.simulated_seconds, 6: game.script_errors ?? 0,
+            }, outcome || game.outcome);
             table.tBodies[0].append(tr);
         }
         const details = element("details", "experiment-results-details");
         details.dataset.section = "games";
         details.open = openSections?.has("games") ?? true;
-        details.append(element("summary", "", `Game results (${games.length})`), experimentTableWrap(table));
+        details.append(element("summary", "", `Game results (${games.length})`), experimentTableWrap(table, "game results", grids, [7]));
         box.append(details);
     }
     return box;
@@ -1060,10 +1123,11 @@ function experimentTable(columns) {
     return table;
 }
 
-function experimentTableWrap(table) {
+function experimentTableWrap(table, name, grids, actions) {
     const wrap = element("div", "table-wrap");
     wrap.append(table);
-    return wrap;
+    table.setAttribute("aria-label", name);
+    return gridTable(table, wrap, name, {state: experimentGridState(grids, name), actions}).shell;
 }
 
 function experimentPromotion(experiment, winner) {
@@ -1152,7 +1216,11 @@ function updateExperimentStatus() {
     }
     const opponentColumns = new Map([...results.querySelectorAll("[data-matrix]")]
         .map(view => [view.dataset.matrix, view.dataset.firstOpponent]));
-    results.replaceChildren(...(showing ? [experimentResults(experiment, openSections, opponentColumns)] : []));
+    if (results.gridExperimentId !== experiment?.id) {
+        results.gridExperimentId = experiment?.id;
+        results.gridStates = new Map();
+    }
+    results.replaceChildren(...(showing ? [experimentResults(experiment, openSections, opponentColumns, results.gridStates)] : []));
 }
 
 function experimentStatusPanel() {
