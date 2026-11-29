@@ -425,7 +425,7 @@ class StudioServerTests(unittest.TestCase):
             self.assertEqual(self._request(start_path, method="POST", body={})[0], 400)
             self.assertEqual(self._request(start_path, method="POST", body=spec)[1]["operation"], "experiment")
             start.assert_called_once_with("bar", "engine", "Game", ["Map"], 1, 2, 60, "tournament", [],
-                                          sweep=None, parallel_games=None, start_options=start_options)
+                                          sweep=None, parallel_games=None, start_options=start_options, record_demo=False)
             spec = {key: value for key, value in spec.items() if key not in ("game_limit", "seconds_limit")}
             spec.update(limit_mode="resolution", win_rate_step=5)
             self.assertEqual(self._request(start_path, method="POST", body=spec)[0], 200)

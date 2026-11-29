@@ -1560,9 +1560,11 @@ class MatchService:
         self, bar_root: str | Path, engine: str, game: str, maps: list[str], minutes: int,
         game_limit: int | None, seconds_limit: int | None, mode: str, players: list[dict], sweep: dict | None = None,
         *, parallel_games: int | None = None, start_options: dict | None = None, seed: int | None = None,
-        limit_mode: str = "max_games", win_rate_step: int | None = None,
+        record_demo: bool = False, limit_mode: str = "max_games", win_rate_step: int | None = None,
         games_per_faction_pair: int | None = None,
     ) -> dict:
+        if type(record_demo) is not bool:
+            raise headless.MatchError("record_demo must be a boolean.")
         if parallel_games is not None:
             self._validate_parallel_games(parallel_games)
         if mode not in ("tournament", "sweep"):
@@ -1622,7 +1624,7 @@ class MatchService:
                 "seconds_limit": seconds_limit, "scheduled_games": 0, "limit_mode": limit_mode,
                 "completed_games": 0, "elapsed_seconds": 0.0, "paused": False, "pause_requested": False,
                 "stop_reason": None, "rankings": [], "games": [], "promotable": False, "best_candidate_id": None,
-                "seed": seed,
+                "seed": seed, "record_demo": record_demo,
             }
             if start_options is not None:
                 experiment["start_options"] = start_options
@@ -1770,7 +1772,7 @@ class MatchService:
                             summary, run, timed_out, cancelled, events = self._run_game(
                                 engine_dir, selected.data, map_name, game, match_players, minutes,
                                 skip_smoke=False, real_time_deadline=deadline,
-                                task=task, start_options=start_options,
+                                task=task, start_options=start_options, record_demo=record_demo,
                             )
                             outcome, _ = self._classify_game_outcome(
                                 summary, run, timed_out, cancelled, False, events, terminal=task.terminal,

@@ -260,7 +260,7 @@ window.StudioGuides = {
             "Set up a BAR installation and scan installed content in Test match. Choose a game, maps, and an experiment type here.",
             "For a tournament, select 2–16 installed profiles. For a sweep, save the source profile, choose a script or JSON file, point the line and column inside one number, and enter 2–16 distinct values plus a baseline opponent. Choose a setting the Armada candidate can exercise. The opponent plays Cortex.",
             "Set the game-time, game-count, and real-time limits. Each sweep value needs two games per map to cover both starting positions. Three values on two maps need 12 games and enough real time to run them.",
-            "Start the experiment, then inspect Game results and logs alongside the leaderboard. If a sweep offers promotion, give the candidate a new profile name."
+            "Enable Record replays to save each game for later viewing. Start the experiment, then inspect Game results and logs alongside the leaderboard. If a sweep offers promotion, give the candidate a new profile name."
         ],
         detail: [
             ["What gets scheduled", "A mirrored pair runs the same matchup and factions twice, swapping starting positions. Minimum coverage schedules one mirrored pair for each matchup on each selected map. Win-rate resolution adds mirrored pairs until every matchup has enough scheduled games across the map pool for the requested step. Maximum games caps the number scheduled. Sweep mode compares each value against the same opponent. The schedule seed reproduces scheduling choices and faction draws when the inputs and their order are unchanged. You can leave the tournament real-time limit blank."],

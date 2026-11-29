@@ -629,11 +629,13 @@ test("sweep submits its own starting conditions and an optional schedule seed", 
     await page.getByRole("textbox", {name: "Candidate values (2–16)", exact: true}).fill("1, 2");
     await page.getByRole("combobox", {name: "Detected script parameter (optional)"}).selectOption("0");
     await page.getByRole("spinbutton", {name: "Schedule seed (optional)", exact: true}).fill("0");
+    await page.getByRole("checkbox", {name: "Record replays", exact: true}).check();
     await page.getByRole("button", {name: "Start experiment", exact: true}).press("Enter");
     await page.getByText(/650 metal.*1,700 energy/).waitFor();
     const sent = requests.find(request => request.pathname === "/api/experiment/start")?.data;
     assert.equal(sent?.mode, "sweep");
     assert.equal(sent?.seed, 0);
+    assert.equal(sent?.record_demo, true);
     assert.equal(sent?.sweep.column, 21);
     assert.deepEqual(sent?.start_options, startOptions);
 });
@@ -738,6 +740,7 @@ test("tournament coverage and resolution preview the schedule and allow a blank 
     await count.getByText("2 selected maps × 2 starting sides = 4 games per matchup for full map coverage.").waitFor();
     await total.filter({hasText: "1 matchup × 4 games per matchup = 4 games scheduled"}).waitFor();
     const controls = page.locator(".experiment-budget-fields");
+    assert.equal(await controls.getByRole("checkbox", {name: "Record replays", exact: true}).count(), 1);
     assert.equal(await controls.getByRole("spinbutton", {name: "Schedule seed (optional)"}).count(), 1);
     const budget = page.getByRole("combobox", {name: "Game budget"});
     await budget.selectOption("max_games");

@@ -131,6 +131,17 @@
 .experiment-form > * + * { margin-top: 12px; }
 .experiment-budget-fields { row-gap: 0; }
 .experiment-budget-fields > label { min-width: 0; }
+.experiment-replay-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 38px;
+    margin: 0 0 14px;
+    color: var(--text);
+    font-size: 12px;
+    cursor: pointer;
+}
+.experiment-replay-toggle input { margin: 0; }
 .experiment-budget {
     padding: 12px 14px;
     border: 1px solid var(--line);

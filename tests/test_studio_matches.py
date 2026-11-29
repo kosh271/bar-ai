@@ -1095,6 +1095,7 @@ class BenchmarkSeriesAndHistoryTests(unittest.TestCase):
         with patch("app.studio_matches.headless.run_match", side_effect=run) as launch:
             job = self.service.start_experiment(
                 self.bar_root, self.engine, "Game", ["Map"], 30, 2, 60, "tournament", players,
+                record_demo=True,
             )
             self.assertTrue(entered.wait(2))
             self.service.pause_experiment(True)
@@ -1106,6 +1107,7 @@ class BenchmarkSeriesAndHistoryTests(unittest.TestCase):
             self.service.cancel(job["id"])
             status = self.wait()
         self.assertEqual(launch.call_count, 1)
+        self.assertTrue(launch.call_args.kwargs["record_demo"])
         self.assertEqual(status["state"], "cancelled")
         self.assertEqual(status["result"]["experiment"]["stop_reason"], "cancelled")
 

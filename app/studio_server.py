@@ -641,6 +641,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     return self._json(200, self.server.match_service.start_experiment(
                         *(payload.get(field) for field in fields), sweep=payload.get("sweep"),
                         parallel_games=payload.get("parallel_games"), start_options=payload.get("start_options"),
+                        record_demo=payload.get("record_demo", False),
                         **{key: payload[key] for key in ("seed", "limit_mode", "win_rate_step", "games_per_faction_pair")
                            if key in payload},
                     ))

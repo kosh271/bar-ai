@@ -562,7 +562,11 @@ function experimentForm(content) {
         gameField
     );
     const budgets = element("div", "row experiment-budget-fields");
-    budgets.append(minutesLabel, budgetMode, gamesLabel, resolutionLabel, factionGamesLabel, elapsedLabel, seedLabel);
+    const recordReplay = element("input"), replayLabel = element("label", "experiment-replay-toggle");
+    recordReplay.type = "checkbox";
+    replayLabel.append(recordReplay, element("span", "", "Record replays"));
+    describeControl(recordReplay, "Save a replay for each game. Recording uses disk space.");
+    budgets.append(minutesLabel, budgetMode, gamesLabel, resolutionLabel, factionGamesLabel, elapsedLabel, seedLabel, replayLabel);
     const feedback = element("p", "inline-error");
     feedback.setAttribute("role", "status");
     const start = button("Start experiment", async () => {
@@ -584,6 +588,7 @@ function experimentForm(content) {
             return;
         }
         payload.start_options = starting.read();
+        payload.record_demo = recordReplay.checked;
         if (seed.value !== "") payload.seed = seed.valueAsNumber;
         try {
             if (mode === "tournament") {
