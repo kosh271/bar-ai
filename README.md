@@ -71,8 +71,22 @@ round-robin tournament drafts remember their own starting conditions. Parameter
 sweeps also have separate starting conditions. The selected settings apply to
 the smoke test and every game in the run. The results show the recorded settings.
 
-Tournaments schedule the same map and factions on both starting sides before
-moving to the next pairing. Results show how much of the full schedule ran,
+Tournaments offer four game budgets. **Minimum coverage** schedules both
+starting sides for every profile pairing on every selected map. **All faction
+pairings** lets you set 1–100 games for each of the nine Armada, Cortex, and
+Legion assignments in every profile matchup, up to 12,000 games in total.
+The games for each assignment are spread across the selected map pool.
+An odd count adds one game without a starting-side swap for each assignment.
+**Win-rate resolution** repeats profile matchups until each has enough scheduled games
+across the map pool for the requested step. A 5-percentage-point step needs
+at least 20 decided games per matchup. Scheduling in side-swapped pairs can
+round the count up. The step describes the possible reported win rates.
+**Maximum games** limits the total number of games when you have a fixed
+budget. Leave the tournament real-time limit blank to let the schedule finish.
+The game-time limit still applies to each game.
+
+Within a mirrored pair, tournaments keep the map and factions and swap the
+starting sides. Results show how much of the schedule ran,
 the seed used to resolve random factions, and the exact planned games. A sweep
 variant needs at least two clean, decided pairs and a paired score above 50%
 to qualify for promotion. Draws count as half a point. Saved results include

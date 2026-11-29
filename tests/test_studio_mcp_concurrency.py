@@ -10,7 +10,7 @@ from app.studio_mcp import create_server
 class StudioMcpConcurrencyTests(unittest.IsolatedAsyncioTestCase):
     async def test_slow_studio_call_does_not_block_another_tool(self):
         class Studio:
-            def request(self, path):
+            def request(self, path, **query):
                 if path == "/api/projects":
                     entered.set()
                     release.wait(timeout=2)
@@ -38,13 +38,13 @@ class StudioMcpConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                     submitted.append(payload)
                     return {"operation": "match", "submission": {"batch_id": "benchmark-1", "game_count": 4}}
                 if path == "/api/experiment/history":
-                    if query.get("id") != "fixture-experiment":
+                    if query != {"id": "fixture-experiment", "offset": 1, "limit": 2}:
                         raise AssertionError(query)
-                    return {"experiment": record}
+                    return {"experiment": {"games": [{"index": 2}], "schedule": [{"index": 2}, {"index": 3}]},
+                            "total_games": 4, "next_game_offset": 3}
                 raise AssertionError(path)
 
         submitted = []
-        record = {"games": [{"index": 1}, {"index": 2}], "schedule": [{"index": i} for i in range(1, 5)]}
         server = create_server(Studio())
         series = {"games": 4, "maps": ["A", "B"], "swap_sides": True, "faction_pairs": [["Armada", "Cortex"]]}
         players = [
@@ -63,4 +63,3 @@ class StudioMcpConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(page["experiment"]["schedule"], [{"index": 2}, {"index": 3}])
         self.assertEqual(page["total_games"], 4)
         self.assertEqual(page["next_game_offset"], 3)
-        self.assertEqual(len(record["schedule"]), 4)

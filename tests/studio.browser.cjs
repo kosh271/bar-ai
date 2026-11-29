@@ -138,7 +138,7 @@ async function workshop(t, options = {}) {
         if (pathname === "/api/experiment/start") {
             if (options.experimentStartError) return json({error: options.experimentStartError}, 400);
             fixture.snapshot = {id: "experiment-fixture", operation: "experiment", state: "running",
-                experiment: {id: "experiment-fixture", mode: "sweep", minutes: 1, games: [],
+                experiment: {id: "experiment-fixture", mode: data.mode, minutes: 1, games: [],
                     scheduled_games: 2, completed_games: 0, start_options: data.start_options},
                 active_games: 1, parallel_games: 1};
             return json(fixture.snapshot);
@@ -683,8 +683,15 @@ test("both map pools survive reload and the tournament explains its short game b
     await page.getByRole("checkbox", {name: "Fixture AI · Hard"}).check();
     await page.getByRole("checkbox", {name: "Fixture AI · Easy"}).check();
     await page.getByRole("button", {name: "Add Second Map", exact: true}).click();
-    await page.getByRole("spinbutton", {name: "Game limit", exact: true}).fill("2");
-    await page.getByText(/Full coverage needs 4 games.*leaves 2 unscheduled/).waitFor();
+    await page.getByRole("combobox", {name: "Game budget"}).selectOption("max_games");
+    const cap = page.getByRole("spinbutton", {name: "Game limit", exact: true});
+    const count = page.getByRole("region", {name: "Match count"});
+    await cap.fill("1");
+    await count.getByText("A 1-game cap allows one game with no starting-side swap.").waitFor();
+    await count.getByRole("status").filter({hasText: "1 game scheduled · 3 unscheduled"}).waitFor();
+    await cap.fill("3");
+    await count.getByText("Round the 3-game cap down to 2 to keep starting-side swaps together.").waitFor();
+    await count.getByRole("status").filter({hasText: "2 games scheduled · 2 unscheduled"}).waitFor();
     const mode = page.getByRole("combobox", {name: "Experiment type"});
     await mode.selectOption("sweep");
     const saved = page.waitForResponse(response => response.url().endsWith("/api/preferences") &&
@@ -694,9 +701,67 @@ test("both map pools survive reload and the tournament explains its short game b
     await page.reload();
     await nav(page, "Tournaments & sweeps").press("Enter");
     await page.getByRole("button", {name: "Remove Second Map", exact: true}).waitFor();
-    await page.getByText(/Full coverage needs 4 games.*leaves 2 unscheduled/).waitFor();
+    await count.getByRole("status").filter({hasText: "2 games scheduled · 2 unscheduled"}).waitFor();
     await mode.selectOption("sweep");
     await page.getByRole("heading", {name: "Selected maps (0/32)"}).waitFor();
+});
+
+test("the game budget tooltip puts each bold option on its own line", async t => {
+    const {page} = await workshop(t);
+    await nav(page, "Tournaments & sweeps").press("Enter");
+    const budget = page.getByRole("combobox", {name: "Game budget"});
+    await budget.scrollIntoViewIfNeeded();
+    await page.mouse.move(0, 0);
+    await budget.hover();
+    const tip = page.locator(".control-tooltip:visible");
+    await tip.waitFor();
+    const options = await budget.locator("option").allTextContents();
+    const names = tip.locator("strong");
+    assert.deepEqual(await names.allTextContents(), options);
+    const positions = await names.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().top));
+    assert.ok(positions.every((top, index) => index === 0 || top > positions[index - 1]));
+    const description = await budget.getAttribute("aria-description");
+    for (const option of options) assert.ok(description.includes(option));
+    await page.keyboard.press("Escape");
+    await tip.waitFor({state: "hidden"});
+});
+
+test("tournament coverage and resolution preview the schedule and allow a blank wall-clock limit", async t => {
+    const {page, requests} = await workshop(t, {content: {...content, maps: [...content.maps, {name: "Second Map"}]}});
+    await nav(page, "Tournaments & sweeps").press("Enter");
+    await page.getByRole("checkbox", {name: "Fixture AI · Hard"}).check();
+    await page.getByRole("checkbox", {name: "Fixture AI · Easy"}).check();
+    await page.getByRole("button", {name: "Add Second Map", exact: true}).click();
+    const count = page.getByRole("region", {name: "Match count"});
+    const total = count.getByRole("status");
+    await count.getByText(/2 × \(2 − 1\) ÷ 2 = 1 distinct matchup/).waitFor();
+    await count.getByText("2 selected maps × 2 starting sides = 4 games per matchup for full map coverage.").waitFor();
+    await total.filter({hasText: "1 matchup × 4 games per matchup = 4 games scheduled"}).waitFor();
+    const controls = page.locator(".experiment-budget-fields");
+    assert.equal(await controls.getByRole("spinbutton", {name: "Schedule seed (optional)"}).count(), 1);
+    const budget = page.getByRole("combobox", {name: "Game budget"});
+    await budget.selectOption("max_games");
+    await page.getByRole("spinbutton", {name: "Game limit", exact: true}).fill("0");
+    await budget.selectOption("resolution");
+    await total.filter({hasText: "1 matchup × 20 games per matchup = 20 games scheduled"}).waitFor();
+    const saved = page.waitForResponse(response => response.url().endsWith("/api/preferences") &&
+        response.request().postDataJSON()?.tournament?.win_rate_step === 20);
+    await page.getByRole("spinbutton", {name: "Win-rate step (percentage points)"}).fill("20");
+    await saved;
+    await page.reload();
+    await nav(page, "Tournaments & sweeps").press("Enter");
+    await count.getByText(/100 ÷ 20.*5 decided games per matchup/).waitFor();
+    await count.getByText(/5 games round up to 6.*starting sides/).waitFor();
+    await total.filter({hasText: "1 matchup × 6 games per matchup = 6 games scheduled"}).waitFor();
+    assert.equal(await page.getByRole("spinbutton", {name: "Real-time limit (minutes, optional)"}).inputValue(), "");
+    const started = page.waitForResponse(response => response.url().endsWith("/api/experiment/start"));
+    await page.getByRole("button", {name: "Start experiment", exact: true}).press("Enter");
+    assert.equal((await started).status(), 200);
+    const request = requests.find(request => request.pathname === "/api/experiment/start");
+    assert.equal(request.data.limit_mode, "resolution");
+    assert.equal(request.data.win_rate_step, 20);
+    assert.equal("seconds_limit" in request.data, false);
+    assert.equal("game_limit" in request.data, false);
 });
 
 test("a running experiment hides setup and then opens its completed result", async t => {
@@ -730,6 +795,42 @@ test("queue errors remain next to the keyboard submit control", async t => {
     await queue.press("Enter");
     await page.getByRole("status").filter({hasText: "Fixture queue rejected this setup."}).waitFor();
     assert.equal(await isFocused(queue), true);
+});
+
+test("all faction pairings previews and saves exact counts across the selected maps", async t => {
+    const {page, requests} = await workshop(t, {content: {...content, maps: [...content.maps, {name: "Second Map"}]}});
+    await nav(page, "Tournaments & sweeps").press("Enter");
+    await page.getByRole("checkbox", {name: "Fixture AI · Hard"}).check();
+    await page.getByRole("checkbox", {name: "Fixture AI · Easy"}).check();
+    await page.getByRole("button", {name: "Add Second Map", exact: true}).click();
+    const faction = page.getByRole("combobox", {name: "Faction for Fixture AI · Hard"});
+    await faction.selectOption("Rotate");
+    const budget = page.getByRole("combobox", {name: "Game budget"});
+    await budget.selectOption({label: "All faction pairings"});
+    await faction.waitFor({state: "hidden"});
+    const saved = page.waitForResponse(response => response.url().endsWith("/api/preferences") &&
+        response.request().postDataJSON()?.tournament?.games_per_faction_pair === 3);
+    const games = page.getByRole("spinbutton", {name: "Games per faction pairing"});
+    await games.fill("3");
+    await saved;
+    await page.reload();
+    await nav(page, "Tournaments & sweeps").press("Enter");
+    assert.equal(await budget.inputValue(), "faction_pairings");
+    assert.equal(await games.inputValue(), "3");
+    const count = page.getByRole("region", {name: "Match count"});
+    await count.getByRole("status").filter({hasText: "27 games scheduled"}).waitFor();
+    await count.getByText(/one extra game per faction pairing/).waitFor();
+    await budget.selectOption("coverage");
+    assert.equal(await faction.inputValue(), "Rotate");
+    await budget.selectOption("faction_pairings");
+    const started = page.waitForResponse(response => response.url().endsWith("/api/experiment/start"));
+    await page.getByRole("button", {name: "Start experiment", exact: true}).press("Enter");
+    assert.equal((await started).status(), 200);
+    const {data} = requests.find(request => request.pathname === "/api/experiment/start");
+    assert.equal(data.limit_mode, "faction_pairings");
+    assert.equal(data.games_per_faction_pair, 3);
+    assert.deepEqual(data.maps, ["Fixture Map", "Second Map"]);
+    assert.equal(data.game_limit, undefined);
 });
 
 test("a saved tournament loads its exact schedule from the paged summary", async t => {

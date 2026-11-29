@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, nullcontext
 from dataclasses import asdict, dataclass, field, replace
@@ -44,6 +44,9 @@ _SHUTDOWN_REAP_SECONDS = 4
 _LOG_PAGE_BYTES = 32 * 1024
 _LOG_PAGE_LINES = 512
 _RESULT_METADATA_BYTES = 8 * 1024 * 1024
+# Keep faction-pairing schedules within the existing maximum resolution schedule size.
+_MAX_FACTION_PAIRING_GAMES = 12_000
+_EXPERIMENT_RECORD_BYTES = 384 * 1024 * 1024
 _LOG_FILES = {"infolog.txt", "stdout.txt", "result.json"}
 _RUN_ID = re.compile(r"(?:match|smoke)-[a-zA-Z0-9_-]{1,64}")
 _REPLAY_PATH = re.compile(r"demos/([^/\\:\x00-\x1f]+\.sdfz)", re.IGNORECASE)
@@ -172,10 +175,16 @@ class MatchService:
             self._experiment_changed.notify_all()
         return self.status()
 
-    def status(self) -> dict:
+    def status(self, *, experiment_details: bool = True) -> dict:
         """Return an independent snapshot of the current or most recent operation."""
         with self._lock:
-            snapshot = copy.deepcopy(self._state)
+            state = self._state
+            if not experiment_details and (experiment := state["experiment"]) is not None:
+                state = {**state, "experiment": {key: value for key, value in experiment.items()
+                                                  if key not in ("games", "schedule")}}
+                if state["result"] is not None:
+                    state["result"] = {key: value for key, value in state["result"].items() if key != "experiment"}
+            snapshot = copy.deepcopy(state)
             snapshot["parallel_games"] = self._parallel_games
             snapshot["active_games"] = len(self._active_games)
             snapshot["active_matchups"] = []
@@ -1303,8 +1312,11 @@ class MatchService:
             with headless.open_artifact(
                 self.root, "data", "studio-matches", "experiments", experiment_id, "experiment.json",
             ) as stream:
-                raw = stream.read(_RESULT_METADATA_BYTES + 1)
-            saved = json.loads(raw) if len(raw) <= _RESULT_METADATA_BYTES else None
+                size = os.fstat(stream.fileno()).st_size
+                if size > _EXPERIMENT_RECORD_BYTES:
+                    return None
+                raw = stream.read(size + 1)
+            saved = json.loads(raw) if len(raw) == size else None
         except (OSError, ValueError, RecursionError, headless.MatchError):
             return None
         if (isinstance(saved, dict) and isinstance(saved.get("experiment"), dict)
@@ -1333,6 +1345,17 @@ class MatchService:
         if entry.get("mode") == "sweep" and "promotion_policy" not in entry:
             self._refresh_legacy_promotion(entry)
         return entry
+
+    def experiment_details_page(self, experiment_id: str, *, offset: int, limit: int) -> dict:
+        studio_storage.check_page(offset, limit)
+        entry = self.experiment_details(experiment_id)
+        end = offset + limit
+        total = 0
+        for field in ("games", "schedule"):
+            if isinstance(rows := entry.get(field), list):
+                total = max(total, len(rows))
+                entry[field] = rows[offset:end]
+        return {"experiment": entry, "total_games": total, "next_game_offset": end if end < total else None}
 
     def _hydrate_experiment_artifacts(self, entry: dict) -> None:
         # Read legacy artifacts only for the selected experiment.
@@ -1484,7 +1507,7 @@ class MatchService:
                     self._state = self._empty_state()
         return {"removed": removed, **({"failed": failed} if failed else {})}
 
-    def _experiment_games(self, schedule: list, deadline: float, play: Callable):
+    def _experiment_games(self, schedule: list, deadline: float | None, play: Callable):
         """Yield finished games while keeping eligible tournament slots occupied."""
         pending = deque(enumerate(schedule, 1))
 
@@ -1502,8 +1525,9 @@ class MatchService:
                         for future in completed:
                             self._active_games.pop(futures.pop(future))
                         experiment = self._state["experiment"]
-                        remaining = deadline - time.monotonic()
-                        if self._stop.is_set() or remaining <= 0:
+                        remaining = None if deadline is None else deadline - time.monotonic()
+                        expired = remaining is not None and remaining <= 0
+                        if self._stop.is_set() or expired:
                             pending.clear()
                         slots = 0 if experiment["pause_requested"] else self._parallel_games
                         while pending and len(futures) < slots:
@@ -1518,7 +1542,7 @@ class MatchService:
                             submitted.append(future)
                         experiment["paused"] = bool(pending and not futures and slots == 0)
                         if not submitted and not completed and (pending or futures):
-                            self._experiment_changed.wait(remaining if remaining > 0 else None)
+                            self._experiment_changed.wait(None if expired else remaining)
                     for future in submitted:
                         future.add_done_callback(changed)
                     for future in completed:
@@ -1534,19 +1558,29 @@ class MatchService:
 
     def start_experiment(
         self, bar_root: str | Path, engine: str, game: str, maps: list[str], minutes: int,
-        game_limit: int, seconds_limit: int, mode: str, players: list[dict], sweep: dict | None = None,
+        game_limit: int | None, seconds_limit: int | None, mode: str, players: list[dict], sweep: dict | None = None,
         *, parallel_games: int | None = None, start_options: dict | None = None, seed: int | None = None,
+        limit_mode: str = "max_games", win_rate_step: int | None = None,
+        games_per_faction_pair: int | None = None,
     ) -> dict:
         if parallel_games is not None:
             self._validate_parallel_games(parallel_games)
         if mode not in ("tournament", "sweep"):
             raise headless.MatchError("Choose tournament or sweep mode.")
-        if type(game_limit) is not int or not 1 <= game_limit <= 100:
+        if (limit_mode not in ("max_games", "coverage", "resolution", "faction_pairings")
+                or (mode == "sweep" and limit_mode != "max_games")):
+            raise headless.MatchError("Choose a valid game budget for the experiment.")
+        all_factions = limit_mode == "faction_pairings"
+        if limit_mode == "max_games" and (type(game_limit) is not int or not 1 <= game_limit <= 100):
             raise headless.MatchError("The game count budget must be an integer from 1 to 100.")
+        if limit_mode == "resolution" and (type(win_rate_step) is not int or not 1 <= win_rate_step <= 100):
+            raise headless.MatchError("Choose a win-rate step from 1 to 100 percentage points.")
         if seed is not None and (type(seed) is not int or not 0 <= seed < 2**32):
             raise headless.MatchError("Choose an experiment seed from 0 to 4294967295.")
         seed = seed if seed is not None else int.from_bytes(os.urandom(4), "big")
-        if type(seconds_limit) is not int or not 1 <= seconds_limit <= _MAX_MATCH_SECONDS:
+        if (seconds_limit is not None or mode == "sweep") and (
+            type(seconds_limit) is not int or not 1 <= seconds_limit <= _MAX_MATCH_SECONDS
+        ):
             raise headless.MatchError(f"The real-time budget must be an integer from 1 to {_MAX_MATCH_SECONDS} seconds.")
         if type(minutes) is not int or not 0 < minutes <= 2147483647 // 1800:
             raise headless.MatchError("Choose a valid positive game-time limit.")
@@ -1555,6 +1589,12 @@ class MatchService:
             raise headless.MatchError("Choose 1 to 32 distinct maps.")
         if not isinstance(players, list) or not 2 <= len(players) <= 16:
             raise headless.MatchError("Choose 2 to 16 AI variants.")
+        faction_comparisons = len(players) * (len(players) - 1) // 2 * len(_VALID_FACTIONS) ** 2
+        if all_factions:
+            if type(games_per_faction_pair) is not int or not 1 <= games_per_faction_pair <= 100:
+                raise headless.MatchError("Choose 1 to 100 games per faction pairing.")
+            if faction_comparisons * games_per_faction_pair > _MAX_FACTION_PAIRING_GAMES:
+                raise headless.MatchError(f"All faction pairings can schedule up to {_MAX_FACTION_PAIRING_GAMES:,} games.")
         if mode == "sweep" and (len(players) != 2 or not isinstance(sweep, dict)):
             raise headless.MatchError("Provide a source profile and opponent for the sweep.")
         if start_options is not None:
@@ -1566,18 +1606,30 @@ class MatchService:
             with self._lock:
                 experiment_id = self._state["id"]
                 started = self._state["_started"]
-            deadline = started + seconds_limit
+            deadline = None if seconds_limit is None else started + seconds_limit
+
+            def time_limit_reached() -> bool:
+                return deadline is not None and time.monotonic() >= deadline
+
+            def should_stop() -> bool:
+                return self._stop.is_set() or time_limit_reached()
+
             stamp = lambda: datetime.now(timezone.utc).isoformat(timespec="microseconds")
             experiment = {
                 "id": experiment_id, "mode": mode, "state": "running", "started_at": stamp(), "completed_at": None,
                 "maps": maps, "minutes": minutes, "game": game, "engine": engine,
-                "game_limit": game_limit, "seconds_limit": seconds_limit, "scheduled_games": 0,
+                "game_limit": game_limit if limit_mode == "max_games" else None,
+                "seconds_limit": seconds_limit, "scheduled_games": 0, "limit_mode": limit_mode,
                 "completed_games": 0, "elapsed_seconds": 0.0, "paused": False, "pause_requested": False,
                 "stop_reason": None, "rankings": [], "games": [], "promotable": False, "best_candidate_id": None,
                 "seed": seed,
             }
             if start_options is not None:
                 experiment["start_options"] = start_options
+            if limit_mode == "resolution":
+                experiment["win_rate_step"] = win_rate_step
+            if all_factions:
+                experiment["games_per_faction_pair"] = games_per_faction_pair
             if mode == "sweep":
                 experiment["promotion_policy"] = {"minimum_valid_pairs": studio_experiments.MIN_PROMOTION_PAIRS,
                                                   "score_to_beat": 0.5}
@@ -1627,8 +1679,12 @@ class MatchService:
                     ]
                     selected_players = self._validate_players(validation_players, content, require_both_sides=False)
                     faction_choices = [player["faction"] for player in players]
+                    if all_factions:
+                        faction_choices = ["All factions"] * len(selected_players)
                     if len({(p.short_name, p.version, p.profile, faction)
                             for p, faction in zip(selected_players, faction_choices)}) != len(selected_players):
+                        if all_factions:
+                            raise headless.MatchError("Choose distinct AI profiles for all faction pairings.")
                         raise headless.MatchError("Each tournament AI profile and faction combination must be distinct.")
                 self._prepare_storage(engine_dir, selected.data)
                 snapshots = self._capture_project_snapshots(selected_players, selected.data, engine)
@@ -1638,7 +1694,7 @@ class MatchService:
                     from . import studio_sweeps
                     preparation = studio_sweeps.prepare(
                         self.projects_root, workspace / "sweep", sweep, selected_players[0], engine_dir,
-                        should_stop=lambda: self._stop.is_set() or time.monotonic() >= deadline,
+                        should_stop=should_stop,
                     )
                 with preparation as prepared:
                     if prepared:
@@ -1661,24 +1717,42 @@ class MatchService:
                             )
                             for index, (player, faction) in enumerate(zip(selected_players, faction_choices), 1)
                         ]
-                    total_games = (len(candidates) * (len(candidates) - 1) if mode == "tournament"
-                                   else 2 * (len(candidates) - 1)) * len(maps)
-                    games_to_schedule = max(1, game_limit - game_limit % 2)
-                    schedule = list(islice(studio_experiments.matrix(candidates, maps, mode, seed=seed),
-                                           games_to_schedule))
+                    pairs_per_matchup = len(maps)
+                    if limit_mode == "resolution":
+                        # Each side-swapped pair contributes two games to the matchup.
+                        pairs_per_matchup = max(pairs_per_matchup, (50 + win_rate_step - 1) // win_rate_step)
+                    games_per_round = (len(candidates) * (len(candidates) - 1) if mode == "tournament"
+                                       else 2 * (len(candidates) - 1))
+                    total_games = games_per_round * pairs_per_matchup
+                    single_games = 0
+                    if all_factions:
+                        total_games = faction_comparisons * games_per_faction_pair
+                        single_games = faction_comparisons * (games_per_faction_pair % 2)
+                    planned = studio_experiments.matrix(
+                        candidates, maps, mode, seed=seed, pairs_per_matchup=pairs_per_matchup,
+                        games_per_faction_pair=games_per_faction_pair if all_factions else None,
+                    )
+                    if limit_mode == "max_games":
+                        planned = islice(planned, max(1, game_limit - game_limit % 2))
+                    schedule = list(planned)
+                    paired_through = len(schedule) - single_games
                     experiment["scheduled_games"] = len(schedule)
                     experiment["schedule"] = [
-                        {"index": index, "pair_index": (index + 1) // 2, "map": map_name,
+                        {"index": index, "pair_index": (index + 1) // 2 if index <= paired_through else None, "map": map_name,
                          "side1": first.id, "side2": second.id,
                          "players": [asdict(replace(first.player, ally=0)), asdict(replace(second.player, ally=1))]}
                         for index, (map_name, first, second) in enumerate(schedule, 1)
                     ]
-                    experiment["coverage"] = {"full_pairs": total_games // 2, "scheduled_pairs": len(schedule) // 2,
+                    experiment["coverage"] = {"full_pairs": (total_games - single_games) // 2,
+                                              "scheduled_pairs": paired_through // 2,
                                               "completed_pairs": 0, "scheduled_games": len(schedule),
                                               "completed_games": 0}
+                    decided_by_matchup = Counter()
+                    if limit_mode == "resolution":
+                        experiment["coverage"]["min_decided_per_matchup"] = 0
                     launch_provenance = studio_experiments.run_provenance(
                         engine_dir, maps, [candidate.player for candidate in candidates],
-                        should_stop=lambda: self._stop.is_set() or time.monotonic() >= deadline,
+                        should_stop=should_stop,
                     )
                     experiment["provenance"] = copy.deepcopy(launch_provenance)
                     experiment["rankings"] = studio_experiments.rankings(candidates, [])
@@ -1737,7 +1811,7 @@ class MatchService:
                         if outcome == "failed" and "smoke_passed" not in metadata:
                             metrics["engine_error"] = True
                         return {
-                            "index": index, "pair_index": (index + 1) // 2, "map": map_name,
+                            "index": index, "pair_index": experiment["schedule"][index - 1]["pair_index"], "map": map_name,
                             "side1": first.id, "side2": second.id,
                             "side_labels": [first.label, second.label],
                             "factions": [player.faction for player in match_players],
@@ -1747,6 +1821,7 @@ class MatchService:
                             "elapsed_seconds": round(time.monotonic() - task.started, 2), **metrics,
                         }, logs
 
+                    finished = set()
                     with closing(self._experiment_games(schedule, deadline, play)) as results:
                         for result, logs in results:
                             if logs:
@@ -1755,12 +1830,18 @@ class MatchService:
                             experiment["games"].sort(key=lambda row: row["index"])
                             studio_experiments.record_archive_checksums(experiment["provenance"], result["map"],
                                                                        result["archive_checksums"])
-                            experiment["completed_games"] += int(result["outcome"] != "cancelled")
-                            finished = {row["index"] for row in experiment["games"] if row["outcome"] != "cancelled"}
-                            experiment["coverage"].update(
-                                completed_games=len(finished),
-                                completed_pairs=sum(index + 1 in finished for index in finished if index % 2),
-                            )
+                            if result["outcome"] != "cancelled":
+                                index = result["index"]
+                                finished.add(index)
+                                experiment["completed_games"] = experiment["coverage"]["completed_games"] = len(finished)
+                                partner = index + (1 if index % 2 else -1)
+                                if result["pair_index"] is not None and partner in finished:
+                                    experiment["coverage"]["completed_pairs"] += 1
+                            if limit_mode == "resolution" and result["outcome"] in ("side1", "side2", "draw"):
+                                matchup = frozenset((result["side1"], result["side2"]))
+                                decided_by_matchup[matchup] += 1
+                                if len(decided_by_matchup) == games_per_round // 2:
+                                    experiment["coverage"]["min_decided_per_matchup"] = min(decided_by_matchup.values())
                             experiment["rankings"] = studio_experiments.rankings(candidates, experiment["games"])
                             experiment["elapsed_seconds"] = round(time.monotonic() - started, 2)
                             self._save_experiment(workspace, experiment, promotion)
@@ -1768,14 +1849,14 @@ class MatchService:
                                 for key in ("coverage", "provenance", "games", "rankings", "completed_games", "elapsed_seconds"):
                                     self._state["experiment"][key] = copy.deepcopy(experiment[key])
                     if reason is None:
-                        reason = ("time_limit" if time.monotonic() >= deadline else
+                        reason = ("time_limit" if time_limit_reached() else
                                   "game_limit" if len(schedule) < total_games else "completed")
                     if all(item["outcome"] == "failed" for item in experiment["games"]) and experiment["games"]:
                         reason = "failed"
                         error_message = experiment["games"][-1]["summary"].splitlines()[0]
             except (headless.MatchError, ValueError, OSError, discovery.DiscoveryError,
                     installation.InstallationError, settings.SettingsError) as error:
-                reason = ("cancelled" if self._stop.is_set() else "time_limit" if time.monotonic() >= deadline else "failed")
+                reason = ("cancelled" if self._stop.is_set() else "time_limit" if time_limit_reached() else "failed")
                 error_message = str(error)
             with self._lock:
                 if self._stop.is_set():

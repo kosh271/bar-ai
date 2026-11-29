@@ -29,6 +29,7 @@ window.StudioTips = (() => {
     const quantities = new Intl.NumberFormat("en", {maximumSignificantDigits: 8});
     const multiples = new Intl.NumberFormat("en", {maximumSignificantDigits: 2});
     const liveDescriptions = new WeakMap();
+    const optionDescriptions = new WeakMap();
 
     function compareDistance(elmos, {signed = false} = {}) {
         if (!Number.isFinite(elmos)) return "";
@@ -332,10 +333,16 @@ window.StudioTips = (() => {
         return `Expand to see the details for ${label.split("  ·  ", 1)[0]}.`;
     }
 
-    function set(control, description) {
-        if (description) {
-            control.dataset.tooltip = description;
-            control.setAttribute("aria-description", description);
+    function set(control, help) {
+        if (help) {
+            if (Array.isArray(help)) {
+                optionDescriptions.set(control, help);
+                help = help.map(([label, text]) => `${label}. ${text}`).join(" ");
+            } else {
+                optionDescriptions.delete(control);
+            }
+            control.dataset.tooltip = help;
+            control.setAttribute("aria-description", help);
         }
         return control;
     }
@@ -383,7 +390,21 @@ window.StudioTips = (() => {
         }
 
         function render(control) {
-            tip.textContent = description(control);
+            const options = optionDescriptions.get(control);
+            if (options) {
+                tip.replaceChildren(...options.map(([label, text]) => {
+                    const row = root.createElement("div");
+                    row.className = "control-tooltip-option";
+                    const name = root.createElement("strong");
+                    name.textContent = label;
+                    row.append(name, ` — ${text}`);
+                    return row;
+                }));
+                const live = liveDescriptions.get(control)?.();
+                if (live) tip.append(live);
+            } else {
+                tip.textContent = description(control);
+            }
             const anchor = control.getBoundingClientRect();
             const vw = root.documentElement.clientWidth, vh = root.documentElement.clientHeight;
             tip.hidden = !tip.textContent || anchor.bottom <= 0 || anchor.top >= vh;
@@ -412,12 +433,13 @@ window.StudioTips = (() => {
         root.addEventListener("pointerover", event => {
             if (event.pointerType === "touch") return;
             const control = pointerControl(event.target);
-            if (event.target === tip) clearTimeout(closeTimer);
+            if (tip.contains(event.target)) clearTimeout(closeTimer);
             else if (control) show(control);
             else if (target) scheduleHide();
         });
         root.addEventListener("pointerout", event => {
-            if (event.target === tip || pointerControl(event.target) !== pointerControl(event.relatedTarget)) scheduleHide();
+            if (tip.contains(event.target) ? !tip.contains(event.relatedTarget) :
+                pointerControl(event.target) !== pointerControl(event.relatedTarget)) scheduleHide();
         });
         root.addEventListener("focusin", event => {
             if (event.target.matches(":focus-visible")) show(described(event.target));

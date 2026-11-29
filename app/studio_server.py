@@ -236,9 +236,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     })
                 except Exception as error:
                     return self._handle_error(error)
-            if parsed.path == "/api/match/status" and not parsed.query:
+            if parsed.path == "/api/match/status" and parsed.query in ("", "experiment_details=0"):
                 try:
-                    return self._json(200, self.server.match_service.status())
+                    status = (self.server.match_service.status(experiment_details=False) if parsed.query
+                              else self.server.match_service.status())
+                    return self._json(200, status)
                 except Exception as error:
                     return self._handle_error(error)
             if parsed.path == "/api/match/logs":
@@ -259,8 +261,14 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 try:
                     if parsed.query:
                         query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
-                        if set(query) == {"id"} and len(query["id"]) == 1:
-                            return self._json(200, {"experiment": self.server.match_service.experiment_details(query["id"][0])})
+                        if "id" in query and len(query["id"]) == 1:
+                            experiment_id = query.pop("id")[0]
+                            if not query:
+                                return self._json(200, {"experiment": self.server.match_service.experiment_details(experiment_id)})
+                            offset, limit = self._page_values(query)
+                            return self._json(200, self.server.match_service.experiment_details_page(
+                                experiment_id, offset=offset, limit=limit,
+                            ))
                         offset, limit = self._page_values(query)
                         return self._json(200, self.server.match_service.experiment_history_page(offset=offset, limit=limit))
                     return self._json(200, {"experiments": self.server.match_service.experiment_history()})
@@ -628,12 +636,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 ))
             if parsed.path == "/api/experiment/start":
                 fields = ("bar_root", "engine", "game", "maps", "minutes", "game_limit", "seconds_limit", "mode", "players")
-                self._require_fields(payload, fields)
+                self._require_fields(payload, tuple(field for field in fields if field not in ("game_limit", "seconds_limit")))
                 with self.server.write_lock:
                     return self._json(200, self.server.match_service.start_experiment(
-                        *(payload[field] for field in fields), sweep=payload.get("sweep"),
+                        *(payload.get(field) for field in fields), sweep=payload.get("sweep"),
                         parallel_games=payload.get("parallel_games"), start_options=payload.get("start_options"),
-                        **({"seed": payload["seed"]} if "seed" in payload else {}),
+                        **{key: payload[key] for key in ("seed", "limit_mode", "win_rate_step", "games_per_faction_pair")
+                           if key in payload},
                     ))
             if parsed.path == "/api/experiment/pause":
                 self._require_fields(payload, ("id", "paused"))

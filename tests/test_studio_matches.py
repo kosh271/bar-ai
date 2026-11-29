@@ -5,6 +5,8 @@ import tempfile
 import threading
 import time
 import unittest
+from collections import Counter
+from itertools import combinations, product
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -902,6 +904,83 @@ class BenchmarkSeriesAndHistoryTests(unittest.TestCase):
         self.assertTrue(dirty_entry["projects"][0]["uncheckpointed_changes"])
         self.assertTrue(dirty_entry["projects"][0]["install_drift"])
         self.assertFalse(dirty_entry["projects"][0]["clean"])
+
+    def test_tournament_budget_modes_cover_every_pairing_without_a_wall_clock_limit(self):
+        self.scan()
+        players = [*PLAYERS, {**PLAYERS[1], "faction": "Legion"}]
+        for mode, target, expected in (("coverage", None, 12), ("resolution", 20, 18),
+                                       ("resolution", 5, 60)):
+            with self.subTest(mode=mode, target=target):
+                with patch("app.studio_matches.headless.run_match", side_effect=MatchError("fixture")):
+                    self.service.start_experiment(
+                        self.bar_root, self.engine, "Game", ["Map", "Map2"], 1, None, None,
+                        "tournament", players, limit_mode=mode, win_rate_step=target,
+                    )
+                    experiment = self.wait()["experiment"]
+                self.assertIsNone(experiment["seconds_limit"])
+                self.assertEqual(experiment["completed_games"], expected)
+                if mode == "resolution":
+                    self.assertEqual(experiment["coverage"]["min_decided_per_matchup"], 0)
+                schedule = experiment["schedule"]
+                self.assertEqual(len(schedule), expected)
+                for first, reverse in zip(schedule[::2], schedule[1::2]):
+                    self.assertEqual((first["map"], first["side1"], first["side2"]),
+                                     (reverse["map"], reverse["side2"], reverse["side1"]))
+                for first in ("v1", "v2", "v3"):
+                    for second in ("v1", "v2", "v3"):
+                        if first < second:
+                            matches = [game for game in schedule if {game["side1"], game["side2"]} == {first, second}]
+                            self.assertEqual(len(matches), expected // 3)
+                            self.assertEqual({game["map"] for game in matches}, {"Map", "Map2"})
+
+    def test_tournament_all_faction_pairings_schedules_exact_counts(self):
+        from app.settings import FACTIONS
+
+        self.scan()
+        players = [PLAYERS[0], {**PLAYERS[1], "profile": "fast", "faction": "Rotate"},
+                   {**PLAYERS[1], "short_name": "BARb", "version": "stable", "faction": "Random"}]
+        args = (self.bar_root, self.engine, "Game", ["Map", "Map2"], 1, None, None,
+                "tournament", players)
+        for count in (1, 2, 3):
+            with self.subTest(count=count), \
+                    patch("app.studio_matches.headless.run_match", side_effect=MatchError("fixture")) as launch:
+                self.service.start_experiment(*args, limit_mode="faction_pairings", games_per_faction_pair=count, seed=42)
+                experiment = self.wait()["experiment"]
+                schedule = experiment["schedule"]
+                self.assertEqual(experiment["games_per_faction_pair"], count)
+                self.assertEqual(experiment["completed_games"], 27 * count)
+                self.assertEqual(launch.call_count, 27 * count)
+                assignments = Counter()
+                mirrored = {}
+                for game in schedule:
+                    first, second = game["players"]
+                    sides = tuple(sorted(((game["side1"], first["faction"]), (game["side2"], second["faction"]))))
+                    assignments[sides] += 1
+                    if game["pair_index"] is not None:
+                        mirrored.setdefault(game["pair_index"], []).append(game)
+                self.assertEqual(assignments, {
+                    ((first, faction1), (second, faction2)): count
+                    for first, second in combinations(("v1", "v2", "v3"), 2)
+                    for faction1, faction2 in product(FACTIONS, repeat=2)
+                })
+                for first, reverse in mirrored.values():
+                    self.assertEqual(first["map"], reverse["map"])
+                    self.assertEqual(first["side1"], reverse["side2"])
+                    self.assertEqual(first["players"][0]["faction"], reverse["players"][1]["faction"])
+                    self.assertEqual(first["players"][1]["faction"], reverse["players"][0]["faction"])
+                self.assertEqual(experiment["coverage"]["completed_pairs"], 27 * (count // 2))
+                self.assertEqual(experiment["coverage"]["scheduled_pairs"], len(mirrored))
+                self.assertEqual(sum(game["pair_index"] is None for game in schedule), 27 * (count % 2))
+                self.assertEqual({game["map"] for game in schedule}, {"Map", "Map2"})
+                self.assertEqual([game["pair_index"] for game in experiment["games"]],
+                                 [game["pair_index"] for game in schedule])
+                self.assertEqual(self.service.experiment_details(experiment["id"])["schedule"], schedule)
+
+        for bad in (None, True, 0, 101, 3.5):
+            with self.subTest(invalid=bad), self.assertRaisesRegex(MatchError, "1 to 100"):
+                self.service.start_experiment(*args, limit_mode="faction_pairings", games_per_faction_pair=bad)
+        with self.assertRaisesRegex(MatchError, "12,000 games"):
+            self.service.start_experiment(*args[:-1], players * 5, limit_mode="faction_pairings", games_per_faction_pair=100)
 
     def test_experiment_round_robin_budget_and_persisted_rankings(self):
         self.scan()

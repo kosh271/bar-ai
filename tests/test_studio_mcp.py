@@ -162,6 +162,19 @@ class StudioMcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(start.call_args.kwargs["parallel_games"], 2)
         self.assertEqual(start.call_args.kwargs["start_options"], options)
 
+    async def test_tournament_can_start_with_all_faction_pairings(self):
+        player = {"short_name": "BARb", "version": "0.1", "profile": "hard", "faction": "Armada", "ally": 0}
+        experiment = {"id": "fixture-run", "limit_mode": "faction_pairings", "games_per_faction_pair": 3}
+        with patch.object(self.server.match_service, "start_experiment", return_value={"experiment": experiment}) as start:
+            result = await self.call(
+                "start_experiment", game="BAR 1", maps=["Map A"], game_minutes=12,
+                limit_mode="faction_pairings", games_per_faction_pair=3,
+                players=[player, {**player, "profile": "easy", "ally": 1}],
+            )
+        self.assertEqual(self.structured(result)["experiment"], experiment)
+        self.assertEqual(start.call_args.kwargs["limit_mode"], "faction_pairings")
+        self.assertEqual(start.call_args.kwargs["games_per_faction_pair"], 3)
+
     async def test_sweep_passes_the_selected_source_revision_to_studio(self):
         keys = {"project": "ExampleAI", "profile": "hard", "path": "config/settings.json"}
         (self.profile / keys["path"]).write_bytes('{"title": "before\u2028after",\r\n  "threshold": 150.0\r\n}\r\n'.encode())

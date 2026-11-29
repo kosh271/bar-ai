@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
+from itertools import product
 from pathlib import Path
 from random import Random
 from typing import Iterator
@@ -111,7 +112,40 @@ def record_archive_checksums(provenance: dict, map_name: str, checksums: object)
             conflicts.append(label)
 
 
-def matrix(candidates: list[Candidate], maps: list[str], mode: str, *, seed: int = 0
+def _with_faction(candidate: Candidate, faction: str) -> Candidate:
+    return replace(candidate, player=replace(candidate.player, faction=faction),
+                   label=f"{candidate.profile_label} · {faction}")
+
+
+def _faction_pairing_games(candidates: list[Candidate], matchups: list[tuple[Candidate, Candidate]],
+                          maps: list[str], count: int, random: Random
+                          ) -> Iterator[tuple[str, Candidate, Candidate]]:
+    faction_pairs = list(product(FACTIONS, repeat=2))
+    entries = {(candidate.id, faction): _with_faction(candidate, faction)
+               for candidate in candidates for faction in FACTIONS}
+    extra_sides = [index % 2 for index in range(len(faction_pairs))]
+    random.shuffle(extra_sides)
+    mirrored, extra = divmod(count, 2)
+    map_slots = mirrored + extra
+    # Keep all single games after the mirrored pairs so only the paired games share a pair index.
+    for repeat in range(map_slots):
+        for faction_index, (first_faction, second_faction) in enumerate(faction_pairs):
+            for matchup_index, (first, second) in enumerate(matchups):
+                # Each comparison gets consecutive map slots before cycling through the pool.
+                comparison = faction_index * len(matchups) + matchup_index
+                map_name = maps[(comparison * map_slots + repeat) % len(maps)]
+                first_entry, second_entry = entries[first.id, first_faction], entries[second.id, second_faction]
+                if repeat < mirrored:
+                    yield map_name, first_entry, second_entry
+                    yield map_name, second_entry, first_entry
+                elif (extra_sides[faction_index] + matchup_index) % 2:
+                    yield map_name, second_entry, first_entry
+                else:
+                    yield map_name, first_entry, second_entry
+
+
+def matrix(candidates: list[Candidate], maps: list[str], mode: str, *, seed: int = 0,
+           pairs_per_matchup: int | None = None, games_per_faction_pair: int | None = None,
            ) -> Iterator[tuple[str, Candidate, Candidate]]:
     if mode == "sweep":
         baseline = candidates[-1]
@@ -123,14 +157,17 @@ def matrix(candidates: list[Candidate], maps: list[str], mode: str, *, seed: int
     rotation = list(candidates)
     if len(rotation) % 2:
         rotation.append(None)
-    rounds = []
+    matchups = []
     for _ in range(len(rotation) - 1):
-        rounds.append([(rotation[index], rotation[-(index + 1)]) for index in range(len(rotation) // 2)
-                       if rotation[index] is not None and rotation[-(index + 1)] is not None])
+        matchups.extend((rotation[index], rotation[-(index + 1)]) for index in range(len(rotation) // 2)
+                        if rotation[index] is not None and rotation[-(index + 1)] is not None)
         # Each player meets one opponent per round, with one bye for an odd roster.
         rotation.insert(1, rotation.pop())
-    appearances: Counter[str] = Counter()
     random = Random(seed)
+    if games_per_faction_pair is not None:
+        yield from _faction_pairing_games(candidates, matchups, maps, games_per_faction_pair, random)
+        return
+    appearances: Counter[str] = Counter()
 
     def with_faction(candidate: Candidate) -> Candidate:
         if candidate.faction_policy == "Rotate":
@@ -140,26 +177,21 @@ def matrix(candidates: list[Candidate], maps: list[str], mode: str, *, seed: int
             faction = random.choice(FACTIONS)
         else:
             return candidate
-        return replace(candidate, player=replace(candidate.player, faction=faction),
-                       label=f"{candidate.profile_label} · {faction}")
+        return _with_faction(candidate, faction)
 
-    pair_index = 0
-    for map_index in range(len(maps)):
-        for round_pairs in rounds:
-            for first, second in round_pairs:
-                map_name = maps[(map_index + pair_index) % len(maps)]
-                first, second = with_faction(first), with_faction(second)
-                yield map_name, first, second
-                yield map_name, second, first
-                pair_index += 1
-        pair_index = 0
+    for map_index in range(len(maps) if pairs_per_matchup is None else pairs_per_matchup):
+        for matchup_index, (first, second) in enumerate(matchups):
+            map_name = maps[(map_index + matchup_index) % len(maps)]
+            first, second = with_faction(first), with_faction(second)
+            yield map_name, first, second
+            yield map_name, second, first
 
 
 def paired_score(candidate_id: str, games: list[dict]) -> tuple[int, float | None]:
     """Score only clean, decided matches with the same opponent and swapped sides."""
     pairs: dict[tuple, dict] = {}
     for game in games:
-        if not isinstance(game, dict):
+        if not isinstance(game, dict) or ("pair_index" in game and game["pair_index"] is None):
             continue
         outcome = game.get("outcome")
         errors = game.get("script_errors_by_side")
@@ -196,11 +228,13 @@ def rankings(candidates: list[Candidate], games: list[dict]) -> list[dict]:
         }
         for candidate in candidates
     }
+    games_by_candidate = defaultdict(list)
     for game in games:
         outcome = game["outcome"]
         if outcome == "cancelled":
             continue
         for side in ("side1", "side2"):
+            games_by_candidate[game[side]].append(game)
             row = rows[game[side]]
             row["games"] += 1
             script_errors = game["script_errors_by_side"][side]
@@ -227,7 +261,7 @@ def rankings(candidates: list[Candidate], games: list[dict]) -> list[dict]:
             row["win_rate"] = row["wins"] / decided
         if durations:
             row["average_duration_seconds"] = round(sum(durations) / len(durations), 2)
-        count, rate = paired_score(candidate.id, games)
+        count, rate = paired_score(candidate.id, games_by_candidate[candidate.id])
         row["valid_pairs"] = count
         row["paired_win_rate"] = rate
         row["promotable"] = (candidate.promotable and count >= MIN_PROMOTION_PAIRS

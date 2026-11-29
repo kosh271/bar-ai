@@ -307,7 +307,7 @@ def create_server(studio: StudioClient):
     @register_tool(annotations=read_only)
     def get_run_status(run_id: str | None = None) -> dict[str, Any]:
         """Check the current or most recent Studio operation. Pass its ID to avoid reading a different run."""
-        status = studio.request("/api/match/status")
+        status = studio.request("/api/match/status", experiment_details=0)
         if run_id is not None and status.get("id") != run_id:
             raise StudioError("That run is no longer the current Studio operation. Check saved match or experiment history.")
         return _status(status)
@@ -321,7 +321,7 @@ def create_server(studio: StudioClient):
         """
         if not 0 <= offset <= 2**31 - 1 or not 1 <= limit <= 100:
             raise StudioError("Use a nonnegative offset up to 2147483647 and a limit from 1 to 100.")
-        snapshot = studio.request("/api/match/status")
+        snapshot = studio.request("/api/match/status", experiment_details=0)
         if snapshot.get("operation") != "match" or snapshot.get("id") != run_id:
             raise StudioError("The requested queue is no longer current. Use list_matches for saved results.")
         games = snapshot["games"]
@@ -367,17 +367,7 @@ def create_server(studio: StudioClient):
     @register_tool(annotations=read_only)
     def get_experiment(experiment_id: str, game_offset: int = 0, game_limit: int = 20) -> dict[str, Any]:
         """Read standings, provenance, and a page of an experiment's schedule and game results."""
-        if game_offset < 0 or not 1 <= game_limit <= 100:
-            raise StudioError("Use a nonnegative game offset and a game limit from 1 to 100.")
-        saved = studio.request("/api/experiment/history", id=experiment_id)["experiment"]
-        experiment = dict(saved)
-        end = game_offset + game_limit
-        total = 0
-        for field in ("games", "schedule"):
-            if isinstance(rows := saved.get(field), list):
-                total = max(total, len(rows))
-                experiment[field] = rows[game_offset:end]
-        return {"experiment": experiment, "total_games": total, "next_game_offset": end if end < total else None}
+        return studio.request("/api/experiment/history", id=experiment_id, offset=game_offset, limit=game_limit)
 
     @register_tool(annotations=read_only)
     def preview_sweep_literal(
@@ -416,16 +406,23 @@ def create_server(studio: StudioClient):
     @register_tool(annotations=starts_work)
     def start_experiment(
         game: str, maps: list[str], players: list[Player], game_minutes: int,
-        game_limit: int, real_time_seconds: int, mode: Literal["tournament", "sweep"],
+        game_limit: int | None = None, real_time_seconds: int | None = None,
+        mode: Literal["tournament", "sweep"] = "tournament",
         sweep: Sweep | None = None, seed: int | None = None,
         parallel_games: int | None = None, start_options: StartOptions | None = None,
+        limit_mode: Literal["max_games", "coverage", "resolution", "faction_pairings"] = "max_games",
+        win_rate_step: int | None = None, games_per_faction_pair: int | None = None,
     ) -> dict[str, Any]:
         """Start a round-robin tournament or numeric parameter sweep. Players use short_name, version, profile,
         faction, and ally (0 or 1). Tournaments also support Rotate and Random factions. A sweep uses a first
         player, an installed opponent, and a sweep object with workspace project, profile, path, one-based
         line and column, and numeric values. Supply the last-read file sha256 to guard the literal
-        selection against concurrent edits. game_minutes is simulated per game, real_time_seconds is a budget
-        for the whole run. If supplied, parallel_games changes the shared limit for concurrent games.
+        selection against concurrent edits. game_minutes is simulated per game. real_time_seconds caps the whole
+        run and is optional for tournaments. Use game_limit with max_games, coverage for one side-swapped pair
+        per matchup and map, or resolution with win_rate_step in percentage points and enough mirrored games
+        per matchup across the maps. Use faction_pairings with games_per_faction_pair to give each profile
+        all three factions and schedule exactly that many games for each of the nine faction assignments per
+        profile matchup across the selected maps. If supplied, parallel_games changes the shared limit for concurrent games.
         Poll get_run_status for preparation errors, progress, and the experiment ID."""
         return _status(studio.request("/api/experiment/start", {
             **studio.installation(), "game": game, "maps": maps,
@@ -433,6 +430,7 @@ def create_server(studio: StudioClient):
             "minutes": game_minutes, "game_limit": game_limit, "seconds_limit": real_time_seconds,
             "mode": mode, "sweep": sweep.model_dump(exclude_none=True) if sweep else None, "seed": seed,
             "parallel_games": parallel_games, "start_options": start_options.model_dump() if start_options else None,
+            "limit_mode": limit_mode, "win_rate_step": win_rate_step, "games_per_faction_pair": games_per_faction_pair,
         }))
 
     @register_tool(annotations=changes_state)
@@ -476,7 +474,8 @@ def _status(state: dict) -> dict:
         result["summary"] = completed["summary"]
     if experiment := state.get("experiment"):
         fields = ("id", "mode", "state", "game", "maps", "scheduled_games", "completed_games",
-                  "stop_reason", "paused", "pause_requested", "elapsed_seconds", "coverage", "best_candidate_id")
+                  "stop_reason", "paused", "pause_requested", "elapsed_seconds", "coverage", "best_candidate_id",
+                  "limit_mode", "win_rate_step", "games_per_faction_pair", "seconds_limit")
         result["experiment"] = {field: experiment[field] for field in fields if field in experiment}
     return result
 

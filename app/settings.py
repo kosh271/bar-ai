@@ -189,15 +189,27 @@ def _studio_preferences(value: object) -> dict:
         draft = value[mode]
         fields = {"game", "maps", "minutes", "game_limit", "seconds_limit"}
         fields |= {"players"} if mode == "tournament" else {"baseline", "values"}
+        extras = {"start_options", "seed", "game_selected"}
+        if mode == "tournament":
+            extras |= {"limit_mode", "win_rate_step", "games_per_faction_pair"}
         if (not isinstance(draft, dict)
-                or not fields <= draft.keys() <= fields | {"start_options", "seed", "game_selected"}
+                or not fields <= draft.keys() <= fields | extras
                 or not _preference_text(draft["game"])
                 or ("game_selected" in draft and type(draft["game_selected"]) is not bool)
                 or ("seed" in draft and draft["seed"] is not None
                     and (type(draft["seed"]) is not int or not 0 <= draft["seed"] < 2**32))
                 or not all(type(draft[key]) is int and 1 <= draft[key] <= limit for key, limit in
-                           (("minutes", 2147483647 // 1800), ("game_limit", 100), ("seconds_limit", 21600)))):
+                           (("minutes", 2147483647 // 1800), ("game_limit", 100)))
+                or ((mode == "sweep" or draft["seconds_limit"] is not None)
+                    and (type(draft["seconds_limit"]) is not int or not 1 <= draft["seconds_limit"] <= 21600))):
             raise SettingsError(f"Invalid Studio {mode} preferences.")
+        limit_mode = draft.get("limit_mode", "max_games")
+        win_rate_step = draft.get("win_rate_step", 5)
+        games_per_faction_pair = draft.get("games_per_faction_pair", 2)
+        if (limit_mode not in ("max_games", "coverage", "resolution", "faction_pairings")
+                or type(win_rate_step) is not int or not 1 <= win_rate_step <= 100
+                or type(games_per_faction_pair) is not int or not 1 <= games_per_faction_pair <= 100):
+            raise SettingsError("Invalid Studio tournament game budget.")
         if "start_options" in draft:
             validate_start_options(draft["start_options"])
         maps = draft["maps"]

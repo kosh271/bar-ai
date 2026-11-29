@@ -39,6 +39,16 @@ class ExperimentDesignTests(unittest.TestCase):
         self.assertEqual(games, list(matrix(candidates, ["A", "B"], "tournament", seed=10)))
         self.assertNotEqual(games, list(matrix(candidates, ["A", "B"], "tournament", seed=20)))
 
+    def test_faction_pairings_use_every_map_when_enough_game_pairs_are_scheduled(self):
+        maps = [str(index) for index in range(16)]
+        games = list(matrix([candidate("v1"), candidate("v2")], maps, "tournament", games_per_faction_pair=4))
+        self.assertEqual({map_name for map_name, _, _ in games}, set(maps))
+        by_factions = {}
+        for map_name, first, second in games[::2]:
+            by_factions.setdefault((first.player.faction, second.player.faction), set()).add(map_name)
+        self.assertEqual(len(by_factions), 9)
+        self.assertTrue(all(len(played_maps) == 2 for played_maps in by_factions.values()))
+
     def test_promotion_needs_a_majority_of_at_least_two_clean_pairs(self):
         entries = [candidate("v", eligible=True), candidate("b")]
         losing = [result("A", "v", "b", "side1"), result("A", "b", "v", "side1")]

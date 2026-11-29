@@ -126,6 +126,28 @@ class StudioServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual([entry["run_dir"] for entry in history["history"]], ["match-first"])
 
+    def test_experiment_status_and_history_can_omit_large_game_lists(self):
+        service = self.server.match_service
+        experiment_id = "e" * 32
+        record = {"id": experiment_id, "mode": "tournament", "state": "completed",
+                  "games": [{"index": 1}, {"index": 2}], "schedule": [{"index": i} for i in range(1, 5)]}
+        workspace = service._experiment_workspace(experiment_id)
+        workspace.mkdir(parents=True)
+        service._save_experiment(workspace, record, None)
+        service._state.update(id=experiment_id, operation="experiment", state="completed", experiment=record,
+                              result={"summary": "Experiment complete.", "experiment": record})
+        status, snapshot, _ = self._request("/api/match/status?experiment_details=0")
+        self.assertEqual(status, 200)
+        self.assertNotIn("games", snapshot["experiment"])
+        self.assertNotIn("schedule", snapshot["experiment"])
+        self.assertEqual(snapshot["result"], {"summary": "Experiment complete."})
+        status, page, _ = self._request(f"/api/experiment/history?id={experiment_id}&offset=1&limit=2")
+        self.assertEqual(status, 200)
+        self.assertEqual(page["experiment"]["games"], [{"index": 2}])
+        self.assertEqual(page["experiment"]["schedule"], [{"index": 2}, {"index": 3}])
+        self.assertEqual((page["total_games"], page["next_game_offset"]), (4, 3))
+        self.assertEqual(self._request(f"/api/experiment/history?id={experiment_id}")[1]["experiment"], record)
+
     def test_delete_experiment_results_preserves_active_experiments_and_match_artifacts(self):
         service = self.server.match_service
         older, current = "1" * 32, "2" * 32
@@ -404,6 +426,17 @@ class StudioServerTests(unittest.TestCase):
             self.assertEqual(self._request(start_path, method="POST", body=spec)[1]["operation"], "experiment")
             start.assert_called_once_with("bar", "engine", "Game", ["Map"], 1, 2, 60, "tournament", [],
                                           sweep=None, parallel_games=None, start_options=start_options)
+            spec = {key: value for key, value in spec.items() if key not in ("game_limit", "seconds_limit")}
+            spec.update(limit_mode="resolution", win_rate_step=5)
+            self.assertEqual(self._request(start_path, method="POST", body=spec)[0], 200)
+            self.assertEqual(start.call_args.args[5:7], (None, None))
+            self.assertEqual(start.call_args.kwargs["limit_mode"], "resolution")
+            self.assertEqual(start.call_args.kwargs["win_rate_step"], 5)
+            spec.pop("win_rate_step")
+            spec.update(limit_mode="faction_pairings", games_per_faction_pair=3)
+            self.assertEqual(self._request(start_path, method="POST", body=spec)[0], 200)
+            self.assertEqual(start.call_args.kwargs["limit_mode"], "faction_pairings")
+            self.assertEqual(start.call_args.kwargs["games_per_faction_pair"], 3)
         self.assertEqual(self._request("/api/experiment/history")[1], {"experiments": []})
         self.assertEqual(self._request("/api/experiment/pause", method="POST", body={"id": "e", "paused": 1})[0], 400)
         self.assertEqual(self._request("/api/experiment/pause", method="POST", body={"paused": True})[0], 400)
@@ -587,6 +620,15 @@ class StudioServerTests(unittest.TestCase):
         self.assertEqual(state["preferences"], payload)
         self.assertEqual(state["projects"][0]["key"], "ExampleAI")
         self.assertEqual(self._request("/api/preferences", method="POST", body={"workspace": []})[0], 400)
+
+    def test_faction_pairing_budget_preferences_round_trip(self):
+        draft = {"game": "Game", "maps": ["Map"], "minutes": 12, "game_limit": 24, "seconds_limit": None,
+                 "players": [], "limit_mode": "faction_pairings", "games_per_faction_pair": 3}
+        payload = {"tournament": draft}
+        self.assertEqual(self._request("/api/preferences", method="POST", body=payload)[0], 200)
+        self.assertEqual(self._request("/api/state")[1]["preferences"], payload)
+        invalid = {"tournament": {**draft, "games_per_faction_pair": True}}
+        self.assertEqual(self._request("/api/preferences", method="POST", body=invalid)[0], 400)
 
     def test_closing_one_tab_keeps_server_open_until_last_tab_closes(self):
         with (
