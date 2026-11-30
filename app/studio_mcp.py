@@ -410,6 +410,7 @@ def create_server(studio: StudioClient):
         mode: Literal["tournament", "sweep"] = "tournament",
         sweep: Sweep | None = None, seed: int | None = None,
         parallel_games: int | None = None, start_options: StartOptions | None = None,
+        record_demo: bool = False,
         limit_mode: Literal["max_games", "coverage", "resolution", "faction_pairings"] = "max_games",
         win_rate_step: int | None = None, games_per_faction_pair: int | None = None,
     ) -> dict[str, Any]:
@@ -430,6 +431,7 @@ def create_server(studio: StudioClient):
             "minutes": game_minutes, "game_limit": game_limit, "seconds_limit": real_time_seconds,
             "mode": mode, "sweep": sweep.model_dump(exclude_none=True) if sweep else None, "seed": seed,
             "parallel_games": parallel_games, "start_options": start_options.model_dump() if start_options else None,
+            "record_demo": record_demo,
             "limit_mode": limit_mode, "win_rate_step": win_rate_step, "games_per_faction_pair": games_per_faction_pair,
         }))
 
