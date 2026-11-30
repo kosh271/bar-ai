@@ -32,7 +32,7 @@ from typing import Callable
 
 from . import discovery, headless, installation, project_history, settings, studio_experiments, studio_storage
 from .unit_catalog import valid_catalog
-from .system_capacity import game_capacity
+from .system_capacity import default_parallel_games, game_capacity
 
 
 _operation_lock = threading.Lock()
@@ -128,7 +128,7 @@ class MatchService:
         self._active_games: dict[int, GameExecution] = {}
         self._batches: list[MatchBatch] = []
         self._processor_cores, self._memory_bytes = game_capacity()
-        self._parallel_games = 1
+        self._parallel_games = default_parallel_games(self._processor_cores, self._memory_bytes)
         self._accept_matches = False
         self._admitting_to_queue: str | None = None
         self._history_lock = threading.Lock()

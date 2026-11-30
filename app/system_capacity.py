@@ -6,6 +6,18 @@ import struct
 from pathlib import Path
 
 
+GAME_MEMORY_BYTES = 6_000_000_000
+GAME_CPU_PERCENT = 5
+GAME_RESOURCE_PERCENT = 75
+
+
+def default_parallel_games(cores: int, memory_bytes: int | None) -> int:
+    if memory_bytes is None:
+        return 1
+    memory_slots = memory_bytes * GAME_RESOURCE_PERCENT // (100 * GAME_MEMORY_BYTES)
+    return min(cores, GAME_RESOURCE_PERCENT // GAME_CPU_PERCENT, memory_slots)
+
+
 def game_capacity() -> tuple[int, int | None]:
     cores = None
     memory = None
@@ -46,6 +58,6 @@ def game_capacity() -> tuple[int, int | None]:
             pass
         try:
             memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
-        except (OSError, ValueError):
+        except (AttributeError, OSError, ValueError):
             pass
     return cores or os.cpu_count() or 1, memory if memory and memory > 0 else None

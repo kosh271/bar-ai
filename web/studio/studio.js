@@ -3207,12 +3207,12 @@ async function loadMatchHistory(offset = state.match.historyOffset) {
     renderMatchHistory($("match-history-body"));
     $("match-history-pagination")?.update?.();
 }
-const gameMemoryBytes = 5_000_000_000;
+const gameMemoryBytes = 6_000_000_000;
 
 function gameMemoryWarning(games, memoryBytes) {
     if (!games || !memoryBytes || 4 * games * gameMemoryBytes <= 3 * memoryBytes) return "";
     const percent = games * gameMemoryBytes / memoryBytes * 100;
-    return `${games} parallel games could use ${games * 5} GB of RAM, about ${percent.toFixed(1)}% of system memory. This exceeds 75%.`;
+    return `${games} parallel games could use ${games * gameMemoryBytes / 1e9} GB of RAM, about ${percent.toFixed(1)}% of system memory. This exceeds 75%.`;
 }
 
 function gameParallelControl() {
@@ -3239,7 +3239,11 @@ function gameParallelControl() {
         if (current.textContent !== currentText) current.textContent = currentText;
         const draft = input.checkValidity() ? Number(input.value) : 0;
         const active = state.match.snapshot?.active_games ?? 0;
-        const text = gameMemoryWarning(Math.max(draft, limit, active), capacity.memory_bytes);
+        const games = Math.max(draft, limit, active);
+        const cpu = games * 5;
+        const text = [gameMemoryWarning(games, capacity.memory_bytes),
+            cpu > 75 ? `${games} parallel games could use about ${cpu}% of system CPU capacity.` : ""]
+            .filter(Boolean).join(" ");
         if (warning.textContent !== text) warning.textContent = text;
         warning.hidden = !text;
     };

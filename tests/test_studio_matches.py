@@ -80,6 +80,7 @@ class MatchServiceTests(unittest.TestCase):
         self.installation = Installation(self.root / "bar", self.root / "bar" / "data",
                                          ("engine",), "engine", "", None)
         self.service = MatchService(self.root)
+        self.service.set_parallel_games(1)
         selected = patch.object(self.service, "_selected", return_value=(self.installation, self.root / "engine"))
         storage = patch.object(self.service, "_prepare_storage", return_value=self.root / "cache")
         temp = patch("app.studio_matches.tempfile.mkdtemp", return_value=str(self.root / "scan"))
@@ -583,6 +584,7 @@ class BenchmarkSeriesAndHistoryTests(unittest.TestCase):
         (stock / "SkirmishAI.dll").write_bytes(b"dll")
         self.installation = Installation(self.bar_root, self.data, (self.engine,), self.engine, "", None)
         self.service = MatchService(self.root, projects_root=self.projects)
+        self.service.set_parallel_games(1)
         for mock in (
             patch.object(self.service, "_selected", return_value=(self.installation, self.data / "engine" / self.engine)),
             patch("app.studio_matches.discovery.engine_readiness", return_value=()),
@@ -904,6 +906,13 @@ class BenchmarkSeriesAndHistoryTests(unittest.TestCase):
         self.assertTrue(dirty_entry["projects"][0]["uncheckpointed_changes"])
         self.assertTrue(dirty_entry["projects"][0]["install_drift"])
         self.assertFalse(dirty_entry["projects"][0]["clean"])
+
+    def test_default_parallel_games_observes_cpu_and_memory_budgets(self):
+        for cores, memory, expected in ((32, 64_000_000_000, 8), (32, 128_000_000_000, 15),
+                                        (4, 128_000_000_000, 4), (8, 7_000_000_000, 0), (8, None, 1)):
+            with self.subTest(cores=cores, memory=memory):
+                with patch("app.studio_matches.game_capacity", return_value=(cores, memory)):
+                    self.assertEqual(MatchService(self.root).capacity()["parallel_games"], expected)
 
     def test_tournament_budget_modes_cover_every_pairing_without_a_wall_clock_limit(self):
         self.scan()

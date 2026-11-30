@@ -85,6 +85,10 @@ round the count up. The step describes the possible reported win rates.
 budget. Leave the tournament real-time limit blank to let the schedule finish.
 The game-time limit still applies to each game.
 
+Studio defaults to a parallel game count based on installed memory and CPU.
+It budgets 6 GB of RAM and 5% of CPU capacity per game, with a 75% target for
+each resource. You can adjust the limit in Studio.
+
 Within a mirrored pair, tournaments keep the map and factions and swap the
 starting sides. Results show how much of the schedule ran,
 the seed used to resolve random factions, and the exact planned games. A sweep
