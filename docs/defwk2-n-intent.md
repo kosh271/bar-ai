@@ -2,7 +2,7 @@
 
 What the DefWk2-N AI profile (project Willtest, copied from Defensive Wk2) is supposed to do, and why. This is the target to judge changes against. How it is implemented, the settings and the test results are in [nuke-programme-and-scout-swarm.md](nuke-programme-and-scout-swarm.md).
 
-Last updated 2026-11-26.
+Last updated 2026-11-27.
 
 ## The idea
 
@@ -76,8 +76,8 @@ Separate resource clusters, away from both the front and the main base, so they 
 | Nothing launches outside a volley | The controlled witness observed shots inside the release window. An earlier native attack order can still fire during the following stop grace period |
 | Scout swarm formation and axis | Scouts gather and leave together, then explore on the stock task |
 | Outrigger size by 60 minutes | Not reached in test games: the first stage finished at about 41 to 54 minutes |
-| Navy, nuclear submarines | Never exercised in a test. Submarines also need the extra units option switched on |
-| Tactical and EMP fire | Launchers get built; no test has shown one firing |
+| Navy, nuclear submarines | An advanced shipyard passed the combined launcher cap test with Extra Units enabled. Submarine volley firing is still unverified |
+| Tactical and EMP fire | Both profiles completed Perditions in the paired Legion games. The tactical companion also let all three launcher types fire and hit in controlled tests |
 
 ## How to judge a change
 

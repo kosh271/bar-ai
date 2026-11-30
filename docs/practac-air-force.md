@@ -33,7 +33,7 @@ Wave orders do not check the metal bank (the AI spends metal as it arrives, so a
 
 ## Focused strikes with the companion
 
-Select **Willtest Bot Companion air-strike** and the updated PracTac profile. Strike aircraft gather at base on hold fire and seek valuable targets in line of sight, including anti-nukes, strategic launchers and advanced economy.
+Select the **Willtest Bot Companion full-walls** game for your BAR build and the updated PracTac profile. Strike aircraft gather at base on hold fire and seek valuable targets in line of sight, including anti-nukes, strategic launchers and advanced economy. This companion also includes the terrain and tactical missile features shared with DefWk2-N.
 
 - Liches can launch once at least two are ready. The group apportions its payload across targets in one area based on their remaining health. Each Liche turns for home after releasing its payload.
 - Dragons and Tyrannuses launch with 10 to 30 healthy aircraft of one model. They concentrate their fire on one target and can attack another valuable unit in the same area. If scouts lose sight of a target during the approach, the wing can move briefly toward its last known position to regain sight. Damaged aircraft returning to base can receive repair orders.
@@ -67,6 +67,8 @@ Heavy mode only helps against heavy units and commanders. Expensive buildings (f
 ## Throughput limits
 
 A Liche is 2200 metal and 46000 energy and takes about 75 seconds in an advanced plant with 4 nano turrets. Ten take over 12 minutes in one plant, before any fighter replacement. In the early test games PracTac made 75 to 90 metal a second at 45 to 60 minutes. Ten Liches cost 22000 metal, around 5 minutes of the whole income. Factory throughput, aircraft losses and the release timeout determine how many are ready together.
+
+Each air plant tracks its own turns for routine production, fighter replacement and gunships. It hands every fourth eligible request back to the normal factory logic. New plants start at different points in this cycle so their first routine-production turns are spread out.
 
 ## Tuning
 
