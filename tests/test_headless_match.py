@@ -182,6 +182,36 @@ class HeadlessMatchTests(unittest.TestCase):
         self.assertEqual(second["stats"], {"metal_produced": 28, "units_produced": 7})
         self.assertEqual(summary["unassigned_ai"]["factory"], "armvp")
 
+    def test_tactical_launcher_telemetry_preserves_missing_shot_evidence(self):
+        log = "\n".join((
+            "[f=0000900] Studio tactical experience: team=0 unit=24 type=armemp gained=0.00000000 kills=0",
+            "[f=0000900] Studio tactical shots: team=0 unit=24 type=armemp observed=3",
+            "[f=0000900] Studio tactical experience: team=1 unit=39 type=cortron gained=0.25000000 kills=2",
+            "[f=0000900] Studio tactical shots: team=99 unit=40 type=cortron observed=5",
+        ))
+        with tempfile.TemporaryDirectory() as directory:
+            summary = headless.match_telemetry(Path(directory), self.players, log, log)
+        self.assertEqual(summary["teams"][0]["tactical_launchers"], [
+            {"unit": 24, "type": "armemp", "experience": 0.0, "kills": 0, "shots_observed": 3},
+        ])
+        self.assertEqual(summary["teams"][1]["tactical_launchers"], [
+            {"unit": 39, "type": "cortron", "experience": 0.25, "kills": 2, "shots_observed": None},
+        ])
+
+    def test_script_load_paths_do_not_count_as_runtime_failures(self):
+        log = "\n".join((
+            r"[f=-000001] Skirmish AI <AI-1>: Load script: D:\work\failed-task\script\hard\main.as",
+            "[f=-000001] Skirmish AI <AI-1>: AI 1.6.29 (0) Initialized!",
+            r"[f=-000001] Skirmish AI <AI-1>: Load script: D:\work\missing-assets\script\normal\main.as",
+            "[f=-000001] Skirmish AI <AI-1>: AI 1.6.29 (1) Initialized!",
+            "[f=0000900] Skirmish AI <AI-1>: [Team 1] AngelScript runtime exception: null pointer",
+        ))
+        with tempfile.TemporaryDirectory() as directory:
+            summary = headless.match_telemetry(Path(directory), self.players, log, log)
+        self.assertEqual(summary["ai_script_errors"], 1)
+        self.assertEqual(summary["teams"][0]["ai_script_errors"], 0)
+        self.assertEqual(summary["teams"][1]["ai_script_errors"], 1)
+
     def test_partial_telemetry_and_diagnostics(self):
         with tempfile.TemporaryDirectory() as directory:
             run = Path(directory)

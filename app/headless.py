@@ -588,6 +588,10 @@ def _ai_telemetry() -> dict:
 
 
 def _count_script_diagnostic(team: dict, message: str) -> None:
+    # A successful load contains an arbitrary filesystem path, which may itself
+    # include words such as "failed" or "missing".
+    if message.lstrip().casefold().startswith("load script:"):
+        return
     if _AI_COMPILE_ERROR.search(message) or _AI_RUNTIME_ERROR.search(message):
         team["ai_script_errors"] += 1
     elif _AI_SCRIPT_WARNING.search(message):
@@ -611,6 +615,15 @@ def _ai_event(team: dict, message: str) -> None:
     _count_script_diagnostic(team, message)
 
 
+_TACTICAL_EXPERIENCE = re.compile(
+    r"^Studio tactical experience: team=(\d+) unit=(\d+) type=(armemp|cortron|legperdition) "
+    r"gained=(\d+(?:\.\d+)?) kills=(\d+)$"
+)
+_TACTICAL_SHOTS = re.compile(
+    r"^Studio tactical shots: team=(\d+) unit=(\d+) type=(armemp|cortron|legperdition) observed=(\d+)$"
+)
+
+
 def match_telemetry(run: Path, players: list[Player], log: str, output: str) -> dict:
     teams = [
         {**_ai_telemetry(), "team": index, "side": player.ally + 1, "ai": player.name or player.short_name,
@@ -624,6 +637,7 @@ def match_telemetry(run: Path, players: list[Player], log: str, output: str) -> 
     unassigned = _ai_telemetry()
     pending: dict[str, dict] = {}
     game_over = terminal = defeated = last = None
+    tactical: dict[tuple[int, int, str], dict] = {}
     end_stats = _end_stats(run)
     timestamp = re.compile(r"^\[t=[^\]]+\]\s*")
     logged = Counter(timestamp.sub("", line.strip()) for line in log.splitlines())
@@ -655,6 +669,21 @@ def match_telemetry(run: Path, players: list[Player], log: str, output: str) -> 
                 team_id, stats = parsed_stats
                 if team_id < len(teams):
                     teams[team_id]["stats"].update(stats)
+            experience = _TACTICAL_EXPERIENCE.fullmatch(message)
+            shots = _TACTICAL_SHOTS.fullmatch(message)
+            if experience or shots:
+                record = experience or shots
+                team_id, unit_id, unit_type = int(record[1]), int(record[2]), record[3]
+                if team_id < len(teams):
+                    launcher = tactical.setdefault((team_id, unit_id, unit_type), {
+                        "unit": unit_id, "type": unit_type, "experience": None,
+                        "kills": None, "shots_observed": None,
+                    })
+                    if experience:
+                        launcher.update(experience=float(experience[4]), kills=int(experience[5]))
+                    else:
+                        launcher["shots_observed"] = int(shots[4])
+                continue
             tagged = _AI_TAG.search(message)
             if not tagged:
                 if _AI_COMPILE_ERROR.search(message) or _AI_SCRIPT_WARNING.search(message) or (
@@ -685,6 +714,8 @@ def match_telemetry(run: Path, players: list[Player], log: str, output: str) -> 
         unassigned["ai_script_warnings"] += events["ai_script_warnings"]
         if not unassigned["script_path"]:
             unassigned.update(script_path=events["script_path"], profile_loaded=events["profile_loaded"])
+    for (team_id, _unit_id, _unit_type), launcher in tactical.items():
+        teams[team_id].setdefault("tactical_launchers", []).append(launcher)
     for team in teams:
         team["stats"].update(end_stats.get(team["team"], {}))
     end_frame = next((frame for frame in (game_over, terminal, defeated, last) if frame is not None), None)
