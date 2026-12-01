@@ -907,6 +907,36 @@ class BenchmarkSeriesAndHistoryTests(unittest.TestCase):
         self.assertTrue(dirty_entry["projects"][0]["install_drift"])
         self.assertFalse(dirty_entry["projects"][0]["clean"])
 
+    def test_project_snapshot_checks_each_selected_runtime_and_profile(self):
+        project = self.projects / "AI"
+        project.mkdir()
+        (project / "project.json").write_text("{}", encoding="utf-8")
+        native_version = "1-" + "a" * 16
+        status = {
+            "status": "up_to_date",
+            "deployments": [
+                {"version": "1", "profiles": [{"key": "hard"}]},
+                {"version": native_version, "profiles": [{"key": "dev"}]},
+            ],
+            "pending_profiles": [{"key": "needs-build", "status": "build_required"}],
+        }
+        stock = Player("AI", "1", "hard", "Armada", 0, "Stock")
+        custom = Player("AI", native_version, "dev", "Cortex", 1, "Custom")
+        unmanaged = Player("AI", "stable", "dev", "Cortex", 1, "Unmanaged")
+        wrong_profile = Player("AI", native_version, "needs-build", "Cortex", 1, "Old native")
+        with patch("app.studio_matches.installation.inspect_status", return_value=status), patch(
+            "app.studio_matches.project_history.status_summary",
+            return_value={"checkpoint": "a" * 40, "dirty": False},
+        ):
+            clean, = self.service._capture_project_snapshots([stock, custom], self.data, self.engine)
+            self.assertTrue(clean["clean"])
+            for other in (unmanaged, wrong_profile):
+                with self.subTest(other=other):
+                    drift, = self.service._capture_project_snapshots([stock, other], self.data, self.engine)
+                    self.assertEqual(drift["install_status"], "version_drift")
+                    self.assertTrue(drift["install_drift"])
+                    self.assertFalse(drift["clean"])
+
     def test_default_parallel_games_observes_cpu_and_memory_budgets(self):
         for cores, memory, expected in ((32, 64_000_000_000, 8), (32, 128_000_000_000, 15),
                                         (4, 128_000_000_000, 4), (8, 7_000_000_000, 0), (8, None, 1)):

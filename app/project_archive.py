@@ -9,11 +9,41 @@ import tempfile
 import zipfile
 import zlib
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Callable, Iterable, Iterator
 
-from . import project_history, projects
+from . import native_runtime, project_history, projects
 
-MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
+MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
+MAX_ARCHIVE_EXPANDED_BYTES = 768 * 1024 * 1024
+
+
+def _workspace_limits() -> Callable[[tuple[str, ...], int, int], None]:
+    text_total = total = 0
+
+    def check(parts: tuple[str, ...], size: int, count: int) -> None:
+        nonlocal text_total, total
+        total += size
+        if total > MAX_ARCHIVE_EXPANDED_BYTES:
+            raise projects.ProjectError("Expanded project archive exceeds its size limit.")
+        if ((len(parts) == 2 and parts[0] == native_runtime.RUNTIME_DIR)
+                or (len(parts) == 4 and parts[0] == "profiles" and parts[2] == native_runtime.RUNTIME_DIR)):
+            native_limit = native_runtime.file_limit(parts[-1])
+            if native_limit is not None:
+                projects.check_workspace_size(0, text_total, count)
+                if size > native_limit:
+                    raise projects.ProjectError("Native runtime archive entry exceeds its size limit.")
+                return
+        text_total += size
+        projects.check_workspace_size(size, text_total, count)
+
+    return check
+
+
+def _validate_runtimes(project: Path, profiles: Iterable[str], *, verify_source_crc: bool = False) -> None:
+    native_runtime.attached(project, verify_source_crc=verify_source_crc)
+    for key in profiles:
+        profile = projects._profile_path(project, key)
+        native_runtime.profile_attachment(profile, verify_source_crc=verify_source_crc)
 
 
 def write(project: Path, output: BinaryIO) -> None:
@@ -22,7 +52,9 @@ def write(project: Path, output: BinaryIO) -> None:
 
     if projects._is_link(project):
         raise projects.ProjectError("Project cannot be a link.")
-    count = total = 0
+    _validate_runtimes(project, (key for key, _name in projects.list_profiles(project)))
+    count = 0
+    check = _workspace_limits()
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for root, directories, filenames in os.walk(project, onerror=walk_error):
             parent = Path(root)
@@ -33,24 +65,23 @@ def write(project: Path, output: BinaryIO) -> None:
                 if projects.is_private_path_name(name) or projects._is_link(path):
                     continue
                 relative = path.relative_to(project).as_posix()
-                projects.workspace_path_parts(relative)
+                parts = projects.workspace_path_parts(relative)
                 info = path.stat()
                 if not stat.S_ISREG(info.st_mode):
                     raise projects.ProjectError(f"Project contains a non-regular file: {relative}")
-                total += info.st_size
                 count += 1
-                projects.check_workspace_size(info.st_size, total, count)
+                check(parts, info.st_size, count)
                 archive.write(path, relative)
     if output.tell() > MAX_ARCHIVE_BYTES:
         raise projects.ProjectError("Compressed project archive exceeds its size limit.")
 
 
-def _extract(archive: zipfile.ZipFile, staged: Path) -> None:
+def _checked_members(
+    archive: zipfile.ZipFile, check: Callable[[tuple[str, ...], int, int], None],
+) -> Iterator[tuple[zipfile.ZipInfo, tuple[str, ...]]]:
     entries = archive.infolist()
-    projects.check_workspace_size(0, 0, len(entries))
     paths: dict[tuple[str, ...], tuple[tuple[str, ...], bool]] = {}
     seen: set[tuple[str, ...]] = set()
-    total = 0
     for entry in entries:
         parts = projects.workspace_path_parts(entry.orig_filename)
         if entry.orig_filename != entry.filename:
@@ -60,12 +91,13 @@ def _extract(archive: zipfile.ZipFile, staged: Path) -> None:
         seen.add(parts)
         directory = entry.is_dir()
         mode = stat.S_IFMT(entry.external_attr >> 16)
+        if entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            raise projects.ProjectError(f"Unsupported ZIP compression for entry: {entry.filename!r}")
         if (mode not in (0, stat.S_IFDIR if directory else stat.S_IFREG)
                 or entry.external_attr & 0x400 or entry.flag_bits & 1
                 or (directory and entry.file_size)):
             raise projects.ProjectError(f"Unsupported ZIP entry: {entry.filename!r}")
-        total += entry.file_size
-        projects.check_workspace_size(entry.file_size, total, len(entries))
+        check(parts, entry.file_size, len(entries))
         for length in range(1, len(parts) + 1):
             prefix = parts[:length]
             key = tuple(part.casefold() for part in prefix)
@@ -73,8 +105,15 @@ def _extract(archive: zipfile.ZipFile, staged: Path) -> None:
             previous = paths.setdefault(key, value)
             if previous != value:
                 raise projects.ProjectError(f"Conflicting ZIP path: {entry.filename!r}")
+        yield entry, parts
+
+
+def _extract_members(
+    archive: zipfile.ZipFile, staged: Path, members: Iterable[tuple[zipfile.ZipInfo, tuple[str, ...]]],
+) -> None:
+    for entry, parts in members:
         target = staged.joinpath(*parts)
-        if directory:
+        if entry.is_dir():
             target.mkdir(parents=True, exist_ok=True)
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -86,6 +125,10 @@ def _extract(archive: zipfile.ZipFile, staged: Path) -> None:
             shutil.copyfileobj(source, output, length=64 * 1024)
             if output.tell() != entry.file_size:
                 raise projects.ProjectError(f"Incomplete ZIP entry: {entry.filename!r}")
+
+
+def _extract(archive: zipfile.ZipFile, staged: Path) -> None:
+    _extract_members(archive, staged, _checked_members(archive, _workspace_limits()))
 
 
 def load(root: Path, source: BinaryIO) -> Path:
@@ -105,6 +148,7 @@ def load(root: Path, source: BinaryIO) -> Path:
         key = metadata["short_name"]
         profiles = dict(projects.list_profiles(staged))
         projects.validate_deploy_metadata(metadata, set(profiles))
+        _validate_runtimes(staged, profiles, verify_source_crc=True)
         for profile_key in profiles:
             profile = projects._profile_path(staged, profile_key)
             files = {path.as_posix(): path for path in projects.profile_files(profile)}

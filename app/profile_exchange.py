@@ -14,7 +14,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import BinaryIO
 
-from . import project_archive, projects
+from . import native_runtime, project_archive, projects
 
 
 class StalePreview(projects.ProjectError):
@@ -79,11 +79,17 @@ def _metadata_bytes(metadata: dict[str, str], files: dict[str, bytes]) -> bytes:
 
 def write_archive(profile: Path, output: BinaryIO) -> None:
     metadata, files = read(profile)
+    runtime = native_runtime.effective(profile.parent.parent, profile)
+    if runtime is None:
+        metadata["native"] = "stock"
     metadata_data = _metadata_bytes(metadata, files)
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("profile.json", metadata_data)
         for path, data in files.items():
             archive.writestr(path, data)
+        if runtime:
+            for path in runtime.files():
+                archive.write(path, f"{native_runtime.RUNTIME_DIR}/{path.name}")
     if output.tell() > project_archive.MAX_ARCHIVE_BYTES:
         raise projects.ProjectError("Compressed profile archive exceeds its size limit.")
 
@@ -106,8 +112,14 @@ def load_archive(project: Path, name: str, source: BinaryIO) -> Path:
         metadata, files = read(staged)
         expected = {"profile.json", *files}
         expected.update(parent.as_posix() for path in files for parent in Path(path).parents if parent != Path("."))
+        runtime, _stock = native_runtime.profile_attachment(staged, verify_source_crc=True)
+        if runtime:
+            expected.add(native_runtime.RUNTIME_DIR)
+            expected.update(f"{native_runtime.RUNTIME_DIR}/{path.name}" for path in runtime.files())
+        else:
+            metadata["native"] = "stock"
         if {path.relative_to(staged).as_posix() for path in staged.rglob("*")} != expected:
-            raise projects.ProjectError("A profile ZIP may only contain profile metadata, JSON configuration, and AngelScript files.")
+            raise projects.ProjectError("A profile ZIP may only contain metadata, configuration, scripts, and a native runtime.")
         metadata["name"] = name.strip()
         (staged / "profile.json").write_bytes(_metadata_bytes(metadata, files))
         staged.rename(target)
@@ -427,7 +439,12 @@ def merge(preferred: dict[str, bytes], other: dict[str, bytes]) -> tuple[dict[st
     return files, report
 
 
-def save_merge(project: Path, name: str, files: dict[str, bytes]) -> Path:
+def save_merge(
+    project: Path, name: str, files: dict[str, bytes], *,
+    runtime: native_runtime.Runtime | None = None, force_stock: bool = False,
+) -> Path:
+    if runtime and force_stock:
+        raise projects.ProjectError("Choose a custom runtime or stock BARb for the merged profile.")
     target = _destination(project, name)
     with tempfile.TemporaryDirectory(prefix=".staging-", dir=target.parent) as temporary:
         staged = Path(temporary)
@@ -435,6 +452,11 @@ def save_merge(project: Path, name: str, files: dict[str, bytes]) -> Path:
             destination = staged / path
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(data)
-        (staged / "profile.json").write_bytes(_metadata_bytes({"name": name.strip()}, files))
+        metadata = {"name": name.strip()}
+        if runtime:
+            native_runtime.copy_bundle(runtime, staged / native_runtime.RUNTIME_DIR)
+        elif force_stock:
+            metadata["native"] = "stock"
+        (staged / "profile.json").write_bytes(_metadata_bytes(metadata, files))
         staged.rename(target)
     return target

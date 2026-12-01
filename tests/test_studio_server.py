@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import shutil
+import struct
 import subprocess
 import tempfile
 import threading
@@ -64,7 +65,7 @@ class StudioServerTests(unittest.TestCase):
         request_headers = dict(headers or {})
         if token:
             request_headers["X-Workshop-Token"] = self.server.session_token
-        data = None if body is None else json.dumps(body).encode("utf-8")
+        data = body if isinstance(body, bytes) else None if body is None else json.dumps(body).encode("utf-8")
         request = urllib.request.Request(
             self.base + path, data=data, headers=request_headers, method=method,
         )
@@ -75,6 +76,157 @@ class StudioServerTests(unittest.TestCase):
         return response.status, json.loads(response.read().decode("utf-8")) if (
             response.headers.get_content_type() == "application/json"
         ) else response.read().decode("utf-8"), response.headers
+
+    def _native_source_upload(self, suffix=""):
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as output:
+            output.writestr("CMakeLists.txt", f"# Fixture {suffix}")
+            output.writestr("src/AIExport.cpp", "// Fixture")
+            output.writestr("data/AIInfo.lua", "return {}")
+        source = archive.getvalue()
+        metadata = {
+            "engine": "recoil_2026.09.03", "recipe": "recoil-windows-x64",
+            "dll_bytes": 0, "source_bytes": len(source),
+        }
+        return json.dumps(metadata).encode() + b"\n" + source
+
+    def test_native_runtime_upload_and_profile_overrides(self):
+        target = "/api/runtime?project=ExampleAI"
+        profile = target + "&profile=hard"
+        upload = "/api/runtime/attach?project=ExampleAI"
+        blob = self._native_source_upload()
+        self.assertEqual(self._request(target, token=False)[0], 401)
+        self.assertEqual(self._request(upload, method="POST", body=blob, token=False)[0], 401)
+        self.assertEqual(self._request(profile)[1]["scope"], "stock")
+        self.assertEqual(self._request(upload, method="POST", body=blob[:-1])[0], 400)
+        self.assertEqual(self._request(target)[1]["scope"], "stock")
+        status, project, _ = self._request(upload, method="POST", body=blob)
+        self.assertEqual((status, project["scope"], project["runtime"]["state"]), (200, "project", "source_only"))
+        self.assertEqual(self._request(profile)[1]["runtime"], project["runtime"])
+        payload = {"project": "ExampleAI", "profile": "hard", "action": "stock"}
+        self.assertEqual(self._request("/api/runtime", method="POST", body=payload)[1]["scope"], "stock")
+        self.assertIsNone(self._request(profile)[1]["runtime"])
+        self.assertEqual(self._request("/api/runtime", method="POST", body={**payload, "action": "inherit"})[1]["scope"], "project")
+        self.assertEqual(self._request("/api/runtime", method="POST", body={"project": "ExampleAI", "action": "remove"})[1]["scope"], "stock")
+
+    def test_native_build_does_not_publish_after_the_attachment_changes(self):
+        upload = "/api/runtime/attach?project=ExampleAI"
+        self.assertEqual(self._request(upload, method="POST", body=self._native_source_upload())[0], 200)
+        entered, finish = threading.Event(), threading.Event()
+
+        def fake_build(runtime, output, log, *, stop):
+            entered.set()
+            finish.wait(5)
+            return {"source_sha256": runtime.source_sha256}
+
+        with patch("app.studio_runtime.native_build.build", side_effect=fake_build):
+            try:
+                status, job, _ = self._request("/api/runtime", method="POST", body={"project": "ExampleAI", "action": "build"})
+                self.assertEqual(status, 200)
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(self._request(upload, method="POST", body=self._native_source_upload("second"))[0], 200)
+            finally:
+                finish.set()
+            for _ in range(100):
+                state = self._request(f"/api/runtime/job?id={job['build']['id']}")[1]["build"]
+                if state["state"] != "running":
+                    break
+                time.sleep(0.02)
+        self.assertEqual(state["id"], job["build"]["id"])
+        self.assertEqual(state["state"], "failed")
+        self.assertIn("changed", state["message"])
+        attachment = self._request("/api/runtime?project=ExampleAI")[1]
+        self.assertIsNone(attachment["build"])
+        self.assertEqual(attachment["runtime"]["state"], "source_only")
+
+    def test_native_build_publishes_the_dll_and_keeps_its_source(self):
+        upload = "/api/runtime/attach?project=ExampleAI"
+        original = self._request(upload, method="POST", body=self._native_source_upload())[1]["runtime"]
+        dll = bytearray(512)
+        dll[:2] = b"MZ"
+        struct.pack_into("<I", dll, 0x3c, 0x80)
+        dll[0x80:0x84] = b"PE\0\0"
+        struct.pack_into("<HHIIIHH", dll, 0x84, 0x8664, 1, 0, 0, 0, 0xf0, 0x2022)
+        struct.pack_into("<H", dll, 0x98, 0x20b)
+        digest = hashlib.sha256(dll).hexdigest()
+
+        def fake_build(runtime, output, log, *, stop):
+            output.write_bytes(dll)
+            log.write_text("built", encoding="utf-8")
+            return {"recipe": runtime.recipe, "engine": runtime.engine, "engine_revision": "fixture",
+                    "compiler_image": "fixture", "build_type": "Release",
+                    "source_sha256": runtime.source_sha256, "dll_sha256": digest}
+
+        with patch("app.studio_runtime.native_build.build", side_effect=fake_build):
+            status, response, _ = self._request("/api/runtime", method="POST", body={"project": "ExampleAI", "action": "build"})
+            self.assertEqual(status, 200)
+            job_id = response["build"]["id"]
+            for _ in range(100):
+                build = self._request(f"/api/runtime/job?id={job_id}")[1]["build"]
+                if build["state"] != "running":
+                    break
+                time.sleep(0.02)
+        self.assertEqual(build["state"], "completed", build)
+        current = self._request("/api/runtime?project=ExampleAI&profile=hard")[1]["runtime"]
+        self.assertEqual(current["source_sha256"], original["source_sha256"])
+        self.assertEqual(current["dll_sha256"], digest)
+        self.assertEqual(current["build"]["dll_sha256"], digest)
+        self.assertEqual(self._request(f"/api/runtime/log?id={job_id}")[1]["tail"], "built")
+
+    def test_native_build_cancel_uses_job_id_even_if_the_attachment_is_unreadable(self):
+        from app.native_build import BuildCancelled
+
+        upload = "/api/runtime/attach?project=ExampleAI"
+        self.assertEqual(self._request(upload, method="POST", body=self._native_source_upload())[0], 200)
+        entered = threading.Event()
+
+        def fake_build(runtime, output, log, *, stop):
+            entered.set()
+            self.assertTrue(stop.wait(5))
+            raise BuildCancelled("Cancelled test build.")
+
+        with patch("app.studio_runtime.native_build.build", side_effect=fake_build):
+            status, response, _ = self._request("/api/runtime", method="POST", body={"project": "ExampleAI", "action": "build"})
+            self.assertEqual(status, 200)
+            self.assertTrue(entered.wait(5))
+            job_id = response["build"]["id"]
+            manifest = self.projects / "ExampleAI" / "runtime" / "runtime.json"
+            manifest.write_text("invalid", encoding="utf-8")
+            self.assertEqual(self._request("/api/runtime/job", method="POST", body={"id": job_id})[0], 200)
+            for _ in range(100):
+                job = self._request(f"/api/runtime/job?id={job_id}")[1]["build"]
+                if job["state"] != "running":
+                    break
+                time.sleep(0.02)
+        self.assertEqual(job["state"], "cancelled")
+
+    def test_merge_preview_tracks_and_carries_the_preferred_runtime(self):
+        project = "ExampleAI"
+        self.assertEqual(self._request("/api/clone", method="POST", body={
+            "project": project, "profile": "hard", "name": "Stock profile",
+        })[0], 200)
+        self.assertEqual(self._request("/api/runtime", method="POST", body={
+            "project": project, "profile": "stock-profile", "action": "stock",
+        })[0], 200)
+        upload = f"/api/runtime/attach?project={project}"
+        self.assertEqual(self._request(upload, method="POST", body=self._native_source_upload())[0], 200)
+        request = {"project": project, "profile": "hard", "other_project": project,
+                   "other_profile": "stock-profile", "prefer": "selected"}
+        status, preview, _ = self._request("/api/profile/merge-preview", method="POST", body=request)
+        self.assertEqual(status, 200)
+        self.assertTrue(preview["runtime"]["differs"])
+        self.assertIsNotNone(preview["runtime"]["selected"])
+        self.assertEqual(self._request(upload, method="POST", body=self._native_source_upload("second"))[0], 200)
+        self.assertEqual(self._request("/api/profile/merge", method="POST", body={
+            **request, "name": "Combined", "revision": preview["revision"],
+        })[0], 409)
+        _, preview, _ = self._request("/api/profile/merge-preview", method="POST", body=request)
+        status, _, _ = self._request("/api/profile/merge", method="POST", body={
+            **request, "name": "Combined", "revision": preview["revision"],
+        })
+        self.assertEqual(status, 200)
+        _, result, _ = self._request(f"/api/runtime?project={project}&profile=combined")
+        self.assertEqual((result["scope"], result["runtime"]), ("profile", preview["runtime"]["selected"]))
 
     def test_invalid_workspace_entries_leave_healthy_profiles_accessible(self):
         (self.projects / "Scratch").mkdir()
@@ -994,6 +1146,7 @@ class StudioServerTests(unittest.TestCase):
         bar_root = self.projects / "bar-root"
         data = bar_root / "data"
         target = data / "engine" / "engine1" / "AI" / "Skirmish" / "ExampleAI" / "1"
+        (data / "engine" / "engine1").mkdir(parents=True)
         prompt = "Installed AI files have been modified. Remove them anyway?\n\n" + str(target)
         found = SimpleNamespace(data=data, engines=("engine1",))
 

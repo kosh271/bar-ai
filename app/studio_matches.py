@@ -832,12 +832,10 @@ class MatchService:
         self, players: list[headless.Player], data: Path, engine: str,
     ) -> list[dict]:
         snapshots: list[dict] = []
-        seen: set[str] = set()
+        selected: dict[str, set[tuple[str, str]]] = {}
         for player in players:
-            key = player.short_name
-            if key in seen:
-                continue
-            seen.add(key)
+            selected.setdefault(player.short_name, set()).add((player.version, player.profile))
+        for key, selections in selected.items():
             project_dir = self.projects_root / key
             try:
                 if (installation._link(project_dir) or not project_dir.is_dir()
@@ -853,6 +851,14 @@ class MatchService:
             checkpoint = hist.get("checkpoint")
             dirty = hist.get("dirty")
             install_status = inst.get("status")
+            if install_status == "up_to_date":
+                covered = {
+                    (group["version"], profile["key"])
+                    for group in inst.get("deployments", [])
+                    for profile in group["profiles"]
+                }
+                if not selections <= covered:
+                    install_status = "version_drift"
             snapshots.append({
                 "project": key,
                 "checkpoint": checkpoint,
@@ -1689,8 +1695,6 @@ class MatchService:
                             raise headless.MatchError("Choose distinct AI profiles for all faction pairings.")
                         raise headless.MatchError("Each tournament AI profile and faction combination must be distinct.")
                 self._prepare_storage(engine_dir, selected.data)
-                snapshots = self._capture_project_snapshots(selected_players, selected.data, engine)
-                experiment["projects"] = snapshots
                 preparation = nullcontext()
                 if mode == "sweep":
                     from . import studio_sweeps
@@ -1699,9 +1703,12 @@ class MatchService:
                         should_stop=should_stop,
                     )
                 with preparation as prepared:
+                    snapshot_players = selected_players
                     if prepared:
                         engine_dir = prepared.engine_dir
                         promotion = prepared.promotion
+                        version = prepared.variants[0].player.version
+                        snapshot_players = [replace(selected_players[0], version=version), selected_players[1]]
                         experiment["sweep"] = {
                             **{key: sweep[key] for key in ("project", "profile", "path", "line", "column", "values")},
                             "source_digest": promotion["source_digest"], "ai_sha256": promotion["ai_sha256"],
@@ -1719,6 +1726,8 @@ class MatchService:
                             )
                             for index, (player, faction) in enumerate(zip(selected_players, faction_choices), 1)
                         ]
+                    snapshots = self._capture_project_snapshots(snapshot_players, selected.data, engine)
+                    experiment["projects"] = snapshots
                     pairs_per_matchup = len(maps)
                     if limit_mode == "resolution":
                         # Each side-swapped pair contributes two games to the matchup.

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Callable, Iterator
 from uuid import uuid4
 
-from . import headless, installation, projects
+from . import headless, installation, native_runtime, projects
 
 MAX_VARIANTS = 16
 _SCRIPT_NUMBER = r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?[fFuU]?"
@@ -235,6 +235,10 @@ def _copy_engine(source: Path, target: Path, should_stop: Callable[[], bool]) ->
                 output.write(chunk)
 
 
+def _runtime_identity(runtime: native_runtime.Runtime | None) -> str:
+    return runtime.fingerprint if runtime is not None else ""
+
+
 @contextmanager
 def prepare(
     projects_root: Path, workspace: Path, sweep: dict, baseline: headless.Player, engine_dir: Path,
@@ -257,7 +261,13 @@ def prepare(
         profile = projects._profile_path(project, baseline.profile)
         headless.artifact_stat(projects_root, baseline.short_name, "profiles", baseline.profile, directory=True)
         files = _read_profile(profile, should_stop)
-        if files != _read_profile(profile, should_stop):
+        runtime = native_runtime.effective(project, profile)
+        blocked = installation.runtime_for_engine(runtime, engine_dir.name)
+        if blocked:
+            raise headless.MatchError(blocked[1])
+        if files != _read_profile(profile, should_stop) or _runtime_identity(runtime) != _runtime_identity(
+            native_runtime.effective(project, profile)
+        ):
             raise headless.MatchError("The source profile changed while it was being read. Retry the sweep.")
         if path not in files:
             raise headless.MatchError("The selected file is absent from the saved source profile.")
@@ -278,11 +288,19 @@ def prepare(
             raise headless.MatchError("The experiment already has a source snapshot.")
         with tempfile.TemporaryDirectory(prefix=".runtime-", dir=workspace) as temporary:
             transient = Path(temporary)
+            staged_source = transient / "source"
+            _write_profile(staged_source, files, should_stop)
+            if runtime is not None:
+                bundle = staged_source / native_runtime.RUNTIME_DIR
+                _check_stop(should_stop)
+                native_runtime.copy_bundle(runtime, bundle)
+                runtime = replace(runtime, path=bundle)
             private_engine = transient / "engine"
             _copy_engine(engine_dir, private_engine, should_stop)
             short_name = "StudioSweep" + uuid4().hex[:16]
             staged_project = transient / short_name
             records, candidates = {}, []
+            version = installation.runtime_version(runtime)
             for index, (value, patched) in enumerate(zip(values, patched_values), 1):
                 candidate_id = f"v{index}"
                 label = f"{path.rsplit('/', 1)[-1]} = {value}"
@@ -292,21 +310,25 @@ def prepare(
                 projects._write_metadata(staged_profile / "profile.json", {"name": label})
                 records[candidate_id] = {"value": value, "digest": _digest(config)}
                 candidates.append(SweepVariant(candidate_id, label, replace(
-                    baseline, short_name=short_name, version=installation.VERSION, profile=candidate_id, name=short_name
+                    baseline, short_name=short_name, version=version, profile=candidate_id, name=short_name
                 )))
             skirmish = private_engine / "AI" / "Skirmish"
             stock = skirmish / "BARb" / "stable"
-            destination = skirmish / short_name / installation.VERSION
+            destination = skirmish / short_name / version
             destination.parent.mkdir()
-            installation._prepare(staged_project, stock, destination, short_name, short_name, "v1")
+            group = installation._Deployment(
+                version, [(candidate.id, candidate.label) for candidate in candidates], runtime,
+                {candidate.id: runtime.summary() for candidate in candidates} if runtime is not None else {},
+                short_name, "v1",
+            )
+            installation._prepare(staged_project, stock, destination, short_name, group)
             _check_stop(should_stop)
             provenance = {
                 "project": baseline.short_name, "profile": baseline.profile, "path": path,
                 "line": line, "column": column, "source_digest": _digest(files), "variants": records,
                 "ai_sha256": hashlib.sha256((destination / "SkirmishAI.dll").read_bytes()).hexdigest(),
+                "runtime_fingerprint": _runtime_identity(runtime),
             }
-            staged_source = transient / "source"
-            _write_profile(staged_source, files, should_stop)
             _check_stop(should_stop)
             staged_source.rename(saved_source)
             yield PreparedSweep(private_engine, tuple(candidates), provenance)
@@ -326,6 +348,12 @@ def promote(projects_root: Path, workspace: Path, promotion: dict, variant_id: s
         snapshot = _read_profile(workspace / "source")
         if _digest(snapshot) != promotion["source_digest"]:
             raise headless.MatchError("The saved sweep snapshot no longer matches its recorded digest.")
+        runtime_fingerprint = promotion.get("runtime_fingerprint", "")
+        runtime = None
+        if runtime_fingerprint:
+            runtime = native_runtime.read(workspace / "source" / native_runtime.RUNTIME_DIR)
+            if runtime.fingerprint != runtime_fingerprint:
+                raise headless.MatchError("The native runtime snapshot no longer matches the tested build.")
         path = "/".join(_path(promotion["path"]))
         candidate = promotion["variants"][variant_id]
         raw = snapshot[path]
@@ -339,10 +367,15 @@ def promote(projects_root: Path, workspace: Path, promotion: dict, variant_id: s
         with tempfile.TemporaryDirectory(prefix=".staging-", dir=profiles_root) as temporary:
             staged = Path(temporary) / key
             _write_profile(staged, snapshot)
-            projects._write_metadata(staged / "profile.json", {
+            metadata = {
                 "name": name.strip(),
                 "source": f"Sweep {workspace.name}/{variant_id} from {promotion['profile']} ({candidate['digest']})",
-            })
+            }
+            if runtime is not None:
+                native_runtime.copy_bundle(runtime, staged / native_runtime.RUNTIME_DIR)
+            else:
+                metadata["native"] = "stock"
+            projects._write_metadata(staged / "profile.json", metadata)
             headless.artifact_stat(projects_root, project.name, "profiles", directory=True)
             projects._unique_child(profiles_root, key)
             staged.rename(target)

@@ -91,6 +91,10 @@ def _read_metadata(path: Path, fields: tuple[str, ...]) -> dict[str, str]:
         if not isinstance(value["source"], str):
             raise ProjectError(f"Invalid source metadata: {path}")
         result["source"] = value["source"]
+    if path.name == "profile.json" and "native" in value:
+        if value["native"] != "stock":
+            raise ProjectError(f"Invalid native runtime metadata: {path}")
+        result["native"] = value["native"]
     try:
         for text in result.values():
             text.encode("utf-8")
@@ -312,7 +316,10 @@ def _create_profile(
     key = _key(name, project=False)
     target = _unique_child(root, key)
     if stock is None:
+        from . import native_runtime
+
         source = _profile_path(project, source_key)
+        native_runtime.effective(project, source)
         _files(source, ".as")
         _files(source / "config", ".json")
         _files(source / "script", ".as")

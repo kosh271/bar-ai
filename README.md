@@ -43,6 +43,34 @@ download them.
 **Managed installations** lists deployed copies across engines under the saved
 BAR installation. You can remove copies left behind by deleted projects.
 
+## Custom DLLs and source
+
+Open **Manage projects & profiles**. The **Project runtime** under **Project
+settings** applies to profiles that use the project default. Open a **Profile
+runtime** to attach a different build or select **Use stock DLL**.
+
+- Attach a Windows x64 `SkirmishAI.dll`, a native source ZIP, or both. Choose
+  the exact Recoil engine folder the DLL targets. The source repository and
+  revision can be saved with the attachment.
+- For a source-only CircuitAI/BARb ZIP targeting `recoil_2026.09.03`, use
+  **Build DLL with Docker**. The ZIP must contain the native AI source tree,
+  with `CMakeLists.txt`, `src/`, and `data/` at its root or inside one
+  wrapper folder. Docker must be running and use Linux containers. Studio
+  uses a pinned Recoil checkout and compiler image. The first build can need
+  a network connection to fetch those inputs. Compilation runs offline.
+- Install the saved AI from **AI install / remove**, then choose the profile
+  in **Test match**. Studio uses a separate installed version for each custom
+  DLL. The runtime panel shows the DLL hash and build status.
+- Project ZIPs carry their attachments. A profile ZIP carries the profile's
+  effective runtime, including an inherited attachment. If two profiles in a
+  merge use different runtimes, the preferred profile supplies the runtime
+  shown in the preview.
+
+Importing an attachment stores the files. An explicit build runs the source's
+CMake code inside Docker. A match runs the selected DLL as native code in
+Recoil, so use DLLs and sources you trust. SHA-256 identifies the attached
+bytes. An imported build receipt carries the sender's reported build inputs.
+
 The defense and placement walkthroughs use a BARbarIAn Hard profile.
 
 - [Shield Advanced Fusion Reactors](docs/fusion-shields.md)
@@ -119,10 +147,9 @@ history, not backups; keep a separate backup.
 
 Production weights are relative, not guaranteed percentages. Configuration
 sections show the selected source file, **not** a calculated merged view:
-conditional Legion and other files can override base values. Runtime compatibility
-is not automatically verified; the installed engine's stock DLL may differ
-from the C++ sources in this repository. A smoke test checks loading and script
-compilation, not playing strength.
+conditional Legion and other files can override base values. The match picker
+uses installed runtimes. A smoke test checks native startup and script
+compilation for the chosen engine and game.
 Named variants such as `factory_swarm.json` and `behaviour_swarm.json` are
 available in their respective configuration sections. File names do not prove
 which layers load or their order; consult the profile's startup script.
@@ -199,8 +226,9 @@ The last selected AI, profile, file, and hard source are saved automatically in
 `data/editor-state.json` and reopened on startup when the source is available.
 Unsaved file edits are not stored in this state.
 
-Select a project and use **Install / update AI** to install all its saved
-profiles into the selected engine, using that engine's stock BARbarIAn DLL.
+Select a project and use **Install / update AI** to install its compatible
+saved profiles into the selected engine. Profiles without a custom runtime
+use that engine's stock BARbarIAn DLL.
 Close BAR first and restart it afterward to refresh the AI list. Unsaved editor
 changes must be saved before installing. **Remove installed AI** removes the
 selected engine's installed copy, not the editable project.

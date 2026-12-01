@@ -10,10 +10,12 @@ import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
+from . import native_runtime
+from .native_runtime import Runtime, sha256 as _file_sha256
 from .projects import (
-    ProjectError, _is_link, list_profiles, profile_files, project_metadata,
+    ProjectError, _is_link, _profile_path, list_profiles, profile_files, project_metadata,
     validate_deploy_metadata, validate_deploy_name,
 )
 
@@ -26,9 +28,12 @@ class InstallationError(Exception):
 class InstallResult:
     path: Path
     changed: bool
+    entries: tuple[dict, ...] = ()
+    removed_versions: tuple[str, ...] = ()
 
 
 VERSION = "1"
+_VERSION = re.compile(r"1(?:-[0-9a-f]{16})?\Z")
 OWNER = "BAR AI Editor"
 MANIFEST = ".bar-ai-editor.json"
 LOBBY_FILE = Path("LuaMenu") / "configs" / "gameConfig" / "byar" / "aiSimpleName.lua"
@@ -81,13 +86,85 @@ def _metadata(project: Path) -> tuple[str, str, str]:
         raise InstallationError(str(error)) from error
 
 
+def runtime_for_engine(runtime: Runtime | None, engine: str) -> tuple[str, str] | None:
+    if runtime is None:
+        return None
+    if runtime.engine != engine:
+        return ("incompatible_engine", f"This native runtime targets {runtime.engine}, but {engine} is selected.")
+    if runtime.dll is None:
+        return ("build_required", "Build the native runtime before installing or testing this profile.")
+    return None
+
+
+def runtime_version(runtime: Runtime | None) -> str:
+    if runtime is None:
+        return VERSION
+    if not runtime.dll_sha256:
+        raise InstallationError("Build the native runtime before installing or testing this profile.")
+    return f"{VERSION}-{runtime.dll_sha256[:16]}"
+
+
+@dataclass
+class _Deployment:
+    version: str
+    profiles: list[tuple[str, str]]
+    runtime: Runtime | None
+    native: dict[str, dict]
+    name: str
+    default: str
+
+    def entry(self, short_name: str) -> dict:
+        return {
+            "short_name": short_name, "version": self.version, "name": self.name,
+            "profiles": [{"key": key, "name": label} for key, label in self.profiles],
+        }
+
+
+def _deployments(project: Path, name: str, default: str, engine: str) -> tuple[list[_Deployment], list[dict]]:
+    groups: dict[str, _Deployment] = {}
+    pending: list[dict] = []
+    project_runtime = None
+    project_runtime_read = False
+    try:
+        for key, label in list_profiles(project):
+            runtime, stock = native_runtime.profile_attachment(_profile_path(project, key))
+            if runtime is None and not stock:
+                if not project_runtime_read:
+                    project_runtime = native_runtime.attached(project)
+                    project_runtime_read = True
+                runtime = project_runtime
+            blocked = runtime_for_engine(runtime, engine)
+            if blocked:
+                status, message = blocked
+                pending.append({"key": key, "name": label, "status": status, "message": message})
+                continue
+            version = runtime_version(runtime)
+            group = groups.get(version)
+            if group is None:
+                group = groups[version] = _Deployment(version, [], runtime, {}, name, key)
+            if runtime is not None:
+                if group.runtime is None or runtime.dll_sha256 != group.runtime.dll_sha256:
+                    raise InstallationError(f"Native DLLs collide at version {version}.")
+                group.native[key] = runtime.summary()
+            group.profiles.append((key, label))
+            if key == default:
+                group.default = key
+    except ProjectError as error:
+        raise InstallationError(str(error)) from error
+    if len(groups) > 1:
+        for group in groups.values():
+            if group.version != VERSION:
+                group.name = f"{name} (DLL {group.version[len(VERSION) + 1:][:8]})"
+    return list(groups.values()), pending
+
+
 def _hashes(root: Path) -> dict[str, str]:
     result: dict[str, str] = {}
     for path in root.rglob("*"):
         if _link(path):
             raise InstallationError(f"Symbolic links are not supported: {path}")
         if path.is_file() and path != root / MANIFEST:
-            result[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+            result[path.relative_to(root).as_posix()] = _file_sha256(path)
     return result
 
 
@@ -104,32 +181,34 @@ def _snapshot(root: Path) -> dict[str, str] | None:
         if path.is_dir():
             result[f"directory:{relative}"] = ""
         elif path.is_file():
-            result[f"file:{relative}"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            result[f"file:{relative}"] = _file_sha256(path)
     return result
 
 
-def _managed(target: Path, short_name: str) -> bool:
+def _read_manifest(target: Path) -> dict:
     if _link(target / MANIFEST):
         raise InstallationError(f"Installation metadata cannot be a link: {target}")
     try:
         info = json.loads((target / MANIFEST).read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return False
+        return {}
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise InstallationError(f"Cannot read installation metadata in {target}: {error}") from error
-    return isinstance(info, dict) and info.get("owner") == OWNER and info.get("short_name") == short_name
+    return info if isinstance(info, dict) else {}
+
+
+def _managed(target: Path, short_name: str) -> bool:
+    info = _read_manifest(target)
+    return (info.get("owner") == OWNER and info.get("short_name") == short_name
+            and info.get("version", VERSION) == target.name)
 
 
 def _unchanged(target: Path) -> bool:
-    try:
-        info = json.loads((target / MANIFEST).read_text(encoding="utf-8"))
-        return isinstance(info, dict) and info.get("files") == _hashes(target)
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        raise InstallationError(f"Cannot check installed files in {target}: {error}") from error
+    return _read_manifest(target).get("files") == _hashes(target)
 
 
-def _info(stock: str, short_name: str, display: str) -> str:
-    for key, value in (("shortName", short_name), ("version", VERSION), ("name", display)):
+def _info(stock: str, short_name: str, display: str, version: str = VERSION) -> str:
+    for key, value in (("shortName", short_name), ("version", version), ("name", display)):
         pattern = rf"(\bkey\s*=\s*['\"]{key}['\"]\s*,\s*value\s*=\s*)['\"][^'\"]*['\"]"
         stock, count = re.subn(pattern, lambda match: match.group(1) + _lua(value), stock)
         if count != 1:
@@ -164,119 +243,108 @@ def _options(stock: str, profiles: list[tuple[str, str]], default: str) -> str:
     return re.sub(pattern, lambda _match: addition, stock)
 
 
-def _expected_hashes(project: Path, stock: Path, short_name: str, name: str, default: str) -> dict[str, str]:
-    for filename in ("SkirmishAI.dll", "AIInfo.lua", "AIOptions.lua"):
-        source = stock / filename
+def _package_inputs(stock: Path, short_name: str, group: _Deployment) -> tuple[Path, str, str]:
+    dll = group.runtime.dll if group.runtime is not None else stock / "SkirmishAI.dll"
+    if dll is None or not dll.is_file() or _link(dll):
+        raise InstallationError(f"The runtime DLL is missing or is a link: {dll}")
+    info, options = stock / "AIInfo.lua", stock / "AIOptions.lua"
+    for source in (info, options):
         if not source.is_file() or _link(source):
             raise InstallationError(f"Stock BARbarIAn file not found or is a link: {source}")
-    profiles = list_profiles(project)
-    info_text = _info((stock / "AIInfo.lua").read_text(encoding="utf-8"), short_name, name)
-    options_text = _options((stock / "AIOptions.lua").read_text(encoding="utf-8"), profiles, default)
-    result = {
-        "SkirmishAI.dll": hashlib.sha256((stock / "SkirmishAI.dll").read_bytes()).hexdigest(),
-        "AIInfo.lua": hashlib.sha256(info_text.replace("\n", os.linesep).encode("utf-8")).hexdigest(),
-        "AIOptions.lua": hashlib.sha256(options_text.replace("\n", os.linesep).encode("utf-8")).hexdigest(),
-    }
+    return (dll, _info(info.read_text(encoding="utf-8"), short_name, group.name, group.version),
+            _options(options.read_text(encoding="utf-8"), group.profiles, group.default))
+
+
+def _profile_destinations(project: Path, profiles: list[tuple[str, str]]) -> Iterator[tuple[Path, Path]]:
     for key, _name in profiles:
-        profile = project / "profiles" / key
+        profile = _profile_path(project, key)
         files = profile_files(profile)
         if Path("script") / "init.as" not in files or Path("script") / "main.as" not in files:
             raise InstallationError(f"Profile {key} is missing init.as or main.as.")
         for relative in files:
-            destination = (Path(relative.parts[0]) / key / Path(*relative.parts[1:])).as_posix()
-            result[destination] = hashlib.sha256((profile / relative).read_bytes()).hexdigest()
+            yield profile / relative, Path(relative.parts[0]) / key / Path(*relative.parts[1:])
+
+
+def _expected_hashes(project: Path, stock: Path, short_name: str, group: _Deployment) -> dict[str, str]:
+    dll, info_text, options_text = _package_inputs(stock, short_name, group)
+    result = {
+        "SkirmishAI.dll": _file_sha256(dll),
+        "AIInfo.lua": hashlib.sha256(info_text.replace("\n", os.linesep).encode("utf-8")).hexdigest(),
+        "AIOptions.lua": hashlib.sha256(options_text.replace("\n", os.linesep).encode("utf-8")).hexdigest(),
+    }
+    for source, destination in _profile_destinations(project, group.profiles):
+        result[destination.as_posix()] = _file_sha256(source)
     return result
 
 
 def inspect_status(project: Path, data: Path, engine: str) -> dict[str, object]:
     """Compare a Studio project against its installation in the selected engine without mutating files."""
     short_name, name, default = _metadata(project)
-    stock, target = _target(data, engine, short_name)
+    groups, pending = _deployments(project, name, default, engine)
+    stock, parent, managed = _targets(data, engine, short_name, allow_other=bool(pending or any(g.native for g in groups)))
+    fallback = groups[0].version if groups else (managed[0] if managed else VERSION)
+    version = next((group.version for group in groups if group.default == default), fallback)
+    target = parent / version
+    for group in groups:
+        _check_links(parent, parent / group.version)
+    existing = [parent / group.version for group in groups if (parent / group.version).exists()]
+    found_paths = [*existing, *(parent / key for key in managed if parent / key not in existing)]
+    result: dict[str, object] = {
+        "installed": bool(found_paths), "managed": bool(found_paths) and all(p.name in managed for p in found_paths),
+        "target": str(target), "pending_profiles": pending,
+        "deployments": [group.entry(short_name) for group in groups],
+    }
+    if not groups:
+        return {**result, "status": pending[0]["status"], "message": pending[0]["message"]}
+    if not found_paths:
+        return {**result, "status": "not_installed", "message": "Not installed for this engine."}
     lobby = data / LOBBY_FILE
     _check_links(data, lobby)
-    if not target.exists():
-        return {
-            "installed": False,
-            "managed": False,
-            "status": "not_installed",
-            "target": str(target),
-            "message": "Not installed for this engine.",
-        }
-    _snapshot(target)
-    if not _managed(target, short_name):
-        return {
-            "installed": True,
-            "managed": False,
-            "status": "modified_externally",
-            "target": str(target),
-            "message": "Unmanaged AI files exist at the target location.",
-        }
-    if not _unchanged(target):
-        return {
-            "installed": True,
-            "managed": True,
-            "status": "modified_externally",
-            "target": str(target),
-            "message": "Installed AI files were modified outside Studio.",
-        }
-    try:
-        expected = _expected_hashes(project, stock, short_name, name, default)
-    except ProjectError as error:
-        raise InstallationError(str(error)) from error
-    actual = _hashes(target)
+    for installed in found_paths:
+        _snapshot(installed)
+        if installed.name not in managed:
+            return {**result, "status": "modified_externally",
+                    "message": "Unmanaged AI files exist at the target location."}
+        if not _unchanged(installed):
+            return {**result, "status": "modified_externally",
+                    "message": "Installed AI files were modified outside Studio."}
     try:
         old_lobby = _read_lobby(lobby)
-        new_lobby = _lobby_content(old_lobby, f"{short_name} {VERSION}", name)
+        new_lobby = old_lobby
+        for group in groups:
+            new_lobby = _lobby_content(new_lobby, f"{short_name} {group.version}", group.name)
     except InstallationError as error:
-        return {
-            "installed": True,
-            "managed": True,
-            "status": "modified_externally",
-            "target": str(target),
-            "message": str(error),
-        }
-    if actual == expected and old_lobby == new_lobby:
-        return {
-            "installed": True,
-            "managed": True,
-            "status": "up_to_date",
-            "target": str(target),
-            "message": "Installed and up to date.",
-        }
-    return {
-        "installed": True,
-        "managed": True,
-        "status": "out_of_date",
-        "target": str(target),
-        "message": "Saved project changes are not yet installed.",
-    }
+        return {**result, "status": "modified_externally", "message": str(error)}
+    try:
+        current = set(managed) == {group.version for group in groups} and old_lobby == new_lobby and all(
+            _hashes(parent / group.version) == _expected_hashes(project, stock, short_name, group)
+            and _read_manifest(parent / group.version).get("native", {}) == group.native
+            for group in groups
+        )
+    except ProjectError as error:
+        raise InstallationError(str(error)) from error
+    if current:
+        return {**result, "status": "up_to_date", "message": "Installed profiles are up to date." if pending
+                else "Installed and up to date."}
+    return {**result, "status": "out_of_date", "message": "Saved project changes are not yet installed."}
 
 
-def _prepare(project: Path, stock: Path, target: Path, short_name: str, name: str, default: str) -> None:
-    for filename in ("SkirmishAI.dll", "AIInfo.lua", "AIOptions.lua"):
-        source = stock / filename
-        if not source.is_file() or source.is_symlink():
-            raise InstallationError(f"Stock BARbarIAn file not found or is a link: {source}")
-    profiles = list_profiles(project)
+def _prepare(project: Path, stock: Path, target: Path, short_name: str, group: _Deployment) -> None:
+    dll, info_text, options_text = _package_inputs(stock, short_name, group)
     target.mkdir()
-    shutil.copy2(stock / "SkirmishAI.dll", target / "SkirmishAI.dll")
-    (target / "AIInfo.lua").write_text(
-        _info((stock / "AIInfo.lua").read_text(encoding="utf-8"), short_name, name), encoding="utf-8"
-    )
-    (target / "AIOptions.lua").write_text(
-        _options((stock / "AIOptions.lua").read_text(encoding="utf-8"), profiles, default),
-        encoding="utf-8",
-    )
-    for key, _name in profiles:
-        profile = project / "profiles" / key
-        files = profile_files(profile)
-        if Path("script") / "init.as" not in files or Path("script") / "main.as" not in files:
-            raise InstallationError(f"Profile {key} is missing init.as or main.as.")
-        for relative in files:
-            destination = target / relative.parts[0] / key / Path(*relative.parts[1:])
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(profile / relative, destination)
-    manifest = {"owner": OWNER, "short_name": short_name, "files": _hashes(target)}
+    shutil.copy2(dll, target / "SkirmishAI.dll")
+    (target / "AIInfo.lua").write_text(info_text, encoding="utf-8")
+    (target / "AIOptions.lua").write_text(options_text, encoding="utf-8")
+    for source, relative in _profile_destinations(project, group.profiles):
+        destination = target / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
+    files = _hashes(target)
+    if group.runtime is not None and files["SkirmishAI.dll"] != group.runtime.dll_sha256:
+        raise InstallationError("The native DLL changed during installation; retry.")
+    manifest: dict = {"owner": OWNER, "short_name": short_name, "files": files}
+    if group.native:
+        manifest.update(version=group.version, native=group.native)
     (target / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
@@ -368,7 +436,8 @@ def _write_lobby(path: Path, expected: str | None, content: str | None) -> None:
             os.unlink(temporary)
 
 
-def _target(data: Path, engine: str, short_name: str) -> tuple[Path, Path]:
+def _targets(data: Path, engine: str, short_name: str, *,
+             allow_other: bool = False) -> tuple[Path, Path, tuple[str, ...]]:
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", engine) or engine in (".", ".."):
         raise InstallationError("Invalid engine folder.")
     engine_dir = data / "engine" / engine
@@ -377,22 +446,44 @@ def _target(data: Path, engine: str, short_name: str) -> tuple[Path, Path]:
     root = engine_dir / "AI" / "Skirmish"
     stock = root / "BARb" / "stable"
     parent = root / short_name
-    _check_links(data, parent / VERSION)
+    _check_links(data, parent)
+    _check_links(data, stock)
+    managed = []
     if parent.exists():
-        for child in parent.iterdir():
+        if not parent.is_dir():
+            raise InstallationError(f"The AI installation parent is not a regular directory: {parent}")
+        other = []
+        for child in sorted(parent.iterdir()):
             if child.name.startswith(".bar-ai-"):
                 raise InstallationError(f"An interrupted installation needs attention: {child}")
-            if child.name != VERSION:
-                raise InstallationError(f"Another version already uses this AI name: {child}")
-    return stock, parent / VERSION
+            if _VERSION.fullmatch(child.name) and child.is_dir() and not _link(child) and _managed(child, short_name):
+                managed.append(child.name)
+            elif child.name != VERSION:
+                other.append(child)
+        if other and not allow_other and not managed:
+            raise InstallationError(f"Another version already uses this AI name: {other[0]}")
+    return stock, parent, tuple(managed)
 
 
-def _other_installation(data: Path, engine: str, short_name: str) -> bool:
+def installed_versions(data: Path, engine: str, short_name: str) -> tuple[str, ...]:
+    return _installed_targets(data, engine, short_name)[1]
+
+
+def _installed_targets(data: Path, engine: str, short_name: str) -> tuple[Path, tuple[str, ...]]:
+    try:
+        validate_deploy_name(short_name)
+    except ProjectError as error:
+        raise InstallationError(str(error)) from error
+    _stock, parent, managed = _targets(data, engine, short_name, allow_other=True)
+    return parent, managed
+
+
+def _other_installation(data: Path, engine: str, short_name: str, version: str) -> bool:
     engines = data / "engine"
     for other in engines.iterdir():
         if other.name == engine or not other.is_dir():
             continue
-        target = other / "AI" / "Skirmish" / short_name / VERSION
+        target = other / "AI" / "Skirmish" / short_name / version
         if target.exists():
             _check_links(data, target)
             if _managed(target, short_name):
@@ -422,83 +513,126 @@ def list_managed(data: Path, engines: tuple[str, ...]) -> tuple[list[dict[str, s
             issues.append(f"{engine}: {error}")
             continue
         for parent in children:
-            target = parent / VERSION
-            manifest = target / MANIFEST
             try:
-                _check_links(data, target)
-                if not manifest.exists() and not _link(manifest):
+                _check_links(data, parent)
+                if not parent.is_dir():
                     continue
-                _check_links(data, manifest)
-                validate_deploy_name(parent.name)
-                if not _managed(target, parent.name):
-                    continue
-                entries.append({
-                    "project": parent.name, "name": names.get(f"{parent.name} {VERSION}", parent.name),
-                    "engine": engine, "path": str(target),
-                })
+                for target in sorted(parent.iterdir()):
+                    if not _VERSION.fullmatch(target.name):
+                        continue
+                    manifest = target / MANIFEST
+                    _check_links(data, target)
+                    if not manifest.exists() and not _link(manifest):
+                        continue
+                    validate_deploy_name(parent.name)
+                    if not _managed(target, parent.name):
+                        continue
+                    entries.append({
+                        "project": parent.name, "name": names.get(f"{parent.name} {target.name}", parent.name),
+                        "engine": engine, "path": str(target), "version": target.name,
+                    })
             except (OSError, InstallationError, ProjectError) as error:
                 issues.append(f"{engine}: {error}")
     return entries, issues
 
 
-def install(project: Path, data: Path, engine: str, confirm: Callable[[str], bool]) -> InstallResult:
-    short_name, name, default = _metadata(project)
-    stock, target = _target(data, engine, short_name)
-    lobby = data / LOBBY_FILE
-    _check_links(data, lobby)
-    old_lobby = _read_lobby(lobby)
-    new_lobby = _lobby_content(old_lobby, f"{short_name} {VERSION}", name)
-    if old_lobby is not None and BEGIN not in old_lobby and not confirm(
-        f"Extend the existing shared lobby AI-name file without replacing its entries?\n\n{lobby}"
-    ):
-        raise InstallationError("Installation cancelled; no files were changed.")
-    original = _snapshot(target)
-    target_is_current = False
-    if original is not None:
-        managed = _managed(target, short_name)
-        target_is_current = managed and _unchanged(target)
-        if not target_is_current and not confirm(
-            f"Replace the existing {'modified' if managed else 'unmanaged'} AI files?\n\n{target}\n\n"
-            "The replaced files will not be restored on removal."
-        ):
-            raise InstallationError("Installation cancelled; no files were changed.")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temp = Path(tempfile.mkdtemp(prefix=".bar-ai-stage-", dir=target.parent))
-    staged = temp / VERSION
-    backup = temp / "previous"
+def _apply_versions(parent: Path, originals: dict[str, dict[str, str] | None],
+                    lobby: Path, old_lobby: str | None, new_lobby: str | None, *,
+                    removing: bool, prepare: Callable[[Path], dict[str, Path]]) -> bool:
+    action = "removal" if removing else "installation"
+    temp = Path(tempfile.mkdtemp(prefix=".bar-ai-remove-" if removing else ".bar-ai-stage-", dir=parent))
     safe_to_clean = True
     try:
+        staged = prepare(temp)
+        versions = []
+        for version, original in originals.items():
+            if _snapshot(parent / version) != original:
+                raise InstallationError(f"The installed AI changed during {action}; retry.")
+            if version not in staged or _snapshot(staged[version]) != original:
+                versions.append(version)
+        if not versions and old_lobby == new_lobby:
+            return False
+        backed_up, published = [], []
         try:
-            _prepare(project, stock, staged, short_name, name, default)
-        except ProjectError as error:
-            raise InstallationError(str(error)) from error
-        if _snapshot(target) != original:
-            raise InstallationError("The installed AI changed during installation; retry.")
-        if target_is_current and old_lobby == new_lobby and _snapshot(staged) == original:
-            return InstallResult(target, False)
-        had_target = original is not None
-        if had_target:
-            target.rename(backup)
-        try:
-            staged.rename(target)
+            for version in versions:
+                target = parent / version
+                if originals[version] is not None:
+                    backup = temp / ("previous" if version == VERSION else f"previous-{version}")
+                    target.rename(backup)
+                    backed_up.append((backup, target))
+                if version in staged:
+                    staged[version].rename(target)
+                    published.append((target, staged[version]))
             _write_lobby(lobby, old_lobby, new_lobby)
         except (OSError, InstallationError) as error:
             try:
-                if target.exists():
-                    target.rename(staged)
-                if had_target:
+                for active, source in reversed(published):
+                    active.rename(source)
+                for backup, target in reversed(backed_up):
                     backup.rename(target)
             except OSError as rollback_error:
                 safe_to_clean = False
                 raise InstallationError(
-                    f"Installation failed ({error}) and rollback failed ({rollback_error}). "
+                    f"{action.capitalize()} failed ({error}) and rollback failed ({rollback_error}). "
                     f"Files were retained for recovery in {temp}."
                 ) from rollback_error
             raise
+        return True
     finally:
         if safe_to_clean:
             shutil.rmtree(temp)
-    return InstallResult(target, True)
+
+
+def install(project: Path, data: Path, engine: str, confirm: Callable[[str], bool]) -> InstallResult:
+    short_name, name, default = _metadata(project)
+    groups, pending = _deployments(project, name, default, engine)
+    if not groups:
+        raise InstallationError(pending[0]["message"])
+    stock, parent, managed = _targets(data, engine, short_name, allow_other=bool(pending or any(g.native for g in groups)))
+    target = parent / next((group.version for group in groups if group.default == default), groups[0].version)
+    wanted = {group.version: group for group in groups}
+    obsolete = tuple(version for version in managed if version not in wanted)
+    lobby = data / LOBBY_FILE
+    _check_links(data, lobby)
+    old_lobby = new_lobby = _read_lobby(lobby)
+    for group in groups:
+        new_lobby = _lobby_content(new_lobby, f"{short_name} {group.version}", group.name)
+    for version in obsolete:
+        if not _other_installation(data, engine, short_name, version):
+            new_lobby = _lobby_content(new_lobby, f"{short_name} {version}", None)
+    if old_lobby is not None and BEGIN not in old_lobby and not confirm(
+        f"Extend the existing shared lobby AI-name file without replacing its entries?\n\n{lobby}"
+    ):
+        raise InstallationError("Installation cancelled; no files were changed.")
+    originals = {}
+    for version in (*wanted, *obsolete):
+        path = parent / version
+        _check_links(parent, path)
+        original = originals[version] = _snapshot(path)
+        if original is None or version in managed and _unchanged(path):
+            continue
+        if version != VERSION and version not in managed:
+            raise InstallationError(f"Unmanaged AI files already use native version {version}: {path}")
+        if not confirm(
+            f"Replace the existing {'modified' if version in managed else 'unmanaged'} AI files?\n\n{path}\n\n"
+            "The replaced files will not be restored on removal."
+        ):
+            raise InstallationError("Installation cancelled; no files were changed.")
+
+    def stage(temp: Path) -> dict[str, Path]:
+        staged = {}
+        try:
+            for group in groups:
+                directory = temp / group.version
+                _prepare(project, stock, directory, short_name, group)
+                staged[group.version] = directory
+        except ProjectError as error:
+            raise InstallationError(str(error)) from error
+        return staged
+
+    parent.mkdir(parents=True, exist_ok=True)
+    changed = _apply_versions(parent, originals, lobby, old_lobby, new_lobby, removing=False, prepare=stage)
+    return InstallResult(target, changed, tuple(group.entry(short_name) for group in groups), obsolete)
 
 
 def remove(project: Path, data: Path, engine: str, confirm: Callable[[str], bool]) -> Path:
@@ -511,45 +645,29 @@ def remove(project: Path, data: Path, engine: str, confirm: Callable[[str], bool
     return remove_installed(short_name, data, engine, confirm)
 
 
-def remove_installed(short_name: str, data: Path, engine: str, confirm: Callable[[str], bool]) -> Path:
-    try:
-        validate_deploy_name(short_name)
-    except ProjectError as error:
-        raise InstallationError(str(error)) from error
-    _stock, target = _target(data, engine, short_name)
-    if not target.is_dir() or not _managed(target, short_name):
-        raise InstallationError(f"No editor-managed installation found at {target}.")
-    original = _snapshot(target)
-    if not _unchanged(target) and not confirm(
-        f"Installed AI files have been modified. Remove them anyway?\n\n{target}"
-    ):
-        raise InstallationError("Removal cancelled; no files were changed.")
+def remove_installed(short_name: str, data: Path, engine: str, confirm: Callable[[str], bool], *,
+                     version: str | None = None) -> Path:
+    if version is not None and not _VERSION.fullmatch(version):
+        raise InstallationError("Invalid AI installation version.")
+    parent, managed = _installed_targets(data, engine, short_name)
+    versions = managed if version is None else tuple(key for key in managed if key == version)
+    if not versions:
+        raise InstallationError(f"No editor-managed installation found at {parent / (version or VERSION)}.")
+    originals = {}
+    for key in versions:
+        target = parent / key
+        originals[key] = _snapshot(target)
+        if originals[key] is None:
+            raise InstallationError("The installed AI changed during removal; retry.")
+        if not _unchanged(target) and not confirm(
+            f"Installed AI files have been modified. Remove them anyway?\n\n{target}"
+        ):
+            raise InstallationError("Removal cancelled; no files were changed.")
     lobby = data / LOBBY_FILE
     _check_links(data, lobby)
-    old_lobby = _read_lobby(lobby)
-    new_lobby = old_lobby if _other_installation(data, engine, short_name) else _lobby_content(
-        old_lobby, f"{short_name} {VERSION}", None
-    )
-    temp = Path(tempfile.mkdtemp(prefix=".bar-ai-remove-", dir=target.parent))
-    safe_to_clean = True
-    try:
-        backup = temp / VERSION
-        if _snapshot(target) != original:
-            raise InstallationError("The installed AI changed during removal; retry.")
-        target.rename(backup)
-        try:
-            _write_lobby(lobby, old_lobby, new_lobby)
-        except (OSError, InstallationError) as error:
-            try:
-                backup.rename(target)
-            except OSError as rollback_error:
-                safe_to_clean = False
-                raise InstallationError(
-                    f"Removal failed ({error}) and rollback failed ({rollback_error}). "
-                    f"Files were retained for recovery in {temp}."
-                ) from rollback_error
-            raise
-    finally:
-        if safe_to_clean:
-            shutil.rmtree(temp)
-    return target
+    old_lobby = new_lobby = _read_lobby(lobby)
+    for key in versions:
+        if not _other_installation(data, engine, short_name, key):
+            new_lobby = _lobby_content(new_lobby, f"{short_name} {key}", None)
+    _apply_versions(parent, originals, lobby, old_lobby, new_lobby, removing=True, prepare=lambda _temp: {})
+    return parent / versions[0]

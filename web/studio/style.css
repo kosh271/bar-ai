@@ -726,6 +726,25 @@ dialog.viewer #dialog-content{flex:1;min-height:0;display:flex;flex-direction:co
     width:100%;
     box-sizing:border-box;
 }
+.native-runtime-body {
+    display:grid;
+    gap:8px;
+    min-width:0;
+    padding-block:8px;
+}
+.native-runtime-body .field input {
+    box-sizing:border-box;
+    max-width:100%;
+}
+.native-runtime-body p {
+    overflow-wrap:anywhere;
+}
+.native-runtime-log {
+    max-height:250px;
+    overflow:auto;
+    white-space:pre-wrap;
+    overflow-wrap:anywhere;
+}
 @media (max-width:600px){
     .workspace-profiles {
         grid-template-columns:minmax(0,1fr);

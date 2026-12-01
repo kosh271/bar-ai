@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from itertools import product
@@ -12,7 +14,7 @@ from random import Random
 from typing import Iterator
 
 from .headless import MatchError, Player, open_artifact, side_totals
-from .installation import _link
+from .installation import MANIFEST, OWNER, _link
 from .settings import FACTIONS
 
 
@@ -44,7 +46,7 @@ def run_provenance(engine: Path, maps: list[str], players: list[Player],
                 digest.update(chunk)
         return digest.digest()
 
-    def ai_digest(short_name: str, version: str) -> str | None:
+    def ai_fingerprint(short_name: str, version: str, profiles: set[str]) -> dict | None:
         if any(not key or key in {".", ".."} or any(char in key for char in "/\\:\x00")
                for key in (short_name, version)):
             return None
@@ -54,6 +56,7 @@ def run_provenance(engine: Path, maps: list[str], players: list[Player],
         if not root.is_dir():
             return None
         digest = hashlib.sha256()
+        dll = None
 
         def unreadable(error: OSError) -> None:
             raise error
@@ -67,9 +70,31 @@ def run_provenance(engine: Path, maps: list[str], players: list[Player],
             folders.sort()
             for name in sorted(files):
                 path = folder / name
+                file_sha = file_digest(path)
+                if path == root / "SkirmishAI.dll":
+                    dll = file_sha.hex()
                 digest.update(path.relative_to(root).as_posix().encode("utf-8"))
-                digest.update(b"\0" + file_digest(path))
-        return digest.hexdigest()
+                digest.update(b"\0" + file_sha)
+        sources = {}
+        if dll and (root / MANIFEST).is_file():
+            try:
+                with open_artifact(root, MANIFEST) as source:
+                    manifest = json.loads(source.read(4 * 1024 * 1024))
+                native = manifest.get("native") if isinstance(manifest, dict) and (
+                    manifest.get("owner"), manifest.get("short_name")
+                ) == (OWNER, short_name) else None
+                if isinstance(native, dict):
+                    for profile in sorted(profiles):
+                        item = native.get(profile)
+                        if not isinstance(item, dict) or item.get("dll_sha256") != dll:
+                            continue
+                        sources[profile] = {
+                            key: value for key in ("source_sha256", "fingerprint")
+                            if isinstance(value := item.get(key), str) and re.fullmatch(r"[0-9a-f]{64}", value)
+                        }
+            except (OSError, UnicodeError, ValueError, RecursionError):
+                pass  # Ignore an unreadable receipt while preserving the native file hashes.
+        return {"sha256": digest.hexdigest(), "dll_sha256": dll, "sources": sources}
 
     def available(capture):
         try:
@@ -81,7 +106,9 @@ def run_provenance(engine: Path, maps: list[str], players: list[Player],
                 raise
             return None
 
-    keys = dict.fromkeys((player.short_name, player.version) for player in players)
+    keys: dict[tuple[str, str], set[str]] = {}
+    for player in players:
+        keys.setdefault((player.short_name, player.version), set()).add(player.profile)
     return {
         "engine_sha256": available(lambda: file_digest(engine / "spring-headless.exe").hex()),
         "unitsync_sha256": available(lambda: file_digest(engine / "unitsync.dll").hex()),
@@ -89,8 +116,10 @@ def run_provenance(engine: Path, maps: list[str], players: list[Player],
         "map_archive_checksums": dict.fromkeys(maps),
         "archive_checksum_source": None,
         "archive_conflicts": [],
-        "ais": [{"short_name": name, "version": version, "sha256": available(lambda: ai_digest(name, version))}
-                for name, version in keys],
+        "ais": [{"short_name": name, "version": version,
+                 **(available(lambda: ai_fingerprint(name, version, profiles))
+                    or {"sha256": None, "dll_sha256": None, "sources": {}})}
+                for (name, version), profiles in keys.items()],
     }
 
 

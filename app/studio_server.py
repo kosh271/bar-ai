@@ -23,13 +23,14 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 from . import (
-    discovery, game_sources, installation, profile_exchange, profile_text, project_archive, project_history,
+    discovery, game_sources, installation, native_runtime, profile_exchange, profile_text, project_archive, project_history,
     projects, unit_icons,
 )
 from .headless import MatchError
 from .settings import (Settings, SettingsError, load_settings, load_studio_preferences, save_settings,
                        save_studio_preferences)
 from .studio_matches import MatchService
+from .studio_runtime import RuntimeBuilds, describe
 
 APP_ROOT = Path(__file__).resolve().parent.parent
 PROJECTS_ROOT = APP_ROOT / "projects"
@@ -68,6 +69,9 @@ class StudioServer(ThreadingHTTPServer):
         self.studio_root = studio_root
         self.match_service = MatchService(APP_ROOT, projects_root=projects_root)
         self.write_lock = threading.RLock()
+        self.runtime_builds = RuntimeBuilds(
+            settings_path.parent / "native-builds", projects_root.resolve(), self.write_lock,
+        )
         self.session_token = secrets.token_urlsafe(32)
         self._client_lock = threading.Lock()
         self._clients: dict[str, float] = {}
@@ -163,9 +167,12 @@ class StudioServer(ThreadingHTTPServer):
 
     def server_close(self) -> None:
         with self._client_lock:
+            self._shutdown_started = True
             self._cancel_timer_locked("_client_expiry_timer")
             self._cancel_timer_locked("_shutdown_timer")
         try:
+            if not self.runtime_builds.shutdown():
+                print("The native build did not finish shutting down. Check its build log.", file=sys.stderr)
             if not self.match_service.shutdown():
                 print("Studio engine workers did not finish before the shutdown deadline.", file=sys.stderr)
         finally:
@@ -355,6 +362,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     return self._json(200, {"files": files})
                 except Exception as error:
                     return self._handle_error(error)
+            if parsed.path in {"/api/runtime", "/api/runtime/file", "/api/runtime/job", "/api/runtime/log"}:
+                try:
+                    return self._runtime_get(parsed.path, parsed.query)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                except Exception as error:
+                    return self._handle_error(error)
             if parsed.path in {"/api/project/export", "/api/profile/export"}:
                 try:
                     is_profile = parsed.path == "/api/profile/export"
@@ -435,6 +449,12 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 return self._json(200, self._import_profile(parsed.query))
             except Exception as error:
                 return self._handle_error(error)
+        if parsed.path == "/api/runtime/attach":
+            try:
+                return self._json(200, self._runtime_attach(parsed.query))
+            except Exception as error:
+                self.close_connection = True
+                return self._handle_error(error)
         if parsed.query or parsed.path not in {
             "/api/client/heartbeat", "/api/client/close",
             "/api/save", "/api/clone", "/api/clone-project", "/api/sources",
@@ -442,6 +462,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             "/api/history/diff",
             "/api/project/manage", "/api/project/import",
             "/api/profile/merge-preview", "/api/profile/merge",
+            "/api/runtime", "/api/runtime/job",
             "/api/preferences",
             "/api/install", "/api/remove", "/api/installations/managed", "/api/settings",
             "/api/match/cache", "/api/match/scan",
@@ -459,6 +480,15 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 allow_empty=parsed.path == "/api/match/cancel",
                 limit=MAX_SAVE_REQUEST_BYTES if parsed.path == "/api/save" else MAX_REQUEST_BYTES,
             )
+            if parsed.path in {"/api/runtime", "/api/runtime/job"}:
+                with self.server.write_lock:
+                    if parsed.path == "/api/runtime/job":
+                        self._require_fields(payload, ("id",))
+                        if set(payload) != {"id"}:
+                            raise ValueError("Supply the ID of the native build to cancel.")
+                        job = self.server.runtime_builds.cancel(self._string(payload["id"], "id"))
+                        return self._json(200, {"build": job})
+                    return self._json(200, self._runtime_action(payload))
             if parsed.path == "/api/storage":
                 if payload.get("action") == "pin" and set(payload) == {"action", "id", "pinned"}:
                     return self._json(200, self.server.match_service.pin_run(payload["id"], payload["pinned"]))
@@ -930,6 +960,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         if action == "delete_project":
             self._check_project_tree(project)
             projects.delete_project(self.server.projects_root, project.name)
+            self.server.runtime_builds.cancel_for(project.name)
             return {"project": "", "profile": ""}
         if action == "rename_project":
             projects.rename_project(project, self._string(payload.get("name"), "name"))
@@ -949,6 +980,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 projects.set_default_profile(project, profile)
             else:
                 projects.delete_profile(project, profile)
+                self.server.runtime_builds.cancel_for(project.name, profile)
                 profile = ""
         else:
             raise ValueError("Unknown project management action.")
@@ -994,6 +1026,108 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 profile = profile_exchange.load_archive(project, fields["name"], archive)
         return {"project": project.name, "profile": profile.name}
 
+    def _runtime_target(self, project_key: str, profile_key: str = "") -> tuple[Path, Path | None]:
+        project = self._project(self._string(project_key, "project"))
+        return project, projects._profile_path(project, profile_key) if profile_key else None
+
+    @staticmethod
+    def _runtime_query(query: str, *extra: str) -> dict[str, str]:
+        values = urllib.parse.parse_qs(query, strict_parsing=True)
+        required = {"project", *extra}
+        if not required <= set(values) <= required | {"profile"} or any(len(items) != 1 for items in values.values()):
+            raise ValueError("Supply a project and, optionally, one profile.")
+        return {key: items[0] for key, items in values.items()}
+
+    def _runtime_get(self, endpoint: str, query: str) -> None:
+        builds = self.server.runtime_builds
+        if endpoint in {"/api/runtime/job", "/api/runtime/log"}:
+            job = self._query_fields(query, "id")["id"]
+            with self.server.write_lock:
+                path = builds.log_path(job)
+                if endpoint == "/api/runtime/job":
+                    return self._json(200, {"build": dict(builds.job)})
+                if self._path_has_link(builds.directory, path):
+                    raise ValueError("The build log path cannot be a link.")
+                with path.open("rb") as stream:
+                    size = stream.seek(0, os.SEEK_END)
+                    stream.seek(max(0, size - 64 * 1024))
+                    tail = stream.read(64 * 1024)
+            return self._json(200, {"tail": tail.decode("utf-8", errors="replace")})
+        fields = self._runtime_query(query, *(("kind",) if endpoint == "/api/runtime/file" else ()))
+        with self.server.write_lock:
+            project, profile = self._runtime_target(fields["project"], fields.get("profile", ""))
+            if endpoint == "/api/runtime":
+                return self._json(200, builds.status(project, profile))
+            if fields["kind"] not in {"dll", "source"}:
+                raise ValueError("Choose DLL or source.")
+            runtime = native_runtime.effective(project, profile)
+            path = getattr(runtime, fields["kind"], None)
+            if path is None:
+                return self._error(404, "The runtime does not include that file.")
+            stream = path.open("rb")
+        with stream:
+            self._send_headers(200, os.fstat(stream.fileno()).st_size, "application/octet-stream", filename=path.name)
+            shutil.copyfileobj(stream, self.wfile)
+
+    def _runtime_attach(self, query: str) -> dict:
+        fields = self._runtime_query(query)
+        header_limit = native_runtime.MAX_MANIFEST_BYTES
+        remaining = self._body_length(header_limit + native_runtime.MAX_DLL_BYTES + native_runtime.MAX_SOURCE_BYTES)
+        raw = self.rfile.readline(min(header_limit + 1, remaining))
+        if len(raw) > header_limit or not raw.endswith(b"\n"):
+            raise ValueError("Invalid native runtime upload header.")
+        remaining -= len(raw)
+        try:
+            metadata = json.loads(raw.decode("utf-8"))
+        except (RecursionError, ValueError) as error:
+            raise ValueError("Invalid native runtime upload metadata.") from error
+        required = {"engine", "dll_bytes", "source_bytes"}
+        if not isinstance(metadata, dict) or not required <= metadata.keys() <= (
+            required | {"recipe", "source_url", "source_revision"}
+        ):
+            raise ValueError("Invalid native runtime upload metadata.")
+        sizes = (metadata.pop("dll_bytes"), metadata.pop("source_bytes"))
+        if (any(type(size) is not int or not 0 <= size <= limit for size, limit in zip(
+            sizes, (native_runtime.MAX_DLL_BYTES, native_runtime.MAX_SOURCE_BYTES),
+        )) or sum(sizes) != remaining or not remaining or any(not isinstance(value, str) for value in metadata.values())):
+            raise ValueError("Invalid native runtime upload size or metadata.")
+        with tempfile.TemporaryDirectory(prefix="studio-runtime-") as temporary:
+            staging = Path(temporary)
+            paths = []
+            for filename, remaining in zip(("SkirmishAI.dll", "source.zip"), sizes):
+                path = staging / filename if remaining else None
+                paths.append(path)
+                if path is None:
+                    continue
+                with path.open("xb") as output:
+                    while remaining:
+                        chunk = self.rfile.read(min(remaining, 64 * 1024))
+                        if not chunk:
+                            raise ValueError("Incomplete native runtime upload.")
+                        output.write(chunk)
+                        remaining -= len(chunk)
+            bundle = native_runtime.create_bundle(staging / "runtime", **metadata, dll=paths[0], source=paths[1])
+            with self.server.write_lock:
+                project, profile = self._runtime_target(fields["project"], fields.get("profile", ""))
+                native_runtime.set_runtime(project, profile, bundle.path)
+                return self.server.runtime_builds.status(project, profile)
+
+    def _runtime_action(self, payload: dict[str, Any]) -> dict:
+        self._require_fields(payload, ("project", "action"))
+        if set(payload) - {"project", "profile", "action"}:
+            raise ValueError("Invalid native runtime action.")
+        profile_key = self._string(payload["profile"], "profile") if "profile" in payload else ""
+        project, profile = self._runtime_target(payload["project"], profile_key)
+        builds = self.server.runtime_builds
+        action = payload["action"]
+        if action == "build":
+            builds.start(project, profile, self.server.begin_request, self.server.end_request)
+        elif (profile is None and action == "remove") or (profile is not None and action in {"stock", "inherit"}):
+            native_runtime.set_runtime(project, profile, None, stock=action == "stock")
+        else:
+            raise ValueError("Choose a valid native runtime action.")
+        return builds.status(project, profile)
+
     def _merge_profile(self, payload: dict[str, Any], *, save: bool) -> dict[str, Any]:
         required = ("project", "profile", "other_project", "other_profile", "prefer")
         if save:
@@ -1013,18 +1147,29 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 raise ValueError("Choose two different profiles to merge.")
             sources = (selected, other) if fields["prefer"] == "selected" else (other, selected)
             preferred_files, other_files = (profile_exchange.read(source)[1] for source in sources)
+            preferred_runtime, other_runtime = (
+                native_runtime.effective(source.parent.parent, source) for source in sources
+            )
         except (projects.ProjectError, ValueError, OSError) as error:
             if save:
                 raise profile_exchange.StalePreview(stale) from error
             raise
         revision = profile_exchange.source_revision(preferred_files, other_files)
+        runtime_ids = tuple(item.fingerprint if item is not None else "stock"
+                            for item in (preferred_runtime, other_runtime))
+        if runtime_ids != ("stock", "stock"):
+            revision = hashlib.sha256("\n".join((revision, *runtime_ids)).encode("ascii")).hexdigest()
         if save and fields["revision"] != revision:
             raise profile_exchange.StalePreview(stale)
         files, report = profile_exchange.merge(preferred_files, other_files)
         if not save:
             return {"files": report, "revision": revision,
+                    "runtime": {"selected": preferred_runtime.summary() if preferred_runtime else None,
+                                "differs": runtime_ids[0] != runtime_ids[1]},
                     "candidate": [{"path": path, "text": data.decode("utf-8")} for path, data in files.items()]}
-        created = profile_exchange.save_merge(project, fields["name"], files)
+        created = profile_exchange.save_merge(
+            project, fields["name"], files, runtime=preferred_runtime, force_stock=preferred_runtime is None,
+        )
         return {"project": project.name, "profile": created.name}
 
     @staticmethod
@@ -1169,13 +1314,15 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             result = installation.install(project_dir, found.data, engine, confirm)
         except ConfirmationRequired as challenge:
             return {"confirmation": challenge.message}
-        short_name, name, _default = installation._metadata(project_dir)
-        profiles = [{"key": key, "name": label} for key, label in projects.list_profiles(project_dir)]
+        short_name, _name, _default = installation._metadata(project_dir)
         cache_updated = False
         try:
-            cache_updated = self.server.match_service.sync_installed_ai(
-                bar_root, engine, short_name, installation.VERSION, name, profiles,
-            )
+            for version in result.removed_versions:
+                cache_updated |= self.server.match_service.sync_removed_ai(bar_root, engine, short_name, version)
+            for entry in result.entries:
+                cache_updated |= self.server.match_service.sync_installed_ai(
+                    bar_root, engine, entry["short_name"], entry["version"], entry["name"], entry["profiles"],
+                )
         except (MatchError, SettingsError, installation.InstallationError):
             cache_updated = False
         return {
@@ -1222,6 +1369,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("The confirm boolean is no longer supported; send confirmations.")
         self._require_fields(payload, ("project", "bar_root", "engine", "confirmations"))
         short_name = self._string(payload["project"], "project")
+        version = self._string(payload["version"], "version") if "version" in payload else None
         bar_root = Path(self._string(payload["bar_root"], "bar_root")).expanduser()
         engine = self._string(payload["engine"], "engine")
         confirmations = payload["confirmations"]
@@ -1239,13 +1387,17 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return True
 
         try:
-            target = installation.remove_installed(short_name, found.data, engine, confirm)
+            versions = (version,) if version is not None else installation.installed_versions(found.data, engine, short_name)
+            if version is None:
+                target = installation.remove_installed(short_name, found.data, engine, confirm)
+            else:
+                target = installation.remove_installed(short_name, found.data, engine, confirm, version=version)
         except ConfirmationRequired as challenge:
             return {"confirmation": challenge.message}
+        cache_updated = False
         try:
-            cache_updated = self.server.match_service.sync_removed_ai(
-                bar_root, engine, short_name, installation.VERSION,
-            )
+            for installed in versions or (installation.VERSION,):
+                cache_updated |= self.server.match_service.sync_removed_ai(bar_root, engine, short_name, installed)
         except (MatchError, SettingsError, installation.InstallationError):
             cache_updated = False
         return {"path": str(target), "project": short_name, "engine": engine, "cache_updated": cache_updated}

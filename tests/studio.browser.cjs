@@ -49,9 +49,10 @@ async function workshop(t, options = {}) {
         const pathname = new URL(req.url, "http://localhost").pathname;
         let data;
         if (req.method === "POST") {
-            let body = "";
-            for await (const chunk of req) body += chunk;
-            data = JSON.parse(body);
+            const chunks = [];
+            for await (const chunk of req) chunks.push(chunk);
+            const body = Buffer.concat(chunks);
+            data = JSON.parse(pathname === "/api/runtime/attach" ? body.subarray(0, body.indexOf(10)) : body);
             requests.push({pathname, data});
         }
         const json = (value, code = 200) => {
@@ -73,6 +74,25 @@ async function workshop(t, options = {}) {
             if (fixture.unavailableProfile === profile) return json({error: "Fixture profile could not be loaded."}, 404);
             return json({files: fixture.files});
         }
+        if (pathname === "/api/runtime/attach") {
+            fixture.runtime = {scope: "profile", runtime: {
+                engine: data.engine, recipe: data.recipe, dll_sha256: "",
+                source_sha256: "fixture-source", source_revision: data.source_revision
+            }, build: null};
+            return json(fixture.runtime);
+        }
+        if (pathname === "/api/runtime") {
+            if (data?.action === "build") {
+                fixture.runtime.build = {id: "build-fixture", state: "running", message: "Building"};
+            }
+            return json(fixture.runtime ?? {scope: "stock", runtime: null, build: null});
+        }
+        if (pathname === "/api/runtime/job") {
+            fixture.runtime.runtime.dll_sha256 = "fixture-dll";
+            fixture.runtime.build = {id: "build-fixture", state: "completed", message: "DLL built and saved"};
+            return json({build: fixture.runtime.build});
+        }
+        if (pathname === "/api/runtime/log") return json({tail: "[362/362] Linking SkirmishAI.dll"});
         if (pathname === "/api/project/manage") {
             const project = fixture.project.find(item => item.key === data.project);
             if (data.action === "rename_project") {
@@ -174,6 +194,32 @@ async function workshop(t, options = {}) {
 
 const isFocused = locator => locator.evaluate(node => node === document.activeElement);
 const nav = (page, name) => page.getByRole("navigation").getByRole("button", {name});
+
+test("profile runtime accepts source-only packages and displays a completed build", async t => {
+    const {page, requests} = await workshop(t);
+    await page.setViewportSize({width: 375, height: 650});
+    await page.getByRole("button", {name: "Manage projects & profiles"}).click();
+    const heading = page.getByText("Profile runtime", {exact: true});
+    const runtime = page.locator(".native-runtime").filter({has: heading});
+    await heading.click();
+    await runtime.getByText("Stock BARbarian DLL", {exact: true}).waitFor();
+    await runtime.getByText("Attach or replace runtime", {exact: true}).click();
+    await runtime.getByLabel("Target engine").fill("recoil_2026.09.03");
+    await runtime.getByLabel("Native source ZIP").setInputFiles({
+        name: "barb5.zip", mimeType: "application/zip", buffer: Buffer.from("ZIP fixture")
+    });
+    await runtime.getByLabel("Source revision").fill("970442a");
+    await runtime.getByRole("button", {name: "Save runtime attachment"}).click();
+    await runtime.getByRole("button", {name: "Build DLL with Docker"}).click();
+    await runtime.getByText("DLL built and saved", {exact: true}).waitFor();
+    await runtime.getByRole("button", {name: "View build log"}).click();
+    await runtime.getByText("[362/362] Linking SkirmishAI.dll", {exact: true}).waitFor();
+    await runtime.getByRole("button", {name: "Download DLL", exact: true}).waitFor();
+    assert.ok(await runtime.evaluate(panel => panel.scrollWidth <= panel.clientWidth + 1));
+    assert.deepEqual(requests.find(request => request.pathname === "/api/runtime").data,
+        {project: "fixture", profile: "hard", action: "build"});
+    assert.equal(requests.find(request => request.pathname === "/api/runtime/attach").data.recipe, "recoil-windows-x64");
+});
 
 test("profile manager targets another profile and preserves unsaved editor work", async t => {
     const {fixture, page, requests} = await workshop(t, {profiles: [

@@ -124,10 +124,13 @@ function dirty() { return state.files.filter(f => f.text !== f.original); }
 function installBadgeInfo() {
     if (!state.project || !state.profile) return {hidden: true, text: "", cls: "install-badge"};
     if (dirty().length) return {hidden: false, text: "Unsaved edits", cls: "install-badge warn"};
-    const statusName = state.installStatus?.status;
+    const pending = state.installStatus?.pending_profiles?.find(item => item.key === state.profile);
+    const statusName = pending?.status || state.installStatus?.status;
     if (statusName === "up_to_date") return {hidden: false, text: "Installed · Up to date", cls: "install-badge ok"};
     if (statusName === "out_of_date") return {hidden: false, text: "Out of date · Saved changes not installed", cls: "install-badge warn"};
     if (statusName === "modified_externally") return {hidden: false, text: "Modified externally", cls: "install-badge error"};
+    if (statusName === "build_required") return {hidden: false, text: "Native DLL needs a build", cls: "install-badge warn"};
+    if (statusName === "incompatible_engine") return {hidden: false, text: "Native DLL targets another engine", cls: "install-badge warn"};
     if (statusName === "not_installed") return {hidden: false, text: "Not installed", cls: "install-badge neutral"};
     if (statusName === "not_configured") return {hidden: false, text: "Not configured", cls: "install-badge neutral"};
     return {hidden: true, text: "", cls: "install-badge"};
@@ -141,7 +144,8 @@ function status() {
         badge.hidden = info.hidden;
         badge.className = info.cls;
         badge.textContent = info.text;
-        badge.title = state.installStatus?.message || "";
+        badge.title = state.installStatus?.pending_profiles?.find(item => item.key === state.profile)?.message ||
+            state.installStatus?.message || "";
     }
     $("save").disabled = !count || state.saving;
     if ($("save-install")) $("save-install").disabled = state.saving || !state.project;
@@ -4367,6 +4371,155 @@ function workspaceFeedback() {
     feedback.setAttribute("role", "status");
     return feedback;
 }
+function nativeRuntimePanel(project, profile = "") {
+    const panel = element("details", "native-runtime");
+    const body = element("div", "native-runtime-body"), feedback = workspaceFeedback();
+    const info = element("div"), controls = element("div", "workspace-manager-actions");
+    const log = element("pre", "native-runtime-log");
+    log.hidden = true;
+    log.tabIndex = 0;
+    log.setAttribute("aria-label", "Native build log");
+    const keys = profile ? {project, profile} : {project};
+    const query = new URLSearchParams(keys);
+    const url = `/api/runtime?${query}`;
+    const attachment = element("details");
+    const [engineLabel, engine] = textInput("Target engine", state.settings?.engine || "recoil_2026.09.03");
+    const [repoLabel, repo] = textInput("Source repository URL");
+    const [commitLabel, commit] = textInput("Source revision");
+    const dll = element("input"), source = element("input");
+    dll.type = source.type = "file";
+    dll.accept = ".dll"; source.accept = ".zip,application/zip";
+    const dllLabel = element("label", "field", "Windows x64 DLL");
+    const sourceLabel = element("label", "field", "Native source ZIP");
+    dllLabel.append(dll); sourceLabel.append(source);
+    const attach = button("Save runtime attachment", () => run(async () => {
+        const binary = dll.files[0], archive = source.files[0], target = engine.value.trim();
+        if (!target || (!binary && !archive)) throw Error("Enter the target engine and choose a DLL or source ZIP.");
+        if (ownsAttachment && !confirm("Replace this runtime’s saved DLL and source ZIP?")) return null;
+        const header = {
+            engine: target, recipe: archive && target === "recoil_2026.09.03" ? "recoil-windows-x64" : "",
+            source_url: repo.value.trim(), source_revision: commit.value.trim(),
+            dll_bytes: binary?.size || 0, source_bytes: archive?.size || 0
+        };
+        const upload = new Blob([JSON.stringify(header) + "\n", binary || "", archive || ""]);
+        const response = await projectArchiveRequest(`/api/runtime/attach?${query}`, upload);
+        dll.value = source.value = "";
+        attachment.open = false;
+        return response.json();
+    }), "button primary");
+    attachment.append(element("summary", "", "Attach or replace runtime"), engineLabel, dllLabel, sourceLabel,
+        repoLabel, commitLabel, attach);
+    body.append(info, controls, attachment, feedback, log);
+    panel.append(element("summary", "", profile ? "Profile runtime" : "Project runtime"), body);
+    let busy = false, refreshTimer, previousJob = "", ownsAttachment = false;
+
+    async function refresh() {
+        try { renderRuntime(await api(url)); }
+        catch (error) { feedback.textContent = errorText(error); }
+    }
+    function perform(action) {
+        return () => {
+            if (ownsAttachment && ["stock", "inherit", "remove"].includes(action) &&
+                !confirm("Remove this runtime’s saved DLL and source ZIP?")) return;
+            return run(() => api("/api/runtime", {...keys, action}));
+        };
+    }
+    async function run(action) {
+        if (busy) return;
+        busy = true;
+        attach.disabled = true;
+        clearTimeout(refreshTimer);
+        feedback.textContent = "Working…";
+        try {
+            const result = await action();
+            if (result) renderRuntime(result);
+            else await refresh();
+            await loadInstallStatus();
+        } catch (error) {
+            feedback.textContent = errorText(error);
+        } finally {
+            busy = false;
+            attach.disabled = false;
+        }
+    }
+    function renderRuntime({scope, runtime, build}) {
+        clearTimeout(refreshTimer);
+        if (!panel.isConnected) return;
+        const label = scope === "stock" ? "Stock BARbarian DLL"
+            : scope === "profile" ? "Custom profile runtime" : "Custom project runtime";
+        ownsAttachment = scope === (profile ? "profile" : "project");
+        info.replaceChildren(element("p", "", label));
+        if (runtime) {
+            info.append(element("p", "muted", `${runtime.engine} · ${runtime.dll_sha256 ? "DLL attached" : "Source only"}`));
+            if (runtime.dll_sha256) info.append(element("p", "path", `DLL SHA-256 ${runtime.dll_sha256}`));
+            if (runtime.source_url || runtime.source_revision) {
+                info.append(element("p", "path", [runtime.source_url, runtime.source_revision].filter(Boolean).join(" · ")));
+            }
+            if (runtime.build) {
+                const inputs = element("details");
+                inputs.append(element("summary", "", "Recorded build inputs"),
+                    element("p", "muted", "These details travel with the package. They are supplied by its author."),
+                    element("p", "path", `Recoil commit ${runtime.build.engine_revision}`),
+                    element("p", "path", runtime.build.compiler_image),
+                    element("p", "path", `Source ZIP SHA-256 ${runtime.source_sha256}`));
+                info.append(inputs);
+            }
+        }
+        controls.replaceChildren();
+        if (profile) {
+            controls.append(button("Use project default", perform("inherit")), button("Use stock DLL", perform("stock")));
+        } else if (runtime) controls.append(button("Remove project runtime", perform("remove")));
+        if (runtime?.dll_sha256) controls.append(download("dll", "Download DLL", "SkirmishAI.dll"));
+        if (runtime?.source_sha256) controls.append(download("source", "Download native source", "source.zip"));
+        if (runtime?.recipe && runtime.source_sha256 && !runtime.dll_sha256 && build?.state !== "running") {
+            controls.append(button("Build DLL with Docker", perform("build"), "button primary"));
+        }
+        if (build?.state === "running") controls.append(button("Cancel build", async event => {
+            const control = event.currentTarget;
+            control.disabled = true;
+            try {
+                const result = await api("/api/runtime/job", {id: build.id});
+                feedback.textContent = result.build.message;
+            } catch (error) {
+                feedback.textContent = errorText(error);
+                control.disabled = false;
+            }
+        }));
+        if (previousJob !== build?.id) log.hidden = true;
+        previousJob = build?.id;
+        if (build) controls.append(button("View build log", async () => {
+            try {
+                const result = await api(`/api/runtime/log?id=${encodeURIComponent(build.id)}`);
+                log.textContent = result.tail || "Build output will appear here.";
+                log.hidden = false;
+            } catch (error) { feedback.textContent = errorText(error); }
+        }));
+        feedback.textContent = build?.message || "";
+        if (build?.state === "running") pollBuild(build.id, build.previous ? build.message : "");
+        else if (build?.state === "completed") void loadInstallStatus();
+    }
+    function pollBuild(id, previous) {
+        refreshTimer = setTimeout(async () => {
+            if (!panel.isConnected || !panel.open || !$("dialog").open) return;
+            try {
+                const current = (await api(`/api/runtime/job?id=${encodeURIComponent(id)}`)).build;
+                if (busy || previousJob !== id) return;
+                if (current.state === "running") {
+                    feedback.textContent = current.message.startsWith("Cancelling") ? current.message : previous || current.message;
+                    pollBuild(id, previous);
+                } else await refresh();
+            } catch (error) { feedback.textContent = errorText(error); }
+        }, 1200);
+    }
+    function download(kind, label, filename) {
+        return button(label, async () => {
+            try { await downloadArchive(`/api/runtime/file?${query}&kind=${kind}`, filename); }
+            catch (error) { feedback.textContent = errorText(error); }
+        });
+    }
+    panel.addEventListener("toggle", () => { if (panel.open) refresh(); else clearTimeout(refreshTimer); });
+    return panel;
+}
 function showWorkspaceFeedback(feedback, text) {
     feedback.textContent = text;
     if (feedback.isConnected && $("dialog").open) feedback.scrollIntoView({block: "nearest"});
@@ -4463,6 +4616,11 @@ function mergeProfiles(project, profile) {
                 ? `${result.files.length} differing ${result.files.length === 1 ? "file" : "files"} · ${count} ${count === 1 ? "conflict" : "conflicts"}`
                 : "The saved profiles have identical files.";
             if (errors.length) feedback.textContent += " Fix the validation errors before creating a merged profile.";
+            if (result.runtime?.differs || result.runtime?.selected) {
+                const runtime = result.runtime.selected;
+                const detail = runtime ? `${runtime.engine} · ${runtime.dll_sha256 || "source only"}` : "Stock BARbarian DLL";
+                results.append(element("p", "muted", `Native runtime from ${chosen} · ${detail}`));
+            }
             for (const [label, findings] of [["Validation errors", errors], ["Validation warnings", warnings]]) {
                 if (!findings.length) continue;
                 const details = element("details"), list = element("ul", "tree-body");
@@ -4681,7 +4839,7 @@ function manageProject() {
             deletion.append(remove);
             if (remove.disabled) deletion.append(element("span", "muted", project.profiles.length <= 1
                 ? "A project must keep at least one profile." : "Choose another default before deleting this profile."));
-            editor.replaceChildren(heading, nameRow, actions, deletion);
+            editor.replaceChildren(heading, nameRow, actions, nativeRuntimePanel(project.key, profile.key), deletion);
         }
         function renderList() {
             const counts = new Map();
@@ -4765,7 +4923,7 @@ function manageProject() {
                 "Profile imported.", profileImportFeedback);
         });
         box.append(disclosure("Import a profile", profileArchiveLabel, nameLabel, importProfile, profileImportFeedback),
-            disclosure("Project settings", projectLabel, projectActions, projectDeletion, projectFeedback));
+            disclosure("Project settings", projectLabel, projectActions, nativeRuntimePanel(project.key), projectDeletion, projectFeedback));
     }
     const importProject = disclosure("Import a project", archiveLabel, button("Import project ZIP", event => {
         if (!archive.files.length) { showWorkspaceFeedback(projectImportFeedback, "Choose a project ZIP."); return; }
@@ -4955,7 +5113,8 @@ function managedInstallsPanel(barRoot) {
         select.disabled = remove.disabled = reload.disabled = true;
         feedback.textContent = `Removing ${item.name} from ${item.engine}…`;
         try {
-            const result = await submitDeployment("remove", {project: item.project, bar_root: barRoot, engine: item.engine});
+            const result = await submitDeployment("remove", {project: item.project, bar_root: barRoot, engine: item.engine,
+                ...(item.version ? {version: item.version} : {})});
             if (!result) { feedback.textContent = "Removal cancelled."; return; }
             await refreshDeploymentStatus(result);
             await load(`${item.name} removed from ${item.engine}. Restart BAR to refresh its AI list.`);
@@ -4975,7 +5134,7 @@ function managedInstallsPanel(barRoot) {
             const result = await api("/api/installations/managed", {bar_root: barRoot});
             rows = result.installations;
             selectOptions(select, [["", "Choose an installation"], ...rows.map((item, index) =>
-                [String(index), `${item.name} (${item.project}) · ${item.engine}`])], "");
+                [String(index), `${item.name} (${item.project}${item.version && item.version !== "1" ? " " + item.version : ""}) · ${item.engine}`])], "");
             issues.replaceChildren(...result.issues.map(issue => element("li", "", issue)));
             feedback.textContent = success || (rows.length ? "" : "No managed installations were found.");
         } catch (error) {
@@ -5034,7 +5193,8 @@ async function manageSelectedAI(remove, feedback, installButton, removeButton, r
             : result.changed
                 ? `${title} installed or updated successfully. Restart BAR to refresh the AI list.`
                 : `${title} is already installed and up to date; no changes were needed.`;
-        setFeedback(success);
+        const pending = remove ? [] : state.installStatus?.pending_profiles || [];
+        setFeedback([success, ...pending.map(item => `${item.name}. ${item.message}`)].join(" "));
     } catch (error) {
         setFeedback(`${remove ? "Removal" : "Installation"} failed: ${errorText(error)}`, true);
     } finally {
