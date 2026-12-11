@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import stat
@@ -14,6 +15,7 @@ import zipfile
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from . import projects
 
@@ -22,6 +24,7 @@ MANIFEST = "runtime.json"
 DLL = "SkirmishAI.dll"
 SOURCE = "source.zip"
 RECOIL_WINDOWS_X64 = "recoil-windows-x64"
+CPP_SOURCE_KIND = "studio-cpp"
 MAX_DLL_BYTES = 128 * 1024 * 1024
 MAX_SOURCE_BYTES = 128 * 1024 * 1024
 MAX_MANIFEST_BYTES = 16 * 1024
@@ -54,6 +57,10 @@ class Runtime:
     @property
     def source(self) -> Path | None:
         return self.path / SOURCE if self.source_sha256 else None
+
+    @property
+    def from_cpp(self) -> bool:
+        return self.build is not None and self.build.get("source_kind") == CPP_SOURCE_KIND
 
     def metadata(self) -> dict:
         return {key: getattr(self, key) for key in sorted(_FIELDS)}
@@ -196,12 +203,18 @@ def _manifest_value(data: object, directory: Path) -> Runtime:
         raise projects.ProjectError("A native runtime requires a DLL or a source ZIP.")
     build = data.get("build")
     if build is not None:
-        if (not isinstance(build, dict) or set(build) != _BUILD_FIELDS
+        if (not isinstance(build, dict)
+                or not _BUILD_FIELDS <= build.keys() <= _BUILD_FIELDS | {"source_kind", "source_profile"}
+                or build.get("source_kind", CPP_SOURCE_KIND) != CPP_SOURCE_KIND
+                or ("source_kind" in build and (not fields["dll_sha256"] or not fields["source_sha256"]))
                 or any(not isinstance(value, str) or not value or len(value) > 2048
                        or re.search(r"[\x00-\x1f\x7f\ud800-\udfff]", value) for value in build.values())
                 or build["engine"] != engine
                 or any(build[field] != fields[field] for field in ("recipe", "source_sha256", "dll_sha256"))):
             raise projects.ProjectError("Native build receipt does not match its runtime.")
+        if "source_profile" in build and ("source_kind" not in build or not re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", build["source_profile"])):
+            raise projects.ProjectError("Invalid source profile in the native build receipt.")
     return Runtime(path=directory, engine=engine, build=build, **fields)
 
 
@@ -287,6 +300,8 @@ def _profile_metadata(profile: Path) -> dict[str, str]:
 
 def profile_attachment(profile: Path, *, verify_source_crc: bool = False) -> tuple[Runtime | None, bool]:
     direct = attached(profile, verify_source_crc=verify_source_crc)
+    if direct and direct.from_cpp:
+        raise projects.ProjectError("A generated C++ runtime belongs in an AI project, outside its profiles.")
     stock = _profile_metadata(profile).get("native") == "stock"
     if direct and stock:
         raise projects.ProjectError("A stock profile cannot also have a native runtime attachment.")
@@ -294,11 +309,31 @@ def profile_attachment(profile: Path, *, verify_source_crc: bool = False) -> tup
 
 
 def effective(project: Path, profile: Path | None = None) -> Runtime | None:
-    if profile is not None:
-        direct, stock = profile_attachment(profile)
-        if direct or stock:
-            return direct
-    return attached(project)
+    if profile is None:
+        return attached(project)
+    return for_profile(profile, lambda: attached(project), generated=claims_generated_runtime(project))
+
+
+def claims_generated_runtime(project: Path) -> bool:
+    """Treat a generated DLL as authoritative even if its payload has become unreadable."""
+    directory = project / RUNTIME_DIR
+    if projects._is_link(project) or projects._is_link(directory):
+        return False
+    manifest = directory / MANIFEST
+    try:
+        _regular(manifest, MAX_MANIFEST_BYTES)
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError, projects.ProjectError):
+        return False
+    build = data.get("build") if isinstance(data, dict) else None
+    return isinstance(build, dict) and build.get("source_kind") == CPP_SOURCE_KIND
+
+
+def for_profile(profile: Path, default: Callable[[], Runtime | None], *, generated: bool) -> Runtime | None:
+    if generated:
+        return default()
+    direct, stock = profile_attachment(profile)
+    return direct if direct or stock else default()
 
 
 def set_runtime(project: Path, profile: Path | None, bundle: Path | None, *, stock: bool = False) -> None:
@@ -325,10 +360,14 @@ def set_runtime(project: Path, profile: Path | None, bundle: Path | None, *, sto
     saved = stage / "previous"
     staged = stage / RUNTIME_DIR
     moved = False
+    committed = False
     retain_for_recovery = False
     try:
         if bundle is not None:
-            copy_bundle(read(bundle), staged)
+            incoming = read(bundle)
+            if profile is not None and incoming.from_cpp:
+                raise projects.ProjectError("A generated C++ runtime belongs in an AI project, outside its profiles.")
+            copy_bundle(incoming, staged)
         slots = _runtime_slots(owner)
         if (_read_attachment(slots) != previous or (bundle is not None and not previous and slots)
                 or (profile is not None and _profile_metadata(profile) != metadata)):
@@ -343,6 +382,7 @@ def set_runtime(project: Path, profile: Path | None, bundle: Path | None, *, sto
                 moved = True
             if profile is not None and metadata != updated:
                 projects._replace_metadata(profile / "profile.json", updated)
+            committed = True
         except (OSError, projects.ProjectError) as error:
             try:
                 if moved:
@@ -357,7 +397,13 @@ def set_runtime(project: Path, profile: Path | None, bundle: Path | None, *, sto
             raise
     finally:
         if not retain_for_recovery:
-            projects._delete_tree(stage)
+            try:
+                projects._delete_tree(stage)
+            except OSError as error:
+                if not committed:
+                    raise
+                logging.getLogger(__name__).warning("The runtime was updated, but Studio could not clear %s: %s",
+                                                   stage, error)
 
 
 def copy_bundle(runtime: Runtime, destination: Path) -> None:

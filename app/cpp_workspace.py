@@ -1,0 +1,163 @@
+"""Editable BARbarIAn C++ sources owned by a Studio profile."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+import stat
+import tempfile
+import zipfile
+
+from . import native_runtime, projects
+
+
+DIRECTORY = "cpp"
+TEMPLATE = Path(__file__).with_name("templates") / "barbarian-cpp.zip"
+TEMPLATE_URL = "https://github.com/rlcevg/CircuitAI"
+# The BARb submodule of the Recoil release pinned by native_build.
+TEMPLATE_REVISION = "f4a6ca3ae096631894e194cfa9b4e8e53f4fb78c"
+_SOURCE_EXTENSIONS = frozenset({
+    ".asm", ".c", ".cc", ".cmake", ".cpp", ".cxx", ".def", ".h", ".hh", ".hpp", ".hxx", ".in",
+    ".inc", ".ipp", ".json", ".lua", ".md", ".rc", ".s", ".tpp", ".txt",
+})
+_BUILD_DIRECTORIES = {"build", "dist", "cmakefiles", "__pycache__"}
+_BUILD_FILES = {"cmakecache.txt", "cmake_install.cmake", "compile_commands.json", "install_manifest.txt"}
+
+
+def enabled(profile: Path) -> bool:
+    return os.path.lexists(profile / DIRECTORY)
+
+
+def enable(profile: Path) -> None:
+    destination = projects._unique_child(profile, DIRECTORY)
+    if not TEMPLATE.is_file():
+        raise projects.ProjectError("Studio's BARbarIAn C++ template is missing.")
+    with tempfile.TemporaryDirectory(prefix=".staging-", dir=profile) as temporary:
+        source = Path(temporary) / DIRECTORY
+        native_runtime.extract_source(TEMPLATE, source)
+        source_files(source)
+        projects._unique_child(profile, DIRECTORY)
+        source.rename(destination)
+
+
+def source_files(root: Path) -> dict[str, Path]:
+    return _inventory(root)[0]
+
+
+def _file_size(path: Path, relative: str) -> int:
+    name = path.name
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise projects.ProjectError(f"C++ sources must be regular files: {relative}")
+    if (name.casefold() in _BUILD_FILES or
+            (path.suffix.lower() not in _SOURCE_EXTENSIONS and name not in {"LICENSE", "VERSION"})):
+        raise projects.ProjectError(f"Move this non-source file outside cpp: {relative}")
+    return info.st_size
+
+
+def _inventory(root: Path) -> tuple[dict[str, Path], int]:
+    if projects._is_link(root) or not root.is_dir():
+        raise projects.ProjectError("Enable C++ to create a regular profile cpp folder.")
+    files = {}
+    seen = set()
+    total = 0
+
+    def walk_error(error: OSError) -> None:
+        raise error
+
+    for directory, dirs, names in os.walk(root, onerror=walk_error):
+        for name in sorted(dirs + names):
+            path = Path(directory) / name
+            relative = path.relative_to(root).as_posix()
+            parts = projects.workspace_path_parts(relative)
+            if relative.casefold() in seen or projects._is_link(path):
+                raise projects.ProjectError(f"C++ sources cannot contain links or case collisions: {relative}")
+            seen.add(relative.casefold())
+            if name in dirs:
+                if any(part.casefold() in _BUILD_DIRECTORIES or part.startswith(".") for part in parts):
+                    raise projects.ProjectError(f"Move the build or hidden directory outside cpp: {relative}")
+                projects.check_workspace_size(0, total, len(seen))
+                continue
+            size = _file_size(path, relative)
+            total += size
+            projects.check_workspace_size(size, total, len(seen))
+            files[relative] = path
+    if ("CMakeLists.txt" not in files or not any(key.startswith("data/") for key in files)
+            or not any(key.startswith("src/") and path.suffix.lower() in {".cc", ".cpp", ".cxx"}
+                       for key, path in files.items())):
+        raise projects.ProjectError("The cpp folder needs CMakeLists.txt, C++ sources in src/, and data/ build metadata.")
+    return dict(sorted(files.items())), total
+
+
+def _read(path: Path) -> bytes:
+    with path.open("rb") as source:
+        data = source.read(projects.MAX_WORKSPACE_FILE_BYTES + 1)
+    projects.check_workspace_size(len(data), len(data), 1)
+    return data
+
+
+def capture(profile: Path) -> dict[str, bytes]:
+    files = source_files(profile / DIRECTORY)
+    contents = {}
+    total = 0
+    for relative, path in files.items():
+        data = _read(path)
+        total += len(data)
+        projects.check_workspace_size(len(data), total, len(files))
+        contents[relative] = data
+    return contents
+
+
+def write_snapshot(contents: dict[str, bytes], archive: Path) -> None:
+    with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED) as output:
+        for relative, data in contents.items():
+            # ZIP member dates default to the fixed ZIP epoch, independent of checkout times.
+            output.writestr(zipfile.ZipInfo(relative), data, compress_type=zipfile.ZIP_DEFLATED)
+
+
+def _source_path(profile: Path, relative: str) -> Path:
+    parts = projects.workspace_path_parts(relative)
+    root = profile / DIRECTORY
+    path = root.joinpath(*parts)
+    if (relative != "/".join(parts) or not path.is_file()
+            or any(projects._is_link(root.joinpath(*parts[:length])) for length in range(len(parts) + 1))
+            or any(dir_.casefold() in _BUILD_DIRECTORIES or dir_.startswith(".") for dir_ in parts[:-1])):
+        raise projects.ProjectError("Choose an existing source file in the selected profile's cpp folder.")
+    _file_size(path, relative)
+    return path
+
+
+def _decode(data: bytes) -> tuple[str, str]:
+    try:
+        return data.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        return data.decode("latin-1"), "latin-1"
+
+
+def read_file(profile: Path, relative: str) -> dict[str, str]:
+    data = _read(_source_path(profile, relative))
+    text, encoding = _decode(data)
+    return {"path": relative, "sha256": hashlib.sha256(data).hexdigest(), "text": text, "encoding": encoding}
+
+
+def save_file(profile: Path, relative: str, sha256: str, text: str) -> dict[str, str]:
+    path = _source_path(profile, relative)
+    files, total = _inventory(profile / DIRECTORY)
+    original = _read(path)
+    stale = "The source file changed. Read it again before saving."
+    if hashlib.sha256(original).hexdigest() != sha256:
+        raise projects.ProjectError(stale)
+    _, encoding = _decode(original)
+    try:
+        data = text.encode(encoding)
+    except UnicodeEncodeError as error:
+        raise projects.ProjectError(f"The edited source contains characters outside its {encoding} encoding.") from error
+    projects.check_workspace_size(len(data), total - len(original) + len(data), len(files))
+    with tempfile.TemporaryDirectory(prefix=".staging-", dir=profile) as temporary:
+        staged = Path(temporary) / "source"
+        staged.write_bytes(data)
+        if _read(path) != original:
+            raise projects.ProjectError(stale)
+        os.replace(staged, path)
+    return {"path": relative, "sha256": hashlib.sha256(data).hexdigest()}

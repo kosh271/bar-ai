@@ -316,13 +316,15 @@ def _create_profile(
     key = _key(name, project=False)
     target = _unique_child(root, key)
     if stock is None:
-        from . import native_runtime
+        from . import cpp_workspace, native_runtime
 
         source = _profile_path(project, source_key)
         native_runtime.effective(project, source)
         _files(source, ".as")
         _files(source / "config", ".json")
         _files(source / "script", ".as")
+        if cpp_workspace.enabled(source):
+            cpp_workspace.source_files(source / cpp_workspace.DIRECTORY)
     with tempfile.TemporaryDirectory(prefix=".staging-", dir=root) as temporary:
         staged = Path(temporary) / key
         if stock is not None:

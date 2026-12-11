@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from app.projects import create_project
-from app.settings import Settings, save_settings
+from app.settings import Settings, save_settings, save_studio_preferences
 from app.studio_matches import MatchService
 from app.studio_server import StudioServer
 
@@ -98,6 +98,30 @@ class StudioMcpTests(unittest.IsolatedAsyncioTestCase):
     def structured(self, result):
         self.assertIn("structuredContent", result, result)
         return result["structuredContent"]
+
+    async def test_stdio_cpp_tools_generate_and_edit_sources_for_the_open_profile(self):
+        self.assertTrue((await self.call("get_profile_cpp_status"))["isError"])
+        target = {"project": "ExampleAI", "profile": "hard"}
+        save_studio_preferences(self.server.settings_path.with_name("studio-preferences.json"), {
+            "workspace": target,
+        })
+        status = self.structured(await self.call("get_profile_cpp_status"))
+        self.assertEqual((status["project"], status["profile"]), ("ExampleAI", "hard"))
+        self.assertFalse(status["enabled"])
+        self.assertTrue((await self.call("enable_profile_cpp", **{**target, "profile": "other"}))["isError"])
+        self.assertTrue(self.structured(await self.call("enable_profile_cpp", **target))["valid"])
+        files = self.structured(await self.call("list_profile_cpp_files", **target, limit=1))
+        self.assertEqual(files["files"], ["CMakeLists.txt"])
+        keys = {**target, "path": files["files"][0]}
+        source = self.structured(await self.call("read_profile_cpp_file", **keys, line_count=1))
+        self.assertEqual(source["next_line"], 2)
+        original = (self.profile / "cpp" / keys["path"]).read_bytes().decode("utf-8")
+        updated = original + "\n# MCP edit\n"
+        edit = {**keys, "sha256": source["sha256"], "text": updated}
+        result = self.structured(await self.call("save_profile_cpp_file", **edit))
+        self.assertEqual(result["sha256"], hashlib.sha256(updated.encode("utf-8")).hexdigest())
+        self.assertTrue((await self.call("save_profile_cpp_file", **edit))["isError"])
+        self.assertFalse((self.profile.parents[1] / "cpp").exists())
 
     async def test_stdio_lists_tools_and_edits_through_studio_revision_checks(self):
         tools = {tool["name"]: tool for tool in (await self.request("tools/list", {}))["tools"]}

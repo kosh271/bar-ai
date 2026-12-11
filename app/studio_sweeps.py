@@ -362,6 +362,10 @@ def promote(projects_root: Path, workspace: Path, promotion: dict, variant_id: s
         )
         if _digest(snapshot) != candidate["digest"]:
             raise headless.MatchError("The reconstructed candidate does not match the variant that was tested.")
+        ai_runtime = native_runtime.attached(project)
+        inherit = (runtime is not None and runtime.from_cpp) or (ai_runtime is not None and ai_runtime.from_cpp)
+        if inherit and _runtime_identity(ai_runtime) != runtime_fingerprint:
+            raise headless.MatchError("The AI's active DLL differs from the tested runtime. Run the sweep again before promoting.")
         key = projects._key(name, project=False)
         target = projects._unique_child(profiles_root, key)
         with tempfile.TemporaryDirectory(prefix=".staging-", dir=profiles_root) as temporary:
@@ -371,10 +375,11 @@ def promote(projects_root: Path, workspace: Path, promotion: dict, variant_id: s
                 "name": name.strip(),
                 "source": f"Sweep {workspace.name}/{variant_id} from {promotion['profile']} ({candidate['digest']})",
             }
-            if runtime is not None:
-                native_runtime.copy_bundle(runtime, staged / native_runtime.RUNTIME_DIR)
-            else:
-                metadata["native"] = "stock"
+            if not inherit:
+                if runtime is not None:
+                    native_runtime.copy_bundle(runtime, staged / native_runtime.RUNTIME_DIR)
+                else:
+                    metadata["native"] = "stock"
             projects._write_metadata(staged / "profile.json", metadata)
             headless.artifact_stat(projects_root, project.name, "profiles", directory=True)
             projects._unique_child(profiles_root, key)

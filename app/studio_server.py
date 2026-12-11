@@ -23,8 +23,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 from . import (
-    discovery, game_sources, installation, native_runtime, profile_exchange, profile_text, project_archive, project_history,
-    projects, unit_icons,
+    cpp_workspace, discovery, game_sources, installation, native_build, native_runtime, profile_exchange, profile_text,
+    project_archive, project_history, projects, unit_icons,
 )
 from .headless import MatchError
 from .settings import (Settings, SettingsError, load_settings, load_studio_preferences, save_settings,
@@ -394,6 +394,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     return
                 except Exception as error:
                     return self._handle_error(error)
+            if parsed.path in {"/api/cpp", "/api/cpp/selected"}:
+                try:
+                    return self._json(200, self._cpp_get(parsed.query, selected=parsed.path.endswith("/selected")))
+                except Exception as error:
+                    return self._handle_error(error)
             if parsed.path in {"/api/project/export", "/api/profile/export"}:
                 try:
                     is_profile = parsed.path == "/api/profile/export"
@@ -487,7 +492,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             "/api/history/diff",
             "/api/project/manage", "/api/project/import",
             "/api/profile/merge-preview", "/api/profile/merge",
-            "/api/runtime", "/api/runtime/job",
+            "/api/runtime", "/api/runtime/job", "/api/cpp", "/api/cpp/selected",
             "/api/preferences",
             "/api/install", "/api/remove", "/api/installations/managed", "/api/settings",
             "/api/match/cache", "/api/match/scan",
@@ -501,10 +506,23 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         try:
             if parsed.path == "/api/project/import":
                 return self._json(200, self._import_project())
+            limit = MAX_REQUEST_BYTES
+            if parsed.path == "/api/save":
+                limit = MAX_SAVE_REQUEST_BYTES
+            elif parsed.path == "/api/cpp/selected":
+                limit = 6 * projects.MAX_WORKSPACE_FILE_BYTES + 4096
             payload = self._read_json(
                 allow_empty=parsed.path == "/api/match/cancel",
-                limit=MAX_SAVE_REQUEST_BYTES if parsed.path == "/api/save" else MAX_REQUEST_BYTES,
+                limit=limit,
             )
+            if parsed.path in {"/api/cpp", "/api/cpp/selected"}:
+                if payload.get("action") == "build":
+                    requirements = native_build.prerequisites()
+                    if not requirements["ready"]:
+                        raise ValueError(requirements["message"])
+                with self.server.write_lock:
+                    result = self._cpp_post(payload, selected=parsed.path.endswith("/selected"))
+                return self._json(200, result)
             if parsed.path in {"/api/runtime", "/api/runtime/job"}:
                 with self.server.write_lock:
                     if parsed.path == "/api/runtime/job":
@@ -1066,18 +1084,23 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
     def _runtime_get(self, endpoint: str, query: str) -> None:
         builds = self.server.runtime_builds
         if endpoint in {"/api/runtime/job", "/api/runtime/log"}:
-            job = self._query_fields(query, "id")["id"]
+            if endpoint == "/api/runtime/log" and "download" in urllib.parse.parse_qs(query):
+                fields = self._query_fields(query, "id", "download")
+                if fields["download"] != "1":
+                    raise ValueError("Use download=1 to download the full build log.")
+                with self.server.write_lock:
+                    path = self._build_log_path(fields["id"])
+                    with path.open("rb") as stream:
+                        data = stream.read(native_build.MAX_LOG_BYTES)
+                self._send_headers(200, len(data), "text/plain; charset=utf-8", filename="build.log")
+                self.wfile.write(data)
+                return
+            job_id = self._query_fields(query, "id")["id"]
             with self.server.write_lock:
-                path = builds.log_path(job)
                 if endpoint == "/api/runtime/job":
-                    return self._json(200, {"build": dict(builds.job)})
-                if self._path_has_link(builds.directory, path):
-                    raise ValueError("The build log path cannot be a link.")
-                with path.open("rb") as stream:
-                    size = stream.seek(0, os.SEEK_END)
-                    stream.seek(max(0, size - 64 * 1024))
-                    tail = stream.read(64 * 1024)
-            return self._json(200, {"tail": tail.decode("utf-8", errors="replace")})
+                    return self._json(200, {"build": dict(builds.get_job(job_id))})
+                result = self._build_log(job_id)
+            return self._json(200, {"tail": result["text"]})
         fields = self._runtime_query(query, *(("kind",) if endpoint == "/api/runtime/file" else ()))
         with self.server.write_lock:
             project, profile = self._runtime_target(fields["project"], fields.get("profile", ""))
@@ -1093,6 +1116,102 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         with stream:
             self._send_headers(200, os.fstat(stream.fileno()).st_size, "application/octet-stream", filename=path.name)
             shutil.copyfileobj(stream, self.wfile)
+
+    def _build_log_path(self, job_id: str) -> Path:
+        builds = self.server.runtime_builds
+        path = builds.log_path(job_id)
+        if self._path_has_link(builds.directory, path):
+            raise ValueError("The build log path cannot be a link.")
+        return path
+
+    def _build_log(self, job_id: str, offset: int | None = None) -> dict:
+        path = self._build_log_path(job_id)
+        with path.open("rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            start = max(0, size - 64 * 1024) if offset is None else min(offset, size)
+            stream.seek(start)
+            data = stream.read(min(size - start, 64 * 1024))
+        return {"text": data.decode("utf-8", errors="replace"), "total_bytes": size,
+                "next_offset": start + len(data) if start + len(data) < size else None}
+
+    def _cpp_target(self, fields: dict, *, selected: bool) -> tuple[Path, Path]:
+        if selected:
+            workspace = load_studio_preferences(self._preferences_path()).get("workspace", {})
+            if not workspace.get("project") or not workspace.get("profile"):
+                raise ValueError("Open an AI profile in Studio first.")
+            if fields and any(fields.get(key) != workspace[key] for key in ("project", "profile")):
+                raise ValueError("Studio's open profile changed. Check the selected profile before continuing.")
+            fields = workspace
+        project = self._project(self._string(fields["project"], "project"))
+        return project, projects._profile_path(project, self._string(fields["profile"], "profile"))
+
+    def _cpp_status(self, project: Path, profile: Path, *, selected: bool) -> dict:
+        enabled = cpp_workspace.enabled(profile)
+        builds = self.server.runtime_builds
+        job = builds.cpp_job(project.name, profile.name, selected=selected)
+        running = builds.job
+        result = {"project": project.name, "profile": profile.name, "enabled": enabled, "valid": False,
+                  "build": dict(job) if job else None,
+                  "busy": bool(running and running["state"] == "running" and running is not job)}
+        if enabled:
+            try:
+                files = cpp_workspace.source_files(profile / cpp_workspace.DIRECTORY)
+            except (ValueError, OSError, projects.ProjectError) as error:
+                result["error"] = str(error)
+            else:
+                result.update(valid=True, source_files=len(files))
+        return result
+
+    def _cpp_get(self, query: str, *, selected: bool) -> dict:
+        values = urllib.parse.parse_qs(query, strict_parsing=True) if query else {}
+        if any(len(value) != 1 for value in values.values()):
+            raise ValueError("Supply each C++ query field once.")
+        fields = {key: value[0] for key, value in values.items()}
+        action = fields.get("action", "status")
+        target = {"project", "profile"}
+        allowed = {"status": target, "prerequisites": target | {"action"}}
+        if selected:
+            allowed.update(list=target | {"action"}, read=target | {"action", "path"},
+                           log=target | {"action", "id", "offset"})
+        if action not in allowed or (fields.keys() != allowed[action] and not (selected and not fields)):
+            raise ValueError("Supply a valid C++ query for the selected profile.")
+        with self.server.write_lock:
+            project, profile = self._cpp_target(fields, selected=selected)
+            if action == "list":
+                return {"files": list(cpp_workspace.source_files(profile / cpp_workspace.DIRECTORY))}
+            if action == "read":
+                return cpp_workspace.read_file(profile, fields["path"])
+            if action == "log":
+                job = self.server.runtime_builds.get_job(fields["id"])
+                offset = int(fields["offset"])
+                if (offset < 0 or not job.get("cpp")
+                        or (job["project"], job["profile"]) != (project.name, profile.name)):
+                    raise ValueError("Supply a C++ build ID for the open profile and a nonnegative offset.")
+                return self._build_log(fields["id"], offset)
+            if action == "status":
+                return self._cpp_status(project, profile, selected=selected)
+        return {"project": project.name, "profile": profile.name, "prerequisites": native_build.prerequisites()}
+
+    def _cpp_post(self, payload: dict, *, selected: bool) -> dict:
+        fields = {"project", "profile", "action"}
+        self._require_fields(payload, ("project", "profile", "action"))
+        project, profile = self._cpp_target(payload, selected=selected)
+        action = payload["action"]
+        if action == "enable" and payload.keys() == fields:
+            cpp_workspace.enable(profile)
+        elif action == "build" and fields <= payload.keys() <= fields | {"restart"}:
+            restart = self._string(payload["restart"], "restart") if "restart" in payload else ""
+            self.server.runtime_builds.start_cpp(project, profile, self.server.begin_request, self.server.end_request,
+                                                 restart=restart, selected=selected)
+        elif selected and action == "save" and payload.keys() == fields | {"path", "sha256", "text"}:
+            relative = self._string(payload["path"], "path")
+            revision = self._string(payload["sha256"], "sha256")
+            if not re_full_sha256(revision) or not isinstance(payload["text"], str):
+                raise ValueError("Supply the source's SHA-256 revision and its full replacement text.")
+            return cpp_workspace.save_file(profile, relative, revision.lower(), payload["text"])
+        else:
+            raise ValueError("Choose a valid C++ action.")
+        return self._cpp_status(project, profile, selected=selected)
 
     def _runtime_attach(self, query: str) -> dict:
         fields = self._runtime_query(query)
@@ -1175,6 +1294,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             preferred_runtime, other_runtime = (
                 native_runtime.effective(source.parent.parent, source) for source in sources
             )
+            target_runtime = native_runtime.effective(project)
         except (projects.ProjectError, ValueError, OSError) as error:
             if save:
                 raise profile_exchange.StalePreview(stale) from error
@@ -1182,15 +1302,22 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         revision = profile_exchange.source_revision(preferred_files, other_files)
         runtime_ids = tuple(item.fingerprint if item is not None else "stock"
                             for item in (preferred_runtime, other_runtime))
+        use_ai_runtime = bool((target_runtime and target_runtime.from_cpp) or
+                              (preferred_runtime and preferred_runtime.from_cpp))
+        active_runtime = target_runtime if use_ai_runtime else preferred_runtime
         if runtime_ids != ("stock", "stock"):
-            revision = hashlib.sha256("\n".join((revision, *runtime_ids)).encode("ascii")).hexdigest()
+            inputs = (revision, *runtime_ids)
+            if use_ai_runtime:
+                inputs += (active_runtime.fingerprint if active_runtime else "stock",)
+            revision = hashlib.sha256("\n".join(inputs).encode("ascii")).hexdigest()
         if save and fields["revision"] != revision:
             raise profile_exchange.StalePreview(stale)
         files, report = profile_exchange.merge(preferred_files, other_files)
         if not save:
             return {"files": report, "revision": revision,
-                    "runtime": {"selected": preferred_runtime.summary() if preferred_runtime else None,
-                                "differs": runtime_ids[0] != runtime_ids[1]},
+                    "runtime": {"selected": active_runtime.summary() if active_runtime else None,
+                                "differs": runtime_ids[0] != runtime_ids[1],
+                                **({"ai": True} if use_ai_runtime else {})},
                     "candidate": [{"path": path, "text": data.decode("utf-8")} for path, data in files.items()]}
         created = profile_exchange.save_merge(
             project, fields["name"], files, runtime=preferred_runtime, force_stock=preferred_runtime is None,

@@ -11,39 +11,57 @@ import zlib
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterable, Iterator
 
-from . import native_runtime, project_history, projects
+from . import cpp_workspace, native_runtime, project_history, projects
 
 MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
 MAX_ARCHIVE_EXPANDED_BYTES = 768 * 1024 * 1024
+MAX_ARCHIVE_ENTRIES = projects.MAX_WORKSPACE_ENTRIES + native_runtime.MAX_SOURCE_ENTRIES
 
 
 def _workspace_limits() -> Callable[[tuple[str, ...], int, int], None]:
-    text_total = total = 0
+    text_count = text_total = total = 0
+    cpp_totals: dict[tuple[str, ...], tuple[int, int]] = {}
 
     def check(parts: tuple[str, ...], size: int, count: int) -> None:
-        nonlocal text_total, total
+        nonlocal text_count, text_total, total
         total += size
-        if total > MAX_ARCHIVE_EXPANDED_BYTES:
-            raise projects.ProjectError("Expanded project archive exceeds its size limit.")
+        if total > MAX_ARCHIVE_EXPANDED_BYTES or count > MAX_ARCHIVE_ENTRIES:
+            raise projects.ProjectError("Expanded project archive exceeds its count or size limit.")
+        if parts[0] == cpp_workspace.DIRECTORY:
+            owner = parts[:1]
+        elif len(parts) >= 3 and parts[0] == "profiles" and parts[2] == cpp_workspace.DIRECTORY:
+            owner = parts[:3]
+        else:
+            owner = ()
+        if owner:
+            cpp_count, cpp_size = cpp_totals.get(owner, (0, 0))
+            cpp_count += 1
+            cpp_size += size
+            projects.check_workspace_size(size, cpp_size, cpp_count)
+            cpp_totals[owner] = (cpp_count, cpp_size)
+            return
+        text_count += 1
         if ((len(parts) == 2 and parts[0] == native_runtime.RUNTIME_DIR)
                 or (len(parts) == 4 and parts[0] == "profiles" and parts[2] == native_runtime.RUNTIME_DIR)):
             native_limit = native_runtime.file_limit(parts[-1])
             if native_limit is not None:
-                projects.check_workspace_size(0, text_total, count)
+                projects.check_workspace_size(0, text_total, text_count)
                 if size > native_limit:
                     raise projects.ProjectError("Native runtime archive entry exceeds its size limit.")
                 return
         text_total += size
-        projects.check_workspace_size(size, text_total, count)
+        projects.check_workspace_size(size, text_total, text_count)
 
     return check
 
 
-def _validate_runtimes(project: Path, profiles: Iterable[str], *, verify_source_crc: bool = False) -> None:
+def _validate_native_files(project: Path, profiles: Iterable[str], *, verify_source_crc: bool = False) -> None:
     native_runtime.attached(project, verify_source_crc=verify_source_crc)
     for key in profiles:
         profile = projects._profile_path(project, key)
         native_runtime.profile_attachment(profile, verify_source_crc=verify_source_crc)
+        if cpp_workspace.enabled(profile):
+            cpp_workspace.source_files(profile / cpp_workspace.DIRECTORY)
 
 
 def write(project: Path, output: BinaryIO) -> None:
@@ -52,7 +70,7 @@ def write(project: Path, output: BinaryIO) -> None:
 
     if projects._is_link(project):
         raise projects.ProjectError("Project cannot be a link.")
-    _validate_runtimes(project, (key for key, _name in projects.list_profiles(project)))
+    _validate_native_files(project, (key for key, _name in projects.list_profiles(project)))
     count = 0
     check = _workspace_limits()
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
@@ -148,7 +166,7 @@ def load(root: Path, source: BinaryIO) -> Path:
         key = metadata["short_name"]
         profiles = dict(projects.list_profiles(staged))
         projects.validate_deploy_metadata(metadata, set(profiles))
-        _validate_runtimes(staged, profiles, verify_source_crc=True)
+        _validate_native_files(staged, profiles, verify_source_crc=True)
         for profile_key in profiles:
             profile = projects._profile_path(staged, profile_key)
             files = {path.as_posix(): path for path in projects.profile_files(profile)}

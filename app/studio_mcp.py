@@ -18,10 +18,39 @@ _MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 _UNKNOWN_OUTCOME = (
     "Studio did not confirm the request. Check the operation or workspace state before retrying."
 )
+_SELECTED_CPP = "/api/cpp/selected"
 
 
 class StudioError(Exception):
     """An unavailable Studio instance or a rejected Studio API request."""
+
+
+def _validate_text_page(start_line: int, line_count: int, max_chars: int, start_column: int) -> None:
+    if start_line < 1 or start_column < 1 or not 1 <= line_count <= 500 or not 1 <= max_chars <= 32000:
+        raise StudioError("Use positive line and column numbers, 1 to 500 lines, and 1 to 32000 characters.")
+
+
+def _text_page(file: dict, start_line: int, line_count: int, max_chars: int, start_column: int) -> dict:
+    lines = re.findall(r"[^\r\n]*(?:\r\n?|\n)|[^\r\n]+", file["text"])
+    if start_line <= len(lines) and start_column > len(lines[start_line - 1]) + 1:
+        raise StudioError("start_column is beyond the requested line.")
+    parts = []
+    next_index = min(start_line - 1, len(lines))
+    column = start_column - 1
+    end = min(next_index + line_count, len(lines))
+    while next_index < end and max_chars:
+        part = lines[next_index][column:column + max_chars]
+        parts.append(part)
+        max_chars -= len(part)
+        column += len(part)
+        if column == len(lines[next_index]):
+            next_index += 1
+            column = 0
+    return {
+        "path": file["path"], "sha256": file["sha256"], "text": "".join(parts), "total_lines": len(lines),
+        "next_line": next_index + 1 if next_index < len(lines) else None,
+        "next_column": column + 1 if next_index < len(lines) else None,
+    }
 
 
 class StudioClient:
@@ -220,29 +249,9 @@ def create_server(studio: StudioClient):
                           start_line: int = 1, line_count: int = 100,
                           max_chars: int = 12000, start_column: int = 1) -> dict[str, Any]:
         """Read bounded text with a full-file revision hash. Continue at one-based next_line and next_column."""
-        if start_line < 1 or start_column < 1 or not 1 <= line_count <= 500 or not 1 <= max_chars <= 32000:
-            raise StudioError("Use positive line and column numbers, 1 to 500 lines, and 1 to 32000 characters.")
+        _validate_text_page(start_line, line_count, max_chars, start_column)
         file = studio.request("/api/profile", project=project, profile=profile, path=path)["files"][0]
-        lines = re.findall(r"[^\r\n]*(?:\r\n?|\n)|[^\r\n]+", file["text"])
-        if start_line <= len(lines) and start_column > len(lines[start_line - 1]) + 1:
-            raise StudioError("start_column is beyond the requested line.")
-        parts = []
-        next_index = min(start_line - 1, len(lines))
-        column = start_column - 1
-        end = min(next_index + line_count, len(lines))
-        while next_index < end and max_chars:
-            part = lines[next_index][column:column + max_chars]
-            parts.append(part)
-            max_chars -= len(part)
-            column += len(part)
-            if column == len(lines[next_index]):
-                next_index += 1
-                column = 0
-        return {
-            "path": path, "sha256": file["sha256"], "text": "".join(parts), "total_lines": len(lines),
-            "next_line": next_index + 1 if next_index < len(lines) else None,
-            "next_column": column + 1 if next_index < len(lines) else None,
-        }
+        return _text_page({**file, "path": path}, start_line, line_count, max_chars, start_column)
 
     @register_tool(annotations=changes_state)
     def save_profile_file(project: str, profile: str, path: str, sha256: str, text: str) -> dict[str, Any]:
@@ -251,6 +260,57 @@ def create_server(studio: StudioClient):
         result = studio.request("/api/save", {"project": project, "profile": profile, "files": [edited], "changed_only": True})
         file = next(file for file in result["files"] if file["path"] == path)
         return {"path": path, "sha256": file["sha256"]}
+
+    @register_tool(annotations=read_only)
+    def get_profile_cpp_status() -> dict[str, Any]:
+        """Identify the open Studio profile, validate its C++ tree, and report its most recent build."""
+        return studio.request(_SELECTED_CPP)
+
+    @register_tool(annotations=read_only)
+    def check_profile_cpp_prerequisites(project: str, profile: str) -> dict[str, Any]:
+        """Check Docker and get the target engine and installation help for the open profile."""
+        return studio.request(_SELECTED_CPP, project=project, profile=profile, action="prerequisites")
+
+    @register_tool(annotations=changes_state)
+    def enable_profile_cpp(project: str, profile: str) -> dict[str, Any]:
+        """Copy Studio's stock BARbarIAn template to the open profile's cpp folder."""
+        return studio.request(_SELECTED_CPP, {"project": project, "profile": profile, "action": "enable"})
+
+    @register_tool(annotations=read_only)
+    def list_profile_cpp_files(project: str, profile: str, offset: int = 0, limit: int = 100) -> dict[str, Any]:
+        """List paths relative to the open profile's cpp folder."""
+        if offset < 0 or not 1 <= limit <= 200:
+            raise StudioError("Use a nonnegative offset and a limit from 1 to 200.")
+        files = studio.request(_SELECTED_CPP, project=project, profile=profile, action="list")["files"]
+        end = offset + limit
+        return {"files": files[offset:end], "total_files": len(files), "next_offset": end if end < len(files) else None}
+
+    @register_tool(annotations=read_only)
+    def read_profile_cpp_file(project: str, profile: str, path: str, start_line: int = 1, line_count: int = 100,
+                              max_chars: int = 12000, start_column: int = 1) -> dict[str, Any]:
+        """Read text and the full revision of a source file in the open profile's cpp folder."""
+        _validate_text_page(start_line, line_count, max_chars, start_column)
+        file = studio.request(_SELECTED_CPP, project=project, profile=profile, action="read", path=path)
+        return {**_text_page(file, start_line, line_count, max_chars, start_column), "encoding": file["encoding"]}
+
+    @register_tool(annotations=changes_state)
+    def save_profile_cpp_file(project: str, profile: str, path: str, sha256: str, text: str) -> dict[str, Any]:
+        """Replace an existing source file using its last-read SHA-256 and complete text."""
+        return studio.request(_SELECTED_CPP, {"project": project, "profile": profile, "action": "save",
+                                              "path": path, "sha256": sha256, "text": text})
+
+    @register_tool(annotations=changes_state)
+    def generate_ai_dll(project: str, profile: str, restart: str | None = None) -> dict[str, Any]:
+        """Build from the open profile and activate its DLL for the AI. Restart this profile's build only with confirmation."""
+        payload = {"project": project, "profile": profile, "action": "build"}
+        if restart is not None:
+            payload["restart"] = restart
+        return studio.request(_SELECTED_CPP, payload)
+
+    @register_tool(annotations=read_only)
+    def read_profile_cpp_build_log(project: str, profile: str, build_id: str, offset: int = 0) -> dict[str, Any]:
+        """Read up to 64 KiB of compiler output for the open profile. Continue with next_offset."""
+        return studio.request(_SELECTED_CPP, project=project, profile=profile, action="log", id=build_id, offset=offset)
 
     @register_tool(annotations=read_only)
     def get_project_install_status(project: str) -> dict[str, Any]:

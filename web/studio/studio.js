@@ -229,9 +229,13 @@ async function loadInstallStatus() {
     status();
 }
 let preferenceWrites = Promise.resolve();
+function writePreference(update) {
+    const write = preferenceWrites.then(() => api("/api/preferences", update));
+    preferenceWrites = write.catch(() => {});
+    return write;
+}
 function rememberPreference(update) {
-    preferenceWrites = preferenceWrites.then(() => api("/api/preferences", update))
-        .catch(error => message("Could not save Studio preferences. " + errorText(error), true));
+    writePreference(update).catch(error => message("Could not save Studio preferences. " + errorText(error), true));
 }
 function matchPreference(key, value) {
     const m = state.match;
@@ -249,7 +253,7 @@ function rememberMatchPreferences() {
         faction2: second.faction, minutes: m.minutes, skip_smoke: m.skip, start_options: m.startOptions, rosters
     }});
 }
-async function refreshState(project, profile) {
+async function refreshState(project, profile, {deferSelection = false} = {}) {
     const data = await api("/api/state");
     state.match.capacity = data.game_capacity;
     if (project === undefined) {
@@ -277,36 +281,48 @@ async function refreshState(project, profile) {
     await loadIconStatus();
     state.defaultBarRoot = data.default_bar_root || "";
     await loadCachedMatchContent();
-    state.project = state.projects.some(p => p.key === project) ? project : state.projects[0]?.key || "";
+    if (deferSelection) return workspaceSelection(project, profile);
+    selectWorkspace(project, profile);
+    await loadInstallStatus();
+}
+function workspaceSelection(project, profile) {
+    const entry = state.projects.find(p => p.key === project) || state.projects[0];
+    const next = entry?.profiles.some(p => p.key === profile) ? profile :
+        entry?.profiles.find(p => p.key === entry.default_profile)?.key || entry?.profiles[0]?.key || "";
+    return {project: entry?.key || "", profile: next};
+}
+function selectWorkspace(project, profile) {
+    ({project: state.project, profile: state.profile} = workspaceSelection(project, profile));
     const projectInfo = selectedProject();
-    state.profile = projectInfo?.profiles.some(p => p.key === profile) ? profile :
-        projectInfo?.profiles.find(p => p.key === projectInfo.default_profile)?.key || projectInfo?.profiles[0]?.key || "";
     selectOptions($("project"), state.projects.map(p => [p.key, p.name]), state.project);
     selectOptions($("profile"), (projectInfo?.profiles || []).map(p => [p.key, p.name]), state.profile);
     $("clone").disabled = !state.profile;
-    await loadInstallStatus();
 }
 let profileRequest = 0;
-async function loadProfile(nextProfile) {
+async function loadProfile(nextProfile, project = state.project) {
     const request = ++profileRequest;
-    const {project, profile: previous} = state;
-    if (nextProfile === undefined) {
-        nextProfile = previous;
-        state.files = []; state.history = [];
-    }
+    const {project: previousProject, profile: previous} = state;
+    nextProfile ??= previous;
     let files = [];
     if (project && nextProfile) {
         const query = new URLSearchParams({project, profile: nextProfile});
         const result = await api(`/api/profile?${query}`);
         files = result.files.map(f => ({...f, original: f.text}));
     }
-    if (request !== profileRequest || state.project !== project || state.profile !== previous) return;
-    state.profile = nextProfile;
-    $("profile").value = nextProfile;
+    const current = () => request === profileRequest && state.project === previousProject && state.profile === previous;
+    if (!current()) return;
+    await writePreference({workspace: {project, profile: nextProfile}});
+    if (!current()) return;
+    if (project === previousProject) {
+        state.profile = nextProfile;
+        $("profile").value = nextProfile;
+    } else {
+        selectWorkspace(project, nextProfile);
+        void loadInstallStatus();
+    }
     state.files = files; state.history = [];
     await refreshBaseline();
     if (request !== profileRequest || state.project !== project || state.profile !== nextProfile) return;
-    rememberPreference({workspace: {project, profile: nextProfile}});
     status(); render();
 }
 async function refreshBaseline() {
@@ -4376,8 +4392,8 @@ function workspaceFeedback() {
     feedback.setAttribute("role", "status");
     return feedback;
 }
-function nativeRuntimePanel(project, profile = "") {
-    const panel = element("details", "native-runtime");
+function nativeRuntimePanel(project, {profile = "", sourceProfile = "", profiles = []} = {}) {
+    const panel = element("details", "workspace-manager-disclosure native-runtime");
     const body = element("div", "native-runtime-body"), feedback = workspaceFeedback();
     const info = element("div"), controls = element("div", "workspace-manager-actions");
     const log = element("pre", "native-runtime-log");
@@ -4387,6 +4403,23 @@ function nativeRuntimePanel(project, profile = "") {
     const keys = profile ? {project, profile} : {project};
     const query = new URLSearchParams(keys);
     const url = `/api/runtime?${query}`;
+    const cppKeys = {project, profile: sourceProfile};
+    const cppUrl = `/api/cpp?${new URLSearchParams(cppKeys)}`;
+    const profileName = key => profiles.find(item => item.key === key)?.name || key;
+    const setup = element("div", "native-runtime-body");
+    const cpp = button("Enable C++", () => run(async () => {
+        if (!cppStatus.enabled) return api("/api/cpp", {...cppKeys, action: "enable"});
+        const {build} = await api(cppUrl);
+        const restart = build?.state === "running" ? build.id : "";
+        if (restart) {
+            const question = build.profile === sourceProfile
+                ? `Cancel the current compilation and restart it using the current C++ source files for ${profileName(sourceProfile)}?`
+                : `Cancel the compilation from ${profileName(build.profile)} and restart it using the current C++ source files for ${profileName(sourceProfile)}?`;
+            if (!confirm(question)) return;
+        }
+        return api("/api/cpp", {...cppKeys, action: "build", ...(restart ? {restart} : {})});
+    }), "button primary");
+    cpp.disabled = true;
     const attachment = element("details");
     const [engineLabel, engine] = textInput("Target engine", state.settings?.engine || "recoil_2026.09.03");
     const [repoLabel, repo] = textInput("Source repository URL");
@@ -4411,54 +4444,136 @@ function nativeRuntimePanel(project, profile = "") {
         dll.value = source.value = "";
         attachment.open = false;
         return response.json();
-    }), "button primary");
+    }, true), "button primary");
     attachment.append(element("summary", "", "Attach or replace runtime"), engineLabel, dllLabel, sourceLabel,
         repoLabel, commitLabel, attach);
+    if (sourceProfile) body.append(cpp, setup);
     body.append(info, controls, attachment, feedback, log);
-    panel.append(element("summary", "", profile ? "Profile runtime" : "Project runtime"), body);
-    let busy = false, refreshTimer, previousJob = "", ownsAttachment = false;
+    panel.append(element("summary", "", profile ? "Profile runtime" : "AI runtime"), body);
+    let busy = false, refreshTimer, previousJob = "", completedJob = "", ownsAttachment = false;
+    let runtimeStatus, cppStatus, requirements, legacyBuild, prerequisiteError = "";
+    let refreshId = 0, prerequisiteId = 0;
+
+    function visible() { return panel.isConnected && panel.open && $("dialog").open; }
 
     async function refresh() {
-        try { renderRuntime(await api(url)); }
-        catch (error) { feedback.textContent = errorText(error); }
+        const request = ++refreshId;
+        const current = () => request === refreshId && visible();
+        const failed = error => { if (current()) feedback.textContent = errorText(error); };
+        const runtime = api(url).then(result => {
+            if (!current()) return;
+            runtimeStatus = result;
+            renderRuntime();
+        }, failed);
+        if (!sourceProfile) return runtime;
+        await Promise.all([runtime, api(cppUrl).then(result => {
+            if (!current()) return;
+            cppStatus = result;
+            renderRuntime();
+        }, failed)]);
+    }
+    async function checkRequirements() {
+        const request = ++prerequisiteId;
+        requirements = undefined;
+        prerequisiteError = "";
+        renderRequirements();
+        updateLegacyBuild();
+        try {
+            const result = await api(`${cppUrl}&action=prerequisites`);
+            if (request === prerequisiteId) requirements = result.prerequisites;
+        } catch (error) {
+            if (request === prerequisiteId) prerequisiteError = errorText(error);
+        }
+        if (request === prerequisiteId && visible()) {
+            renderRequirements();
+            updateLegacyBuild();
+        }
     }
     function perform(action) {
         return () => {
-            if (ownsAttachment && ["stock", "inherit", "remove"].includes(action) &&
-                !confirm("Remove this runtime’s saved DLL and source ZIP?")) return;
-            return run(() => api("/api/runtime", {...keys, action}));
+            const owner = profile ? "profile" : "AI";
+            const changesAttachment = ["inherit", "stock", "remove"].includes(action);
+            if (ownsAttachment && changesAttachment && !confirm(`Remove this ${owner}’s saved DLL and source ZIP?`)) return;
+            return run(() => api("/api/runtime", {...keys, action}), changesAttachment);
         };
     }
-    async function run(action) {
+    async function run(action, installs = false) {
         if (busy) return;
         busy = true;
-        attach.disabled = true;
+        attach.disabled = cpp.disabled = true;
         clearTimeout(refreshTimer);
         feedback.textContent = "Working…";
         try {
             const result = await action();
-            if (result) renderRuntime(result);
-            else await refresh();
-            await loadInstallStatus();
+            await refresh();
+            if (installs && result) void loadInstallStatus();
         } catch (error) {
+            await refresh();
             feedback.textContent = errorText(error);
         } finally {
             busy = false;
             attach.disabled = false;
+            updateCppButton();
+            updateLegacyBuild();
         }
     }
-    function renderRuntime({scope, runtime, build}) {
+    function updateCppButton() {
+        cpp.textContent = cppStatus?.enabled ? "Generate DLL" : "Enable C++";
+        cpp.disabled = busy || !cppStatus || (cppStatus.enabled &&
+            (!cppStatus.valid || !requirements?.ready || cppStatus.busy || cppStatus.build?.restarting));
+    }
+    function renderRequirements() {
+        updateCppButton();
+        setup.replaceChildren();
+        if (!sourceProfile) return;
+        setup.append(element("p", "", `C++ sources for ${profileName(sourceProfile)}`));
+        if (cppStatus?.enabled) {
+            setup.append(element("p", "path", `projects/${project}/profiles/${sourceProfile}/cpp`),
+                element("p", "muted", "A successful build replaces the DLL used by all profiles of this AI."));
+        }
+        if (cppStatus?.error) setup.append(element("p", "", cppStatus.error));
+        if (requirements?.engine) {
+            const selectedEngine = state.settings?.engine;
+            const detail = selectedEngine && selectedEngine !== requirements.engine
+                ? `The DLL will target ${requirements.engine}. Your BAR installation selection uses ${selectedEngine}.`
+                : `DLL target ${requirements.engine}`;
+            setup.append(element("p", "", detail));
+        }
+        if (prerequisiteError) setup.append(element("p", "", prerequisiteError));
+        else if (!requirements) setup.append(element("p", "muted", "Checking Docker…"));
+        else if (!requirements.ready) {
+            const link = element("a", "", "Docker installation instructions");
+            link.href = requirements.install_url;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            setup.append(element("p", "", requirements.message), link);
+            if (requirements.install_command) setup.append(element("code", "path", requirements.install_command));
+        }
+        if (prerequisiteError || requirements?.ready === false || cppStatus?.error || cppStatus?.busy) {
+            setup.append(button("Check again", () => { void refresh(); void checkRequirements(); }));
+        }
+    }
+    function updateLegacyBuild() {
+        const ready = requirements?.legacy_ready ?? requirements?.ready;
+        if (legacyBuild) legacyBuild.disabled = busy || (sourceProfile && (!ready || cppStatus?.busy));
+    }
+    function renderRuntime() {
+        if (!visible()) return;
+        renderRequirements();
+        const {scope, runtime} = runtimeStatus || {};
+        const build = cppStatus?.build || runtimeStatus?.build;
         clearTimeout(refreshTimer);
-        if (!panel.isConnected) return;
-        const label = scope === "stock" ? "Stock BARbarian DLL"
-            : scope === "profile" ? "Custom profile runtime" : "Custom project runtime";
+        const generated = runtime?.build?.source_kind === "studio-cpp";
+        const label = scope === "stock" ? "Stock BARbarian DLL" : generated ? "Generated DLL for all profiles"
+            : scope === "profile" ? "Custom profile runtime" : "Custom AI runtime";
         ownsAttachment = scope === (profile ? "profile" : "project");
-        info.replaceChildren(element("p", "", label));
+        if (runtimeStatus) info.replaceChildren(element("p", "", label));
         if (runtime) {
             info.append(element("p", "muted", `${runtime.engine} · ${runtime.dll_sha256 ? "DLL attached" : "Source only"}`));
             if (runtime.dll_sha256) info.append(element("p", "path", `DLL SHA-256 ${runtime.dll_sha256}`));
             if (runtime.source_url || runtime.source_revision) {
-                info.append(element("p", "path", [runtime.source_url, runtime.source_revision].filter(Boolean).join(" · ")));
+                const provenance = [runtime.source_url, runtime.source_revision].filter(Boolean).join(" · ");
+                info.append(element("p", "path", runtime.build?.source_kind === "studio-cpp" ? `Template ${provenance}` : provenance));
             }
             if (runtime.build) {
                 const inputs = element("details");
@@ -4467,17 +4582,23 @@ function nativeRuntimePanel(project, profile = "") {
                     element("p", "path", `Recoil commit ${runtime.build.engine_revision}`),
                     element("p", "path", runtime.build.compiler_image),
                     element("p", "path", `Source ZIP SHA-256 ${runtime.source_sha256}`));
+                if (runtime.build.source_profile) {
+                    inputs.append(element("p", "", `Built from the ${profileName(runtime.build.source_profile)} profile`));
+                }
                 info.append(inputs);
             }
         }
         controls.replaceChildren();
-        if (profile) {
+        if (profile && !generated) {
             controls.append(button("Use project default", perform("inherit")), button("Use stock DLL", perform("stock")));
-        } else if (runtime) controls.append(button("Remove project runtime", perform("remove")));
+        } else if (!profile && ownsAttachment) controls.append(button("Remove AI runtime", perform("remove")));
         if (runtime?.dll_sha256) controls.append(download("dll", "Download DLL", "SkirmishAI.dll"));
         if (runtime?.source_sha256) controls.append(download("source", "Download native source", "source.zip"));
+        legacyBuild = undefined;
         if (runtime?.recipe && runtime.source_sha256 && !runtime.dll_sha256 && build?.state !== "running") {
-            controls.append(button("Build DLL with Docker", perform("build"), "button primary"));
+            legacyBuild = button("Build attached source ZIP", perform("build"));
+            updateLegacyBuild();
+            controls.append(legacyBuild);
         }
         if (build?.state === "running") controls.append(button("Cancel build", async event => {
             const control = event.currentTarget;
@@ -4498,22 +4619,32 @@ function nativeRuntimePanel(project, profile = "") {
                 log.textContent = result.tail || "Build output will appear here.";
                 log.hidden = false;
             } catch (error) { feedback.textContent = errorText(error); }
+        }), button("Download full build log", async () => {
+            try { await downloadArchive(`/api/runtime/log?id=${encodeURIComponent(build.id)}&download=1`, "build.log"); }
+            catch (error) { feedback.textContent = errorText(error); }
         }));
-        feedback.textContent = build?.message || "";
+        feedback.textContent = build?.message || (cppStatus?.busy ? "Another native build is running." : "");
         if (build?.state === "running") pollBuild(build.id, build.previous ? build.message : "");
-        else if (build?.state === "completed") void loadInstallStatus();
+        else if (build?.state === "completed" && build.id !== completedJob) {
+            completedJob = build.id;
+            void loadInstallStatus();
+        }
     }
     function pollBuild(id, previous) {
         refreshTimer = setTimeout(async () => {
-            if (!panel.isConnected || !panel.open || !$("dialog").open) return;
+            if (!visible()) return;
             try {
                 const current = (await api(`/api/runtime/job?id=${encodeURIComponent(id)}`)).build;
                 if (busy || previousJob !== id) return;
                 if (current.state === "running") {
+                    if (current.cpp && cppStatus?.build?.id === id) {
+                        cppStatus.build = current;
+                        updateCppButton();
+                    }
                     feedback.textContent = current.message.startsWith("Cancelling") ? current.message : previous || current.message;
                     pollBuild(id, previous);
                 } else await refresh();
-            } catch (error) { feedback.textContent = errorText(error); }
+            } catch (error) { await refresh(); }
         }, 1200);
     }
     function download(kind, label, filename) {
@@ -4522,7 +4653,12 @@ function nativeRuntimePanel(project, profile = "") {
             catch (error) { feedback.textContent = errorText(error); }
         });
     }
-    panel.addEventListener("toggle", () => { if (panel.open) refresh(); else clearTimeout(refreshTimer); });
+    panel.addEventListener("toggle", () => {
+        if (panel.open) {
+            void refresh();
+            if (sourceProfile) void checkRequirements();
+        } else clearTimeout(refreshTimer);
+    });
     return panel;
 }
 function showWorkspaceFeedback(feedback, text) {
@@ -4624,7 +4760,8 @@ function mergeProfiles(project, profile) {
             if (result.runtime?.differs || result.runtime?.selected) {
                 const runtime = result.runtime.selected;
                 const detail = runtime ? `${runtime.engine} · ${runtime.dll_sha256 || "source only"}` : "Stock BARbarian DLL";
-                results.append(element("p", "muted", `Native runtime from ${chosen} · ${detail}`));
+                const owner = result.runtime.ai ? "AI runtime" : `Native runtime from ${chosen}`;
+                results.append(element("p", "muted", `${owner} · ${detail}`));
             }
             for (const [label, findings] of [["Validation errors", errors], ["Validation warnings", warnings]]) {
                 if (!findings.length) continue;
@@ -4780,6 +4917,7 @@ function manageProject() {
         const profileFeedback = workspaceFeedback();
         profiles.append(list, editor);
         let managedKey = state.profile || project.profiles[0]?.key;
+        let aiRuntime, sourceKey, sourceName;
 
         function showProfile() {
             const profile = project.profiles.find(item => item.key === managedKey);
@@ -4844,7 +4982,18 @@ function manageProject() {
             deletion.append(remove);
             if (remove.disabled) deletion.append(element("span", "muted", project.profiles.length <= 1
                 ? "A project must keep at least one profile." : "Choose another default before deleting this profile."));
-            editor.replaceChildren(heading, nameRow, actions, nativeRuntimePanel(project.key, profile.key), deletion);
+            editor.replaceChildren(heading, nameRow, actions,
+                nativeRuntimePanel(project.key, {profile: profile.key, profiles: project.profiles}), deletion);
+            if (sourceKey !== profile.key || sourceName !== profile.name) {
+                sourceKey = profile.key;
+                sourceName = profile.name;
+                const panel = nativeRuntimePanel(project.key, {sourceProfile: sourceKey, profiles: project.profiles});
+                if (aiRuntime) {
+                    panel.open = aiRuntime.open;
+                    aiRuntime.replaceWith(panel);
+                }
+                aiRuntime = panel;
+            }
         }
         function renderList() {
             const counts = new Map();
@@ -4927,8 +5076,9 @@ function manageProject() {
             mutate(event, async () => (await projectArchiveRequest(`/api/profile/import?${query}`, profileArchive.files[0])).json(),
                 "Profile imported.", profileImportFeedback);
         });
+        if (aiRuntime) box.append(aiRuntime);
         box.append(disclosure("Import a profile", profileArchiveLabel, nameLabel, importProfile, profileImportFeedback),
-            disclosure("Project settings", projectLabel, projectActions, nativeRuntimePanel(project.key), projectDeletion, projectFeedback));
+            disclosure("Project settings", projectLabel, projectActions, projectDeletion, projectFeedback));
     }
     const importProject = disclosure("Import a project", archiveLabel, button("Import project ZIP", event => {
         if (!archive.files.length) { showWorkspaceFeedback(projectImportFeedback, "Choose a project ZIP."); return; }
@@ -5232,14 +5382,26 @@ $("review").addEventListener("click", review);
 $("compare-profiles").addEventListener("click", compareProfiles);
 $("project-history").addEventListener("click", projectHistory);
 $("project").addEventListener("change", async event => {
-    if (!confirmDiscard()) { event.target.value = state.project; return; }
-    try { await refreshState(event.target.value, ""); await loadProfile(); message(""); }
-    catch (error) { message(errorText(error), true); }
+    const target = event.target.value;
+    event.target.value = state.project;
+    if (state.saving || !confirmDiscard()) return;
+    state.saving = true; status();
+    try {
+        const {project, profile} = await refreshState(target, "", {deferSelection: true});
+        await loadProfile(profile, project);
+        message("");
+    } catch (error) {
+        message(errorText(error), true);
+    } finally { state.saving = false; status(); }
 });
 $("profile").addEventListener("change", async event => {
-    if (!confirmDiscard()) { event.target.value = state.profile; return; }
-    state.profile = event.target.value;
-    try { await loadProfile(); message(""); } catch (error) { message(errorText(error), true); }
+    const target = event.target.value;
+    event.target.value = state.profile;
+    if (state.saving || !confirmDiscard()) return;
+    state.saving = true; status();
+    try { await loadProfile(target); message(""); }
+    catch (error) { message(errorText(error), true); }
+    finally { state.saving = false; status(); }
 });
 document.querySelectorAll("#navigation button").forEach(b => b.addEventListener("click", () => navigate(b.dataset.page)));
 window.addEventListener("beforeunload", event => { if (dirty().length) { event.preventDefault(); event.returnValue = ""; } });

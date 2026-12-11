@@ -3,10 +3,13 @@
 from pathlib import Path
 import hashlib
 import io
+import json
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -114,6 +117,83 @@ class NativeBuildTest(unittest.TestCase):
                 run.assert_not_called()
                 self.assertFalse(self.dll.exists())
 
+    def test_managed_image_is_built_with_only_trusted_inputs_and_reused(self):
+        manifest = "sha256:" + "a" * 64
+        config = "sha256:" + "b" * 64
+
+        def run(args, _log, _stop, _deadline, *, capture=None, capture_limit=0):
+            commands.append(args)
+            if args[1:3] == ["image", "inspect"]:
+                self.assertIn(args[-1], {manifest, config})
+                return 0 if args[-1] == image_id else 1
+            if args[1:3] == ["buildx", "build"]:
+                context = Path(args[-1])
+                self.assertEqual([path.name for path in context.iterdir()], ["Dockerfile"])
+                dockerfile = (context / "Dockerfile").read_text(encoding="utf-8").splitlines()
+                self.assertEqual(dockerfile[0], f"FROM {native_build.COMPILER_IMAGE}")
+                self.assertEqual(json.loads(dockerfile[-1].removeprefix("RUN "))[-1], native_build.ENGINE_REVISION)
+                metadata = {"containerimage.digest": manifest, "containerimage.config.digest": config}
+                Path(args[args.index("--metadata-file") + 1]).write_text(json.dumps(metadata), encoding="ascii")
+            if args[1] == "run":
+                self.assertIn(image_id, args)
+                self.assertNotIn(native_build.MANAGED_IMAGE, args)
+                self.assertIn("--network=none", args)
+                self.assertEqual(args.count("--mount"), 1)
+                self.assertEqual(args[-1], native_build._MANAGED_ENGINE_ARCHIVE)
+                capture.write_bytes(_tar("SkirmishAI.dll", b"validated fixture"))
+            return 0
+
+        for store, image_id in (("containerd", manifest), ("classic", config)):
+            with (self.subTest(store=store), patch("app.native_build._run", side_effect=run),
+                  patch("app.native_build._remove_container"), patch("app.native_runtime.validate_dll")):
+                cache = self.root / store
+                commands = []
+                for number in range(2):
+                    output = self.root / f"{store}-{number}.dll"
+                    native_build.build(self.runtime, output, self.log, stop=self.stop, managed=True, image_cache=cache)
+                    self.assertTrue(output.is_file())
+                self.assertEqual(sum(args[1:3] == ["buildx", "build"] for args in commands), 1)
+                self.assertEqual([args[1] for args in commands[-2:]], ["image", "run"])
+                self.assertEqual(commands[-2][-1], image_id)
+
+    def test_cancel_stops_child_processes_with_inherited_output(self):
+        started = self.root / "started"
+        finished = self.root / "finished"
+        child = (
+            "from pathlib import Path; import time; "
+            f"Path({str(started)!r}).touch(); time.sleep(3); Path({str(finished)!r}).touch()"
+        )
+        parent = f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(10)"
+
+        def cancel_when_running():
+            until = time.monotonic() + 6
+            while not started.exists() and time.monotonic() < until:
+                time.sleep(0.01)
+            self.stop.set()
+
+        monitor = threading.Thread(target=cancel_when_running)
+        monitor.start()
+        try:
+            began = time.monotonic()
+            with self.assertRaises(native_build.BuildCancelled):
+                native_build._run([sys.executable, "-c", parent], native_build._BuildLog(io.BytesIO()),
+                                  self.stop, began + 10)
+        finally:
+            monitor.join()
+        self.assertTrue(started.is_file())
+        self.assertFalse(finished.exists())
+
+    def test_managed_build_prerequisites_include_buildx(self):
+        with (patch("app.native_build.shutil.which", return_value="docker"),
+              patch("app.native_build.subprocess.run") as run):
+            run.return_value = subprocess.CompletedProcess([], 0, stdout="linux\n")
+            missing = native_build.prerequisites()
+            self.assertFalse(missing["ready"])
+            self.assertTrue(missing["legacy_ready"])
+            self.assertIn("Buildx", missing["message"])
+            run.return_value = subprocess.CompletedProcess([], 0, stdout="linux buildx\n")
+            self.assertTrue(native_build.prerequisites()["ready"])
+
     def test_user_cancellation_does_not_start_docker(self):
         self.stop.set()
         with patch("app.native_build._run") as run:
@@ -186,6 +266,19 @@ class NativeBuildTest(unittest.TestCase):
                         {entry.name for entry in archive if entry.isfile()},
                         {"CMakeLists.txt", "src/AIExport.cpp", "data/AIInfo.lua"},
                     )
+
+    def test_compiler_input_archive_normalizes_host_file_metadata(self):
+        inputs = []
+        for name in ("first", "second"):
+            scratch = self.root / name
+            scratch.mkdir()
+            archive_path = scratch / "input.tar"
+            native_build._pack_sources(self.runtime, archive_path, scratch / "unpacked")
+            with tarfile.open(archive_path) as archive:
+                for entry in archive:
+                    self.assertEqual((entry.uid, entry.gid, entry.mtime), (0, 0, native_build.ENGINE_COMMIT_TIME))
+            inputs.append(archive_path.read_bytes())
+        self.assertEqual(inputs[0], inputs[1])
 
 
 if __name__ == "__main__":

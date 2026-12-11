@@ -45,31 +45,35 @@ BAR installation. You can remove copies left behind by deleted projects.
 
 ## Custom DLLs and source
 
-Open **Manage projects & profiles**. The **Project runtime** under **Project
-settings** applies to profiles that use the project default. Open a **Profile
-runtime** to attach a different build or select **Use stock DLL**.
+Open **Manage projects & profiles**, choose a source profile, and open **AI runtime**.
 
-- Attach a Windows x64 `SkirmishAI.dll`, a native source ZIP, or both. Choose
-  the exact Recoil engine folder the DLL targets. The source repository and
-  revision can be saved with the attachment.
-- For a source-only CircuitAI/BARb ZIP targeting `recoil_2026.09.03`, use
-  **Build DLL with Docker**. The ZIP must contain the native AI source tree,
-  with `CMakeLists.txt`, `src/`, and `data/` at its root or inside one
-  wrapper folder. Docker must be running and use Linux containers. Studio
-  uses a pinned Recoil checkout and compiler image. The first build can need
-  a network connection to fetch those inputs. Compilation runs offline.
-- Install the saved AI from **AI install / remove**, then choose the profile
-  in **Test match**. Studio uses a separate installed version for each custom
-  DLL. The runtime panel shows the DLL hash and build status.
-- Project ZIPs carry their attachments. A profile ZIP carries the profile's
-  effective runtime, including an inherited attachment. If two profiles in a
-  merge use different runtimes, the preferred profile supplies the runtime
-  shown in the preview.
+1. Click **Enable C++** to copy the bundled stock BARbarIAn template into
+   `projects/<AI>/profiles/<profile>/cpp/`, beside that profile's configuration
+   and scripts. Edit the sources there. Studio ships the BARbarIAn
+   submodule from Recoil 2026.09.03 at `f4a6ca3ae096631894e194cfa9b4e8e53f4fb78c`.
+2. Start Docker in Linux-container mode and click **Generate DLL**. Studio
+   prepares its build image from a digest-pinned compiler and the pinned
+   Recoil sources. The first build needs access to fetch those inputs.
+   Compilation runs offline inside Docker. On Windows, see the [Docker Desktop
+   installation instructions](https://docs.docker.com/desktop/setup/install/windows-install/)
+   or run `winget install --id Docker.DockerDesktop --exact`.
+3. The new Windows x64 DLL becomes active for all the AI's profiles when the
+   build succeeds. Studio keeps one active DLL in `projects/<AI>/runtime/`
+   with the source profile, build receipt, and source snapshot. Click
+   **Generate DLL** again to rebuild. If a compile is running for the AI,
+   Studio asks before restarting it with the displayed profile's sources.
+   A failed or cancelled build leaves the previous DLL active. Use
+   **View build log** for recent output or **Download build log** for the full log.
+4. Use **Install / update AI** to deploy the saved AI to the selected BAR
+   engine. Generated DLLs currently target `recoil_2026.09.03`.
 
-Importing an attachment stores the files. An explicit build runs the source's
-CMake code inside Docker. A match runs the selected DLL as native code in
-Recoil, so use DLLs and sources you trust. SHA-256 identifies the attached
-bytes. An imported build receipt carries the sender's reported build inputs.
+A profile ZIP includes its editable `cpp/` files. A project ZIP includes all
+profile sources and the AI's active DLL. Profile merges combine configuration
+and scripts. Older project and profile archives load their saved attachments
+and stock overrides. **Profile runtime** manages those legacy overrides, and
+**AI runtime** manages the AI-wide runtime. A generated DLL takes priority for
+all profiles. **Build attached source ZIP** also supports an attached BARb tree
+with `CMakeLists.txt`, `src/`, and `data/` targeting the same engine.
 
 The defense and placement walkthroughs use a BARbarIAn Hard profile.
 

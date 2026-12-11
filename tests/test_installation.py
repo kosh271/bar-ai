@@ -121,7 +121,7 @@ class InstallationTests(unittest.TestCase):
         if dll:
             dll.write_bytes(content)
         details = {"dll_sha256": digest, "source_sha256": "a" * 64}
-        return SimpleNamespace(engine=engine or self.engine, dll=dll, dll_sha256=digest,
+        return SimpleNamespace(engine=engine or self.engine, dll=dll, dll_sha256=digest, from_cpp=False,
                                source_sha256=details["source_sha256"], summary=lambda: details)
 
     def test_native_and_stock_profiles_deploy_side_by_side_and_remove_one_version(self):

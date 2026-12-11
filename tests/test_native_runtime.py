@@ -64,6 +64,28 @@ class NativeRuntimeTests(unittest.TestCase):
         native_runtime.set_runtime(self.project, self.profile, None)
         self.assertEqual(native_runtime.effective(self.project, self.profile).fingerprint, default.fingerprint)
 
+    def test_legacy_stock_profile_does_not_open_a_broken_ai_attachment(self):
+        native_runtime.set_runtime(self.project, self.profile, None, stock=True)
+        folder = self.project / native_runtime.RUNTIME_DIR
+        folder.mkdir()
+        manifest = folder / native_runtime.MANIFEST
+        manifest.write_text("{ broken", encoding="utf-8")
+        self.assertIsNone(native_runtime.effective(self.project, self.profile))
+        with self.assertRaises(projects.ProjectError):
+            native_runtime.effective(self.project)
+        manifest.write_text('{"build":{"source_kind":"studio-cpp"}}', encoding="utf-8")
+        with self.assertRaises(projects.ProjectError):
+            native_runtime.effective(self.project, self.profile)
+
+    def test_failed_cleanup_after_activation_does_not_report_a_failed_replacement(self):
+        old = self.bundle(dll=self.dll)
+        new = self.bundle(name="newer", dll=self.dll, source=self.source)
+        native_runtime.set_runtime(self.project, None, old.path)
+        with (patch("app.projects._delete_tree", side_effect=PermissionError("locked")),
+              self.assertLogs("app.native_runtime", level="WARNING")):
+            native_runtime.set_runtime(self.project, None, new.path)
+        self.assertEqual(native_runtime.attached(self.project).fingerprint, new.fingerprint)
+
     def test_standalone_profile_export_attaches_inherited_runtime(self):
         bundle = self.bundle(dll=self.dll, source=self.source)
         native_runtime.set_runtime(self.project, None, bundle.path)

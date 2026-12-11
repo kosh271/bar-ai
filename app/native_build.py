@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import csv
+import ctypes
+from ctypes import wintypes
+import hashlib
 import io
+import json
 import os
 from pathlib import Path
+import re
 import shutil
+import signal
 import subprocess
 import tarfile
 import tempfile
@@ -20,6 +26,7 @@ from . import native_runtime, projects
 
 ENGINE = "recoil_2026.09.03"
 ENGINE_REVISION = "8688dcc2690a8db4e6624dd516ef5da8cf3c5ec8"
+ENGINE_COMMIT_TIME = 1794862867
 RECIPE = native_runtime.RECOIL_WINDOWS_X64
 COMPILER_IMAGE = (
     "ghcr.io/beyond-all-reason/recoil-build-amd64-windows"
@@ -33,7 +40,9 @@ MAX_ENGINE_ARCHIVE_BYTES = 1024 * 1024 * 1024
 MAX_DLL_ARCHIVE_BYTES = native_runtime.MAX_DLL_BYTES + 1024 * 1024
 
 _FETCH_ENGINE = """set -euo pipefail
+umask 022
 engine=$(mktemp -d)
+trap 'rm -rf -- "$engine"' EXIT
 cd "$engine"
 export GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https
 git init --quiet
@@ -43,14 +52,16 @@ git checkout --quiet --detach FETCH_HEAD
 test "$(git rev-parse HEAD)" = "$1"
 git submodule update --init --recursive --depth 1 --jobs 4 >&2
 printf '%s\n' '2026.09.03' > VERSION
-tar --exclude=.git --exclude=./AI/Skirmish/BARb -cf - .
+tar --format=gnu --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \\
+    --exclude=.git --exclude=./AI/Skirmish/BARb -cf - .
 """
 
 _COMPILE = """set -euo pipefail
-work=$(mktemp -d /build/artifacts/studio.XXXXXX)
+work=/build/artifacts/studio
+mkdir "$work"
 {
     mkdir "$work/src"
-    tar --no-same-owner -xf /input-engine.tar -C "$work/src"
+    tar --no-same-owner -xf "${1:-/input-engine.tar}" -C "$work/src"
     mkdir -p "$work/src/AI/Skirmish/BARb"
     tar --no-same-owner -xf /input-source.tar -C "$work/src/AI/Skirmish/BARb"
     cmake -S "$work/src" -B "$work/out" -G Ninja '-DAI_EXCLUDE_REGEX=^CppTestAI$' \
@@ -62,6 +73,47 @@ work=$(mktemp -d /build/artifacts/studio.XXXXXX)
 } >&2
 tar -cf - -C /build/artifacts -- SkirmishAI.dll
 """
+
+_MANAGED_ENGINE_ARCHIVE = "/opt/studio-recoil.tar"
+_MANAGED_DOCKERFILE = (
+    f"FROM {COMPILER_IMAGE}\nUSER root\nENV SOURCE_DATE_EPOCH={ENGINE_COMMIT_TIME}\nRUN "
+    + json.dumps(["bash", "-c", f"{{\n{_FETCH_ENGINE}}} > {_MANAGED_ENGINE_ARCHIVE}\n"
+                  f"chmod 644 {_MANAGED_ENGINE_ARCHIVE}", "studio-recoil", ENGINE_REVISION])
+    + "\n"
+)
+_MANAGED_RECIPE = hashlib.sha256(_MANAGED_DOCKERFILE.encode()).hexdigest()[:24]
+MANAGED_IMAGE = f"bar-ai-studio/recoil:{_MANAGED_RECIPE}"
+_IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}\Z")
+DOCKER_INSTALL_URL = (
+    "https://docs.docker.com/desktop/setup/install/windows-install/" if os.name == "nt"
+    else "https://docs.docker.com/get-docker/"
+)
+_DOCKER_INFO = '{{.OSType}}{{range .ClientInfo.Plugins}}{{if and (eq .Name "buildx") (not .Err)}} buildx{{end}}{{end}}'
+
+
+def prerequisites() -> dict:
+    result = {"ready": False, "legacy_ready": False, "engine": ENGINE, "install_url": DOCKER_INSTALL_URL,
+              "install_command": "winget install --id Docker.DockerDesktop --exact" if os.name == "nt" else ""}
+    if shutil.which("docker") is None:
+        return {**result, "message": "Install Docker to generate DLLs."}
+    try:
+        probe = subprocess.run(
+            ["docker", "info", "--format", _DOCKER_INFO], capture_output=True, text=True,
+            stdin=subprocess.DEVNULL, timeout=4, check=False, errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {**result, "message": "Docker is installed. Start Docker and check that Studio can reach it."}
+    if probe.returncode:
+        return {**result, "message": "Docker is installed. Start Docker and check that Studio can reach it."}
+    system, _, builder = probe.stdout.strip().partition(" ")
+    if system != "linux":
+        return {**result, "message": "Switch Docker to Linux containers to generate DLLs."}
+    if builder != "buildx":
+        install = ("winget upgrade --id Docker.DockerDesktop --exact" if os.name == "nt" else "")
+        return {**result, "legacy_ready": True, "message": "Install Docker Buildx to generate DLLs.",
+                "install_url": "https://docs.docker.com/build/concepts/overview/#buildx", "install_command": install}
+    return {**result, "ready": True, "legacy_ready": True, "message": "Docker is ready."}
 
 
 class BuildError(projects.ProjectError):
@@ -104,6 +156,35 @@ def _check_stop(stop: threading.Event, deadline: float) -> None:
         raise BuildError("The native build reached its 30-minute time limit.")
 
 
+class _WindowsJob:
+    """Keep the CLI and its Buildx child in one Windows Job Object."""
+
+    def __init__(self, process: subprocess.Popen):
+        kernel = self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+        kernel.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        kernel.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+        kernel.TerminateJobObject.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel.CloseHandle.restype = wintypes.BOOL
+        self.handle = kernel.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not kernel.AssignProcessToJobObject(self.handle, process._handle) and process.poll() is None:
+            error = ctypes.WinError(ctypes.get_last_error())
+            kernel.CloseHandle(self.handle)
+            raise error
+
+    def close(self) -> None:
+        try:
+            if not self.kernel.TerminateJobObject(self.handle, 1):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            self.kernel.CloseHandle(self.handle)
+
+
 def _run(args: list[str], log: _BuildLog, stop: threading.Event, deadline: float, *,
          capture: Path | None = None, capture_limit: int = 0) -> int:
     """Drain output while allowing cancellation and bounding files received from Docker."""
@@ -113,9 +194,16 @@ def _run(args: list[str], log: _BuildLog, stop: threading.Event, deadline: float
             args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT if capture is None else subprocess.PIPE,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            start_new_session=os.name != "nt",
         )
     except FileNotFoundError as error:
         raise BuildError(f"{args[0]} is required for this native build.") from error
+    try:
+        job = _WindowsJob(process) if os.name == "nt" else None
+    except OSError:
+        process.kill()
+        process.wait(timeout=5)
+        raise
 
     errors: list[Exception] = []
 
@@ -147,8 +235,14 @@ def _run(args: list[str], log: _BuildLog, stop: threading.Event, deadline: float
             _check_stop(stop, deadline)
             stop.wait(0.15)
     finally:
+        if job is not None:
+            job.close()
+        elif process.poll() is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         if process.poll() is None:
-            process.kill()
             process.wait(timeout=5)
         for worker in workers:
             worker.join(timeout=5)
@@ -226,9 +320,18 @@ def _pack_sources(runtime: native_runtime.Runtime, archive: Path, extracted: Pat
     ]
     if len(candidates) != 1:
         raise BuildError("The source ZIP needs one BARb source tree with CMakeLists.txt, src and data.")
+
+    def normalized(entry: tarfile.TarInfo) -> tarfile.TarInfo:
+        entry.uid = entry.gid = 0
+        entry.uname = entry.gname = ""
+        entry.mtime = ENGINE_COMMIT_TIME
+        entry.mode = 0o755 if entry.isdir() else 0o644
+        return entry
+
     with tarfile.open(archive, "w", format=tarfile.PAX_FORMAT) as packed:
         for child in sorted(candidates[0].iterdir()):
-            packed.add(child, child.name)
+            packed.add(child, child.name, filter=normalized)
+    archive.chmod(0o644)
 
 
 def _extract_dll(archive: Path, output: Path) -> None:
@@ -245,8 +348,64 @@ def _extract_dll(archive: Path, output: Path) -> None:
         raise BuildError("Docker returned an invalid DLL archive.") from error
 
 
+def _read_image_id(path: Path) -> str:
+    if projects._is_link(path) or not path.is_file():
+        return ""
+    with path.open("rb") as stream:
+        value = stream.read(80).decode("ascii", errors="replace").strip()
+    return value if _IMAGE_ID.fullmatch(value) else ""
+
+
+def _prepare_managed_image(scratch: Path, log: _BuildLog, stop: threading.Event, deadline: float,
+                           image_cache: Path | None) -> str:
+    def image_available(image_id: str) -> bool:
+        return _run(["docker", "image", "inspect", "--format", "{{.Id}}", image_id],
+                    log, stop, deadline) == 0
+
+    recorded = None
+    if image_cache is not None:
+        image_cache.mkdir(parents=True, exist_ok=True)
+        if projects._is_link(image_cache):
+            raise BuildError("The Docker image cache cannot be a link.")
+        recorded = image_cache / f"{_MANAGED_RECIPE}.iid"
+        cached_id = _read_image_id(recorded)
+        if cached_id and image_available(cached_id):
+            return cached_id
+
+    context = scratch / "image"
+    context.mkdir()
+    (context / "Dockerfile").write_text(_MANAGED_DOCKERFILE, encoding="utf-8", newline="\n")
+    metadata_file = scratch / "image.json"
+    log.write(b"Preparing the Studio image with the pinned Recoil source and Windows compiler.\n")
+    _require(_run([
+        "docker", "buildx", "build", "--platform=linux/amd64", "--load", "--tag", MANAGED_IMAGE,
+        "--metadata-file", str(metadata_file), str(context),
+    ], log, stop, deadline), "Preparing the Studio Docker image")
+    try:
+        with metadata_file.open("rb") as stream:
+            metadata = json.loads(stream.read(256 * 1024))
+    except (OSError, ValueError) as error:
+        raise BuildError("Docker did not return the Studio build image metadata.") from error
+    if not isinstance(metadata, dict):
+        raise BuildError("Docker returned invalid Studio build image metadata.")
+    # Docker's containerd store uses the manifest digest. The classic store uses
+    # the config digest. Use an immutable identity from this build in either case.
+    for field in ("containerimage.digest", "containerimage.config.digest"):
+        image_id = metadata.get(field)
+        if isinstance(image_id, str) and _IMAGE_ID.fullmatch(image_id) and image_available(image_id):
+            break
+    else:
+        raise BuildError("Docker did not load the Studio build image into the local image store.")
+    if recorded is not None:
+        with tempfile.TemporaryDirectory(prefix=".staging-", dir=image_cache) as temporary:
+            staged = Path(temporary) / recorded.name
+            staged.write_text(image_id + "\n", encoding="ascii")
+            os.replace(staged, recorded)
+    return image_id
+
+
 def build(runtime: native_runtime.Runtime, output: Path, log: Path, *,
-          stop: threading.Event) -> dict[str, str]:
+          stop: threading.Event, managed: bool = False, image_cache: Path | None = None) -> dict[str, str]:
     """Build a source-only runtime using Studio's recipe and publish a validated DLL."""
     deadline = time.monotonic() + BUILD_TIMEOUT
     _check_stop(stop, deadline)
@@ -267,22 +426,15 @@ def build(runtime: native_runtime.Runtime, output: Path, log: Path, *,
             writer = _BuildLog(log_file)
             packed_sources, packed_engine = scratch / "source.tar", scratch / "engine.tar"
             _pack_sources(runtime, packed_sources, scratch / "unpacked")
-            writer.write(b"Preparing the pinned Windows compiler image.\n")
-            if _run(["docker", "image", "inspect", "--format", "{{.Id}}", COMPILER_IMAGE],
-                    writer, stop, deadline):
-                _require(_run(["docker", "pull", COMPILER_IMAGE], writer, stop, deadline),
-                         "Downloading the pinned Docker image")
-            _check_stop(stop, deadline)
-            writer.write(b"Fetching the pinned Recoil release and its submodules.\n")
-            name = "bar-ai-engine-" + uuid4().hex
-            try:
-                _require(_run(
-                    [*_container(name, "bridge"), COMPILER_IMAGE, "bash", "-c",
-                     _FETCH_ENGINE, "studio-recoil", ENGINE_REVISION],
-                    writer, stop, deadline, capture=packed_engine, capture_limit=MAX_ENGINE_ARCHIVE_BYTES,
-                ), "Fetching the pinned Recoil sources")
-            finally:
-                _remove_container(name, writer)
+            if managed:
+                image = _prepare_managed_image(scratch, writer, stop, deadline, image_cache)
+                engine_mount = []
+                compile_args = ["studio-recoil", _MANAGED_ENGINE_ARCHIVE]
+            else:
+                _fetch_engine(packed_engine, writer, stop, deadline)
+                image = COMPILER_IMAGE
+                engine_mount = ["--mount", _readonly_mount(packed_engine, "/input-engine.tar")]
+                compile_args = []
 
             _check_stop(stop, deadline)
             writer.write(b"Building BARb in an offline container.\n")
@@ -295,9 +447,10 @@ def build(runtime: native_runtime.Runtime, output: Path, log: Path, *,
                     "--tmpfs", "/build/artifacts:rw,exec,nosuid,nodev,mode=1777,size=3g",
                     "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777,size=512m",
                     "--env", "CCACHE_DISABLE=1",
-                    "--mount", _readonly_mount(packed_engine, "/input-engine.tar"),
+                    "--env", f"SOURCE_DATE_EPOCH={ENGINE_COMMIT_TIME}",
+                    *engine_mount,
                     "--mount", _readonly_mount(packed_sources, "/input-source.tar"),
-                    COMPILER_IMAGE, "bash", "-c", _COMPILE,
+                    image, "bash", "-c", _COMPILE, *compile_args,
                 ], writer, stop, deadline, capture=result,
                     capture_limit=MAX_DLL_ARCHIVE_BYTES), "Compiling the BARb target")
             finally:
@@ -318,3 +471,21 @@ def build(runtime: native_runtime.Runtime, output: Path, log: Path, *,
         "compiler_image": COMPILER_IMAGE, "build_type": "Release",
         "source_sha256": runtime.source_sha256, "dll_sha256": digest,
     }
+
+
+def _fetch_engine(archive: Path, log: _BuildLog, stop: threading.Event, deadline: float) -> None:
+    log.write(b"Preparing the pinned Windows compiler image.\n")
+    if _run(["docker", "image", "inspect", "--format", "{{.Id}}", COMPILER_IMAGE], log, stop, deadline):
+        _require(_run(["docker", "pull", COMPILER_IMAGE], log, stop, deadline),
+                 "Downloading the pinned Docker image")
+    _check_stop(stop, deadline)
+    log.write(b"Fetching the pinned Recoil release and its submodules.\n")
+    name = "bar-ai-engine-" + uuid4().hex
+    try:
+        _require(_run(
+            [*_container(name, "bridge"), "--env", f"SOURCE_DATE_EPOCH={ENGINE_COMMIT_TIME}",
+             COMPILER_IMAGE, "bash", "-c", _FETCH_ENGINE, "studio-recoil", ENGINE_REVISION],
+            log, stop, deadline, capture=archive, capture_limit=MAX_ENGINE_ARCHIVE_BYTES,
+        ), "Fetching the pinned Recoil sources")
+    finally:
+        _remove_container(name, log)

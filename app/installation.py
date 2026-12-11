@@ -9,6 +9,7 @@ import re
 import shutil
 import tempfile
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -123,16 +124,16 @@ class _Deployment:
 def _deployments(project: Path, name: str, default: str, engine: str) -> tuple[list[_Deployment], list[dict]]:
     groups: dict[str, _Deployment] = {}
     pending: list[dict] = []
-    project_runtime = None
-    project_runtime_read = False
+
+    @cache
+    def project_runtime() -> Runtime | None:
+        return native_runtime.attached(project)
+
     try:
+        generated = native_runtime.claims_generated_runtime(project)
         for key, label in list_profiles(project):
-            runtime, stock = native_runtime.profile_attachment(_profile_path(project, key))
-            if runtime is None and not stock:
-                if not project_runtime_read:
-                    project_runtime = native_runtime.attached(project)
-                    project_runtime_read = True
-                runtime = project_runtime
+            profile = _profile_path(project, key)
+            runtime = native_runtime.for_profile(profile, project_runtime, generated=generated)
             blocked = runtime_for_engine(runtime, engine)
             if blocked:
                 status, message = blocked

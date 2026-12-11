@@ -92,6 +92,183 @@ class StudioServerTests(unittest.TestCase):
         }
         return json.dumps(metadata).encode() + b"\n" + source
 
+    def test_cpp_source_tools_are_bound_to_the_selected_profile_and_snapshot_only_sources(self):
+        from app import cpp_workspace, projects
+
+        selected = "/api/cpp/selected"
+        key = {"project": "ExampleAI", "profile": "hard"}
+        project = self.projects / key["project"]
+        profile = projects._profile_path(project, "hard")
+        other = projects.clone_profile(project, "Other", "hard")
+        config = profile / "config" / "settings.json"
+        unchanged = config.read_bytes()
+        self.assertEqual(self._request(selected)[0], 400)
+        self.assertEqual(self._request("/api/preferences", method="POST", body={
+            "workspace": key,
+        })[0], 200)
+        self.assertEqual(self._request(selected, token=False)[0], 401)
+        self.assertFalse(self._request(selected)[1]["enabled"])
+        self.assertEqual(self._request(selected, method="POST", body={**key, "profile": "other", "action": "enable"})[0], 400)
+        status, result, _ = self._request(selected, method="POST", body={**key, "action": "enable"})
+        self.assertEqual((status, result["enabled"], result["valid"]), (200, True, True))
+        self.assertGreater(result["source_files"], 400)
+        self.assertTrue((profile / "cpp").is_dir())
+        self.assertFalse((other / "cpp").exists())
+        self.assertFalse((project / "cpp").exists())
+        self.assertEqual(self._request(selected, method="POST", body={**key, "action": "enable"})[0], 400)
+        source_query = selected + "?project=ExampleAI&profile=hard&action=read&path="
+        self.assertEqual(self._request(source_query + "../project.json")[0], 400)
+        source = self._request(source_query + "CMakeLists.txt")[1]
+        replacement = {**key, "action": "save", "path": source["path"], "sha256": source["sha256"],
+                       "text": source["text"] + "\n# Edited by MCP\n"}
+        self.assertEqual(self._request(selected, method="POST", body=replacement)[0], 200)
+        self.assertEqual(self._request(selected, method="POST", body=replacement)[0], 400)
+        vendor_path = "src/lib/angelscript/source/as_callfunc_arm.cpp"
+        vendor = self._request(source_query + vendor_path)[1]
+        self.assertEqual(vendor["encoding"], "latin-1")
+        encoded = (profile / "cpp" / vendor_path).read_bytes()
+        vendor_edit = "\n// MCP edit\n"
+        self.assertEqual(self._request(selected, method="POST", body={
+            **key, "action": "save", "path": vendor_path, "sha256": vendor["sha256"],
+            "text": vendor["text"] + vendor_edit,
+        })[0], 200)
+        self.assertEqual((profile / "cpp" / vendor_path).read_bytes(), encoded + vendor_edit.encode("ascii"))
+        self.assertEqual(config.read_bytes(), unchanged)
+        with tempfile.TemporaryDirectory(dir=self.settings.parent) as scratch:
+            first, second = Path(scratch) / "one.zip", Path(scratch) / "two.zip"
+            captured = cpp_workspace.capture(profile)
+            cpp_workspace.write_snapshot(captured, first)
+            cpp_workspace.write_snapshot(cpp_workspace.capture(profile), second)
+            self.assertEqual(first.read_bytes(), second.read_bytes())
+        latest = self._request(source_query + "CMakeLists.txt")[1]
+        replacement.update(sha256=latest["sha256"], text=latest["text"] + "# exceeds workspace limit\n")
+        with patch.object(projects, "MAX_WORKSPACE_BYTES", sum(len(data) for data in captured.values()) + 1):
+            self.assertEqual(self._request(selected, method="POST", body=replacement)[0], 400)
+        self.assertEqual(self._request(source_query + "CMakeLists.txt")[1]["sha256"], latest["sha256"])
+        (profile / "cpp" / "CMakeCache.txt").touch()
+        invalid = self._request(selected)[1]
+        self.assertFalse(invalid["valid"])
+        self.assertIn("CMakeCache.txt", invalid["error"])
+
+    def test_cpp_dll_is_rebuilt_and_activated_for_the_ai_only_after_success(self):
+        from app import installation, native_build, native_runtime, profile_exchange, project_archive, projects
+
+        key = {"project": "ExampleAI", "profile": "hard"}
+        project = self.projects / key["project"]
+        hard = project / "profiles" / "hard"
+        other = projects.clone_profile(project, "Legacy", "hard")
+        native_runtime.set_runtime(project, hard, None, stock=True)
+        upload = "/api/runtime/attach?project=ExampleAI&profile=legacy"
+        self.assertEqual(self._request(upload, method="POST", body=self._native_source_upload())[0], 200)
+        self.assertEqual(self._request("/api/cpp", method="POST", body={**key, "action": "enable"})[0], 200)
+        self.assertEqual(self._request("/api/preferences", method="POST", body={
+            "workspace": key,
+        })[0], 200)
+        compiling, cancelled = threading.Event(), threading.Event()
+        snapshots = []
+
+        def fake_build(runtime, output, log, *, stop, managed, image_cache):
+            self.assertTrue(managed)
+            snapshots.append(runtime.source_sha256)
+            count = len(snapshots)
+            if count == 3:
+                raise native_build.BuildError("compiler rejected the C++")
+            if count == 4:
+                compiling.set()
+                if stop.wait(10):
+                    cancelled.set()
+                # A compiler that completed in the cancellation window must not publish.
+            if count == 5:
+                self.assertTrue(cancelled.is_set())
+            dll = bytearray(512)
+            dll[:2] = b"MZ"
+            struct.pack_into("<I", dll, 0x3c, 0x80)
+            dll[0x80:0x84] = b"PE\0\0"
+            struct.pack_into("<HHIIIHH", dll, 0x84, 0x8664, 1, 0, 0, 0, 0xf0, 0x2022)
+            struct.pack_into("<H", dll, 0x98, 0x20b)
+            dll[-1] = count
+            output.write_bytes(dll)
+            log.write_text(f"Compiled fixture {count}", encoding="utf-8")
+            return {"recipe": runtime.recipe, "engine": runtime.engine, "engine_revision": "fixture",
+                    "compiler_image": "fixture", "build_type": "Release",
+                    "source_sha256": runtime.source_sha256, "dll_sha256": hashlib.sha256(dll).hexdigest()}
+
+        def start(expected_status=200, **fields):
+            status, result, _ = self._request("/api/cpp", method="POST", body={**key, "action": "build", **fields})
+            self.assertEqual(status, expected_status, result)
+            return result.get("build")
+
+        def complete(job, expected="completed"):
+            self.server.runtime_builds.worker.join(10)
+            result = self._request(f"/api/runtime/job?id={job['id']}")[1]["build"]
+            self.assertEqual(result["state"], expected, result)
+
+        requirements = {"ready": True, "engine": native_build.ENGINE}
+        with patch("app.studio_server.native_build.prerequisites", return_value={"ready": False, "message": "Start Docker."}):
+            start(expected_status=400)
+        with (patch("app.studio_server.native_build.prerequisites", return_value=requirements),
+              patch("app.studio_runtime.native_build.build", side_effect=fake_build)):
+            first = start()
+            complete(first)
+            active = native_runtime.attached(project)
+            self.assertTrue(active.from_cpp)
+            self.assertEqual(active.build["source_profile"], "hard")
+            self.assertEqual(native_runtime.effective(project, hard), active)
+            self.assertEqual(native_runtime.effective(project, other), active)
+            groups, pending = installation._deployments(project, "Example AI", "hard", native_build.ENGINE)
+            self.assertFalse(pending)
+            self.assertEqual([group.profiles for group in groups], [[("hard", "Hard"), ("legacy", "Legacy")]])
+            complete(start())
+            second = native_runtime.attached(project)
+            self.assertEqual(active.source_sha256, second.source_sha256)
+            self.assertNotEqual(active.dll_sha256, second.dll_sha256)
+            complete(start(), "failed")
+            self.assertEqual(native_runtime.attached(project), second)
+
+            running = start()
+            self.assertTrue(compiling.wait(8))
+            start(expected_status=400)
+            self.assertFalse(cancelled.is_set())
+            with (hard / "cpp" / "CMakeLists.txt").open("a", encoding="utf-8") as source:
+                source.write("\n# Save changes while the build is running\n")
+            restarted = start(restart=running["id"])
+            self.assertNotEqual(restarted["id"], running["id"])
+            complete(restarted)
+
+        newest = native_runtime.attached(project)
+        self.assertNotEqual(newest.source_sha256, second.source_sha256)
+        self.assertEqual(newest.dll.read_bytes()[-1], 5)
+        self.assertTrue(native_runtime.profile_attachment(hard)[1])
+        self.assertIsNotNone(native_runtime.profile_attachment(other)[0])
+        self.assertEqual(set(path.name for path in newest.path.iterdir()), {"runtime.json", "SkirmishAI.dll", "source.zip"})
+        log_url = "/api/cpp/selected?project=ExampleAI&profile=hard&action=log&offset=0&id="
+        log = self._request(log_url + restarted["id"])[1]
+        self.assertEqual(log["text"], "Compiled fixture 5")
+        self.assertEqual(self._request(log_url + first["id"])[1]["text"], "Compiled fixture 1")
+        self.assertEqual(self._request(f"/api/runtime/log?id={first['id']}&download=1")[1], "Compiled fixture 1")
+        self.assertEqual(self._request("/api/preferences", method="POST", body={
+            "workspace": {**key, "profile": "legacy"},
+        })[0], 200)
+        self.assertEqual(self._request(log_url + first["id"])[0], 400)
+        self.assertEqual(self._request(log_url.replace("profile=hard", "profile=legacy") + first["id"])[0], 400)
+        ai_zip = io.BytesIO()
+        project_archive.write(project, ai_zip)
+        with zipfile.ZipFile(ai_zip) as archive:
+            self.assertIn("profiles/hard/cpp/CMakeLists.txt", archive.namelist())
+            self.assertEqual(archive.read("runtime/SkirmishAI.dll"), newest.dll.read_bytes())
+        profile_zip = io.BytesIO()
+        profile_exchange.write_archive(hard, profile_zip)
+        with zipfile.ZipFile(profile_zip) as archive:
+            self.assertIn("cpp/CMakeLists.txt", archive.namelist())
+            self.assertFalse(any(name.startswith("runtime/") for name in archive.namelist()))
+        imported = profile_exchange.load_archive(project, "Round Trip", profile_zip)
+        self.assertEqual((imported / "cpp" / "CMakeLists.txt").read_bytes(), (hard / "cpp" / "CMakeLists.txt").read_bytes())
+        legacy_zip = io.BytesIO()
+        profile_exchange.write_archive(other, legacy_zip)
+        with zipfile.ZipFile(legacy_zip) as archive:
+            self.assertIn("runtime/source.zip", archive.namelist())
+            self.assertNotIn("runtime/SkirmishAI.dll", archive.namelist())
+
     def test_native_runtime_upload_and_profile_overrides(self):
         target = "/api/runtime?project=ExampleAI"
         profile = target + "&profile=hard"

@@ -1,9 +1,13 @@
+import hashlib
+import io
 import json
+import struct
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
-from app import headless, studio_sweeps
+from app import headless, native_runtime, project_archive, studio_sweeps
 
 
 class SweepLiteralTests(unittest.TestCase):
@@ -80,6 +84,30 @@ class SweepMaterializationTests(unittest.TestCase):
                      "line": 2, "column": 13, "values": [0.5, 3]}
         self.template = headless.Player(self.project.name, "1", "hard", "Armada", 0, "Example AI")
 
+    def _activate_generated_runtime(self, revision):
+        dll = self.root / "generated.dll"
+        binary = bytearray(512)
+        binary[:2] = b"MZ"
+        struct.pack_into("<I", binary, 0x3c, 0x80)
+        binary[0x80:0x84] = b"PE\0\0"
+        struct.pack_into("<HHIIIHH", binary, 0x84, 0x8664, 1, 0, 0, 0, 0xf0, 0x2022)
+        struct.pack_into("<H", binary, 0x98, 0x20b)
+        binary[-1] = revision
+        dll.write_bytes(binary)
+        source = self.root / "source.zip"
+        with zipfile.ZipFile(source, "w") as archive:
+            archive.writestr("CMakeLists.txt", f"# fixture revision {revision}")
+        receipt = {"recipe": native_runtime.RECOIL_WINDOWS_X64, "engine": self.engine.name,
+                   "engine_revision": "fixture", "compiler_image": "fixture", "build_type": "Release",
+                   "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                   "dll_sha256": hashlib.sha256(binary).hexdigest(), "source_kind": native_runtime.CPP_SOURCE_KIND}
+        bundle = native_runtime.create_bundle(
+            self.root / f"runtime-{revision}", engine=self.engine.name, recipe=native_runtime.RECOIL_WINDOWS_X64,
+            dll=dll, source=source, build=receipt,
+        )
+        native_runtime.set_runtime(self.project, None, bundle.path)
+        return native_runtime.attached(self.project)
+
     def test_private_runtime_and_promotion_use_exact_tested_source_after_live_edit(self):
         original = self.settings.read_bytes()
         self.workspace.mkdir()
@@ -116,6 +144,28 @@ class SweepMaterializationTests(unittest.TestCase):
             with self.assertRaises(headless.MatchError):
                 studio_sweeps.promote(self.projects, self.workspace, prepared.promotion, "v1", "Bad winner")
         self.assertFalse((self.profile.parent / "bad-winner").exists())
+
+    def test_promotion_inherits_generated_ai_runtime_and_rejects_a_different_active_build(self):
+        first_runtime = self._activate_generated_runtime(1)
+        with studio_sweeps.prepare(self.projects, self.workspace, self.spec, self.template, self.engine) as prepared:
+            self.assertEqual(prepared.promotion["runtime_fingerprint"], first_runtime.fingerprint)
+            winner = studio_sweeps.promote(self.projects, self.workspace, prepared.promotion, "v1", "Same runtime")
+            self.assertEqual(native_runtime.profile_attachment(winner), (None, False))
+            self.assertEqual(native_runtime.effective(self.project, winner), first_runtime)
+            project_archive.write(self.project, io.BytesIO())
+
+            self._activate_generated_runtime(2)
+            with self.assertRaisesRegex(headless.MatchError, "active DLL differs"):
+                studio_sweeps.promote(self.projects, self.workspace, prepared.promotion, "v1", "Different runtime")
+        self.assertFalse((self.profile.parent / "different-runtime").exists())
+
+    def test_promotion_rejects_active_generated_runtime_after_a_stock_sweep(self):
+        with studio_sweeps.prepare(self.projects, self.workspace, self.spec, self.template, self.engine) as prepared:
+            self.assertEqual(prepared.promotion["runtime_fingerprint"], "")
+            self._activate_generated_runtime(1)
+            with self.assertRaisesRegex(headless.MatchError, "active DLL differs"):
+                studio_sweeps.promote(self.projects, self.workspace, prepared.promotion, "v1", "Stock winner")
+        self.assertFalse((self.profile.parent / "stock-winner").exists())
 
     def test_invalid_paths_and_early_cancellation_never_create_variant_workspace(self):
         for invalid in ("../outside.json", "config/../settings.json", "C:/settings.json"):

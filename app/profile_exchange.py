@@ -14,7 +14,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import BinaryIO
 
-from . import native_runtime, project_archive, projects
+from . import cpp_workspace, native_runtime, project_archive, projects
 
 
 class StalePreview(projects.ProjectError):
@@ -80,6 +80,8 @@ def _metadata_bytes(metadata: dict[str, str], files: dict[str, bytes]) -> bytes:
 def write_archive(profile: Path, output: BinaryIO) -> None:
     metadata, files = read(profile)
     runtime = native_runtime.effective(profile.parent.parent, profile)
+    if runtime and runtime.from_cpp:
+        runtime, _stock = native_runtime.profile_attachment(profile)
     if runtime is None:
         metadata["native"] = "stock"
     metadata_data = _metadata_bytes(metadata, files)
@@ -87,6 +89,10 @@ def write_archive(profile: Path, output: BinaryIO) -> None:
         archive.writestr("profile.json", metadata_data)
         for path, data in files.items():
             archive.writestr(path, data)
+        if cpp_workspace.enabled(profile):
+            cpp = profile / cpp_workspace.DIRECTORY
+            for relative, path in cpp_workspace.source_files(cpp).items():
+                archive.write(path, f"{cpp_workspace.DIRECTORY}/{relative}")
         if runtime:
             for path in runtime.files():
                 archive.write(path, f"{native_runtime.RUNTIME_DIR}/{path.name}")
@@ -118,8 +124,14 @@ def load_archive(project: Path, name: str, source: BinaryIO) -> Path:
             expected.update(f"{native_runtime.RUNTIME_DIR}/{path.name}" for path in runtime.files())
         else:
             metadata["native"] = "stock"
+        if cpp_workspace.enabled(staged):
+            cpp = staged / cpp_workspace.DIRECTORY
+            cpp_paths = cpp_workspace.source_files(cpp).values()
+            for path in cpp_paths:
+                relative = path.relative_to(staged)
+                expected.update(parent.as_posix() for parent in (*relative.parents, relative) if parent != Path("."))
         if {path.relative_to(staged).as_posix() for path in staged.rglob("*")} != expected:
-            raise projects.ProjectError("A profile ZIP may only contain metadata, configuration, scripts, and a native runtime.")
+            raise projects.ProjectError("A profile ZIP may contain metadata, configuration, scripts, C++ sources, and a legacy runtime.")
         metadata["name"] = name.strip()
         (staged / "profile.json").write_bytes(_metadata_bytes(metadata, files))
         staged.rename(target)
@@ -445,6 +457,9 @@ def save_merge(
 ) -> Path:
     if runtime and force_stock:
         raise projects.ProjectError("Choose a custom runtime or stock BARb for the merged profile.")
+    target_runtime = native_runtime.attached(project)
+    if (target_runtime and target_runtime.from_cpp) or (runtime and runtime.from_cpp):
+        runtime, force_stock = None, False
     target = _destination(project, name)
     with tempfile.TemporaryDirectory(prefix=".staging-", dir=target.parent) as temporary:
         staged = Path(temporary)
