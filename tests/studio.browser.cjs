@@ -195,6 +195,53 @@ async function workshop(t, options = {}) {
 const isFocused = locator => locator.evaluate(node => node === document.activeElement);
 const nav = (page, name) => page.getByRole("navigation").getByRole("button", {name});
 
+test("played games discovers new replays automatically and compares damage and resources", async t => {
+    const {page} = await workshop(t);
+    const sides = [
+        {ally_team: 0, players: ["Alice"], bots: []}, {ally_team: 1, players: ["Bob"], bots: []}
+    ];
+    const game = {filename: "canyon & ridge.sdfz", timestamp: 1_790_000_000, map: "Canyon & Ridge",
+        mode: "pvp", sides, game_seconds: 900, has_stats: true};
+    const aiGame = {...game, filename: "crater.sdfz", map: "Crater", mode: "vs-ai", has_stats: false};
+    const games = [aiGame];
+    await page.route(/\/api\/replays\?/, async route => {
+        const query = new URL(route.request().url()).searchParams;
+        const mode = query.get("mode"), search = query.get("query").toLowerCase();
+        const matches = games.filter(item => (!mode || item.mode === mode) && item.map.toLowerCase().includes(search));
+        await route.fulfill({json: {games: matches, total: matches.length, next_offset: null, source: "ready", skipped: 0}});
+    });
+    await page.route(/\/api\/replays\/details\?/, async route => {
+        assert.equal(new URL(route.request().url()).searchParams.get("file"), game.filename);
+        await route.fulfill({json: {game: {...game, winners: [0], teams: [
+            {...sides[0], faction: "Armada", sample_seconds: 900, stats: {
+                damage_dealt: 4500, damage_received: 1500, metal_used: 900, metal_produced: 1300,
+                energy_used: 23000, energy_excess: 3000, units_killed: 22, units_died: 8
+            }},
+            {...sides[1], faction: "Cortex", sample_seconds: 900, stats: {metal_used: 0, damage_received: 0}}
+        ]}}});
+    });
+    await page.clock.install();
+    await nav(page, "Played games").click();
+    await page.getByRole("button", {name: "View roster for Crater"}).waitFor();
+    await page.getByLabel("Match type").selectOption("pvp");
+    await page.getByText("No replays match these filters.").waitFor();
+    games.push(game);
+    await page.clock.fastForward(10_100);
+    await page.getByRole("button", {name: "View stats for Canyon & Ridge"}).click();
+    const details = page.getByRole("dialog", {name: "Canyon & Ridge"});
+    const damage = details.getByRole("table", {name: "Damage and units"});
+    const alice = damage.getByRole("row", {name: /Alice/});
+    await alice.getByRole("cell", {name: "3×", exact: true}).waitFor();
+    await alice.getByRole("cell", {name: "5", exact: true}).waitFor();
+    await details.getByText("Side 1 won").waitFor();
+    await details.getByRole("table", {name: "Metal", exact: true}).getByRole("cell", {name: "1,300"}).waitFor();
+    await details.getByRole("table", {name: "Energy", exact: true}).getByRole("cell", {name: "3,000", exact: true}).waitFor();
+    await details.getByRole("button", {name: "Close"}).click();
+    await page.getByRole("searchbox", {name: "Map, player, or AI"}).fill("missing map");
+    await page.clock.fastForward(300);
+    await page.getByText("No replays match these filters.").waitFor();
+});
+
 test("profile runtime accepts source-only packages and displays a completed build", async t => {
     const {page, requests} = await workshop(t);
     await page.setViewportSize({width: 375, height: 650});

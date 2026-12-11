@@ -129,6 +129,11 @@ Under **Artifact storage** below Match history, review disk use or select
 unprotected runs for cleanup. Pin any run whose artifacts you want to keep.
 Studio protects replays automatically and pauses cleanup during active operations.
 
+**Played games** finds replays with human participants in the selected BAR
+installation's demos folder and checks for new recordings while the page is
+open. Search by map, player, or AI, or filter for human opponents. Open a
+replay to compare each team's damage, unit losses, metal, and energy.
+
 Studio automatically initializes a local Git repository and baseline for each
 project when the workspace loads. **Project history** lists checkpoints and
 creates new ones from the saved files in the whole project, including every

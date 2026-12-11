@@ -30,6 +30,7 @@ from .headless import MatchError
 from .settings import (Settings, SettingsError, load_settings, load_studio_preferences, save_settings,
                        save_studio_preferences)
 from .studio_matches import MatchService
+from .studio_replays import ReplayHistory
 from .studio_runtime import RuntimeBuilds, describe
 
 APP_ROOT = Path(__file__).resolve().parent.parent
@@ -68,6 +69,7 @@ class StudioServer(ThreadingHTTPServer):
         self.settings_path = settings_path
         self.studio_root = studio_root
         self.match_service = MatchService(APP_ROOT, projects_root=projects_root)
+        self.replay_history = ReplayHistory()
         self.write_lock = threading.RLock()
         self.runtime_builds = RuntimeBuilds(
             settings_path.parent / "native-builds", projects_root.resolve(), self.write_lock,
@@ -286,6 +288,29 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
                     offset, limit = self._page_values(query)
                     return self._json(200, self.server.match_service.storage(offset=offset, limit=limit))
+                except Exception as error:
+                    return self._handle_error(error)
+            if parsed.path in {"/api/replays", "/api/replays/details"}:
+                try:
+                    configured = load_settings(self.server.settings_path)
+                    root = Path(configured.bar_root).expanduser() if configured else discovery.default_root()
+                    if not configured and root is not None and not (root / "data").is_dir():
+                        root = None
+                    if parsed.path == "/api/replays/details":
+                        fields = self._query_fields(parsed.query, "file")
+                        return self._json(200, {"game": self.server.replay_history.details(root, fields["file"])})
+                    query = (
+                        urllib.parse.parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+                        if parsed.query else {}
+                    )
+                    filters = {}
+                    for field in ("query", "mode"):
+                        value = query.pop(field, [""])
+                        if len(value) != 1:
+                            raise ValueError("Supply one value for each filter.")
+                        filters[field] = value[0]
+                    offset, limit = self._page_values(query)
+                    return self._json(200, self.server.replay_history.page(root, offset=offset, limit=limit, **filters))
                 except Exception as error:
                     return self._handle_error(error)
             if parsed.path == "/api/match/history":

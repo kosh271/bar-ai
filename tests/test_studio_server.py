@@ -1,3 +1,4 @@
+import gzip
 import hashlib
 import io
 import json
@@ -9,6 +10,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from contextlib import nullcontext, redirect_stderr
@@ -257,6 +259,86 @@ class StudioServerTests(unittest.TestCase):
         status, error, _ = self._request(endpoint, method="POST", body=payload)
         self.assertEqual(status, 400)
         self.assertIn("Reload the profile", error["error"])
+
+    def test_played_games_imports_local_replays_and_reads_team_totals(self):
+        root = self.settings.parent / "bar"
+        demos = root / "data" / "demos"
+        save_settings(self.settings, Settings(str(root), "fixture"))
+        self.assertEqual(self._request("/api/replays")[1]["source"], "missing")
+        demos.mkdir(parents=True)
+
+        def demo(map_name, game_id, timestamp, opponent, *, with_stats=True):
+            setup = f"""
+                [GAME] {{
+                    mapname="{map_name}"; gametype=Fixture BAR;
+                    [MODOPTIONS] {{ [PLAYER7] {{name=Nested; team=2;}} }}
+                    [ALLYTEAM7] {{}} [ALLYTEAM4] {{}}
+                    [TEAM9] {{allyteam=7; side=Cortex;}}
+                    [TEAM2] {{allyteam=4; side=Armada;}}
+                    [TEAM5] {{allyteam=4;}}
+                    [PLAYER2] {{name="Alice; Example"; team=2;}}
+                    [PLAYER3] {{name=Co-player; team=2;}}
+                    [PLAYER4] {{name=Observer; team=9; spectator=1;}}
+                    {opponent}
+                }}
+            """.encode()
+            packets = b"network stream"
+            player_stats = bytes(40) if with_stats else b""
+            winners = bytes([1]) if with_stats else b""
+            first = struct.pack("<i12f7i", 450, *range(1, 20))
+            last = struct.pack("<i12f7i", 900, *range(11, 30))
+            stats = struct.pack("<3I", 2, 0, 1) + first + last + first if with_stats else b""
+            header = struct.pack("<16sii256s16sQ12i", b"spring demofile", 5, 352, b"2026.09.03", game_id, timestamp,
+                                 len(setup), len(packets), 31, 40, 2 if with_stats else 0, len(player_stats), 20,
+                                 3 if with_stats else 0, len(stats), 80, 15, len(winners))
+            return gzip.compress(header + setup + packets + winners + player_stats + stats)
+
+        human = "[PLAYER8] {name=Bob; team=9;}"
+        original = demo("Fixture Canyon", b"p" * 16, 100, human)
+        (demos / "played.sdfz").write_bytes(original)
+        (demos / "copy.sdfz").write_bytes(demo("Fixture Canyon", b"p" * 16, 100, human, with_stats=False))
+        (demos / "broken.sdfz").write_bytes(b"broken")
+        self.assertEqual(self._request("/api/replays", token=False)[0], 401)
+        status, payload, _ = self._request("/api/replays?query=alice+bob&mode=pvp&limit=1")
+        self.assertEqual(status, 200)
+        self.assertEqual((payload["total"], payload["skipped"]), (1, 1))
+        self.assertEqual(payload["games"][0]["filename"], "played.sdfz")
+        self.assertEqual(payload["games"][0]["sides"][0]["players"], ["Alice; Example", "Co-player"])
+        self.assertEqual(payload["games"][0]["sides"][1]["players"], ["Bob"])
+        self.assertEqual(self._request("/api/replays?query=Observer")[1]["total"], 0)
+        self.assertEqual(self._request("/api/replays/details?file=../played.sdfz")[0], 400)
+        self.assertEqual(self._request("/api/replays?mode=pvp&mode=vs-ai")[0], 400)
+
+        api_path = "/api/replays/details?file=played.sdfz"
+        result = self._request(api_path)[1]["game"]
+        self.assertEqual(result["winners"], [1])
+        self.assertEqual([(team["team"], team["ally_team"]) for team in result["teams"]], [(0, 0), (2, 1)])
+        first, second = result["teams"]
+        self.assertEqual(first["sample_seconds"], 30)
+        self.assertEqual(first["stats"]["metal_used"], 11)
+        self.assertEqual(first["stats"]["energy_produced"], 14)
+        self.assertEqual(first["stats"]["damage_dealt"], 21)
+        self.assertEqual(first["stats"]["units_killed"], 29)
+        self.assertEqual(second["stats"]["damage_dealt"], 11)
+
+        replay_name = "New vs AI & friends.sdfz"
+        (demos / replay_name).write_bytes(demo("Fixture Ridge", b"a" * 16, 200,
+                                               "[AI0] {name=Fixture AI; team=9;}", with_stats=False))
+        games = self._request("/api/replays?limit=1")[1]
+        self.assertEqual((games["total"], games["next_offset"]), (2, 1))
+        self.assertEqual(games["games"][0]["mode"], "vs-ai")
+        self.assertEqual(self._request("/api/replays?offset=1&limit=1")[1]["games"][0]["filename"], "played.sdfz")
+        detail = self._request("/api/replays/details?" + urllib.parse.urlencode({"file": replay_name}))[1]["game"]
+        self.assertFalse(detail["has_stats"])
+        self.assertIsNone(detail["winners"])
+        self.assertEqual(detail["teams"][1]["bots"], ["Fixture AI"])
+
+        (demos / "played.sdfz").write_bytes(original[:-4])
+        result = self._request(api_path)[1]["game"]
+        self.assertFalse(result["has_stats"])
+        self.assertTrue(all("stats" not in team for team in result["teams"]))
+        (demos / replay_name).unlink()
+        self.assertEqual(self._request("/api/replays")[1]["total"], 1)
 
     def test_storage_and_paged_history_use_the_same_run_artifacts(self):
         root = self.server.match_service.local_data / "matches"

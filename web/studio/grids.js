@@ -103,8 +103,9 @@ function gridTable(table, wrap, name, options = {}) {
         const data = all.filter(isData);
         const enabled = data.length > 3;
         const sorted = enabled && columns[state.column];
-        const query = enabled ? state.query || "" : "";
-        filter.toolbar.hidden = !enabled;
+        const canFilter = enabled && options.filter !== false;
+        const query = canFilter ? state.query || "" : "";
+        filter.toolbar.hidden = !canFilter;
         columns.forEach((column, index) => {
             if (!column) return;
             const {header, label, sort, mark} = column;

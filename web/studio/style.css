@@ -745,6 +745,15 @@ dialog.viewer #dialog-content{flex:1;min-height:0;display:flex;flex-direction:co
     white-space:pre-wrap;
     overflow-wrap:anywhere;
 }
+.played-game-filters {
+    gap: 12px;
+    margin-bottom: 16px;
+}
+.played-game-filters label.field { margin: 0; }
+dialog:has(.played-game-details) { max-width: 1120px; }
+.played-game-details h3 { margin-top: 24px; }
+.played-game-details .table-wrap { border: 1px solid var(--line); border-radius: 8px; }
+.played-game-number { white-space: nowrap; font-variant-numeric: tabular-nums; }
 @media (max-width:600px){
     .workspace-profiles {
         grid-template-columns:minmax(0,1fr);

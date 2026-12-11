@@ -33,7 +33,8 @@ const pages = {
     placement: ["Building placement", "Choose how much room the AI leaves around buildings.", "▧"],
     advanced: ["All files", "Inspect every profile file, including custom scripts.", "⚙"],
     match: ["Test match", "Run a smoke test and a headless match with installed AIs.", "▶"],
-    experiments: ["Tournaments & sweeps", "Compare installed AIs or test a range of values in an isolated copy of a profile.", "▥"]
+    experiments: ["Tournaments & sweeps", "Compare installed AIs or test a range of values in an isolated copy of a profile.", "▥"],
+    replays: ["Played games", "Review damage and resource use from local BAR replays.", "↻"]
 };
 const groups = {
     production: ["factory.json", "factory_leg.json"],
@@ -3868,6 +3869,10 @@ function render() {
     }
     if (state.page === "experiments") {
         experimentView(target);
+        return;
+    }
+    if (state.page === "replays") {
+        playedGamesView(target);
         return;
     }
     if (!state.profile && state.page !== "match") {

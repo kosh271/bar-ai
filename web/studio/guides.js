@@ -254,6 +254,23 @@ window.StudioGuides = {
             ["Replay", "An engine recording you can open in BAR to watch the match."]
         ]
     },
+    replays: {
+        intro: "Review damage, unit losses, and resource use in games recorded by BAR. Studio finds replays in the installation’s demos folder and checks for new ones while this page is open.",
+        brief: [
+            "Search by map, player, or AI name. Use Match type to show human opponents or games against AI.",
+            "Open a replay’s stats to compare damage, units killed and lost, and how much metal and energy each team produced, spent, shared, or overflowed."
+        ],
+        detail: [
+            ["Which games appear", "The list includes local replays with human players and at least two opposing sides. This can include games played by other people if you have their replay. Games with human players on opposing sides appear under Human vs human. Games with humans on one side and AI opponents appear under Human vs AI."],
+            ["How to read efficiency", "Damage exchange is damage dealt divided by damage received. Damage per metal is damage dealt divided by all metal spent by that team, including spending on the economy and buildings. A dash marks a missing value or a ratio with a zero denominator."],
+            ["What BAR recorded", "Each row covers one in-game team slot. Players sharing a team slot share its totals. BAR periodically saves cumulative statistics, so the last sample may precede the end of the match. Some replays have a roster with no readable team statistics."]
+        ],
+        glossary: [
+            ["Side", "A group of allied team slots. Victory is recorded by side."],
+            ["Overflow", "Resources the engine recorded as excess."],
+            ["Sent and received", "Resources transferred between allies."]
+        ]
+    },
     experiments: {
         intro: "Tournaments & sweeps runs batches of headless games. A round-robin tournament compares installed profiles against one another. A parameter sweep tests several values for one number in a saved profile against an installed baseline opponent. Choose a map pool and game budget before starting. The results show which games actually ran, and a qualifying sweep candidate can become a new editable profile.",
         brief: [
