@@ -15,7 +15,9 @@ const commander = `SOpener@ GetOpenInfo() {
     }, {SO(RT::BUILDER)});
 }`;
 const openingPath = "script/misc/commander.as";
-const startOptions = {starting_metal: 650, starting_energy: 1700, starter_base: false, build_turret: true};
+const startOptions = {
+    starting_metal: 650, starting_energy: 1700, starter_base: false, build_turret: true, start_box: "nw_se"
+};
 const settings = {bar_root: "Fixture BAR", engine: "Fixture Engine"};
 const content = {
     games: ["Fixture BAR"],
@@ -893,15 +895,18 @@ test("sweep submits its own starting conditions and an optional schedule seed", 
     await mode.selectOption("sweep");
     const metal = page.getByRole("spinbutton", {name: "Starting metal", exact: true});
     assert.equal(await metal.inputValue(), "2000");
+    const startBoxes = page.getByRole("combobox", {name: "Start boxes", exact: true});
+    assert.equal(await startBoxes.inputValue(), "default");
     await metal.fill("650");
     await page.getByRole("spinbutton", {name: "Starting energy", exact: true}).fill("1700");
     await page.getByRole("checkbox", {name: "Starter base", exact: true}).uncheck();
+    await startBoxes.selectOption("nw_se");
     await page.getByRole("textbox", {name: "Candidate values (2–16)", exact: true}).fill("1, 2");
     await page.getByRole("combobox", {name: "Detected script parameter (optional)"}).selectOption("0");
     await page.getByRole("spinbutton", {name: "Schedule seed (optional)", exact: true}).fill("0");
     await page.getByRole("checkbox", {name: "Record replays", exact: true}).check();
     await page.getByRole("button", {name: "Start experiment", exact: true}).press("Enter");
-    await page.getByText(/650 metal.*1,700 energy/).waitFor();
+    await page.getByText(/650 metal.*1,700 energy.*Start boxes: NW \/ SE/).waitFor();
     const sent = requests.find(request => request.pathname === "/api/experiment/start")?.data;
     assert.equal(sent?.mode, "sweep");
     assert.equal(sent?.seed, 0);

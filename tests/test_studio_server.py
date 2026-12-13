@@ -1041,6 +1041,21 @@ class StudioServerTests(unittest.TestCase):
         invalid = {"tournament": {**draft, "games_per_faction_pair": True}}
         self.assertEqual(self._request("/api/preferences", method="POST", body=invalid)[0], 400)
 
+    def test_start_box_preferences_round_trip_and_validate(self):
+        start_options = {
+            "starting_metal": 2000, "starting_energy": 5000,
+            "starter_base": True, "build_turret": True, "start_box": "east_west",
+        }
+        draft = {
+            "game": "Game", "maps": ["Map"], "minutes": 12, "game_limit": 24, "seconds_limit": None,
+            "players": [], "start_options": start_options,
+        }
+        payload = {"tournament": draft}
+        self.assertEqual(self._request("/api/preferences", method="POST", body=payload)[0], 200)
+        self.assertEqual(self._request("/api/state")[1]["preferences"], payload)
+        invalid = {"tournament": {**draft, "start_options": {**start_options, "start_box": "invalid"}}}
+        self.assertEqual(self._request("/api/preferences", method="POST", body=invalid)[0], 400)
+
     def test_closing_one_tab_keeps_server_open_until_last_tab_closes(self):
         with (
             patch.object(self.server, "_schedule_client_expiry_locked"),

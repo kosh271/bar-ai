@@ -271,10 +271,12 @@ function experimentForm(content) {
     const row = element("div", "row");
     const saved = drafts.tournament;
     const defaults = {minutes: Math.min(state.match.minutes, 120), game_limit: 24,
-        start_options: QUICKSTART_DEFAULTS, seed: null};
+        start_options: DEFAULT_START_OPTIONS, seed: null};
     const setups = Object.fromEntries(["tournament", "sweep"].map(mode => [
         mode, {...defaults, seconds_limit: mode === "tournament" ? null : 1200,
-            ...drafts[mode], ...experimentGameDraft(content.games, drafts[mode], state.match.game)},
+            ...drafts[mode],
+            start_options: {...DEFAULT_START_OPTIONS, ...drafts[mode]?.start_options},
+            ...experimentGameDraft(content.games, drafts[mode], state.match.game)},
     ]));
     setups.tournament.limit_mode ??= saved ? "max_games" : "coverage";
     setups.tournament.win_rate_step ??= 5;

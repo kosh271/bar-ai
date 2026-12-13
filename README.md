@@ -95,8 +95,10 @@ Installed-content scan results are saved per BAR installation and engine and
 restored when Studio opens. They can be stale after changing the installation
 or updating games, maps or AIs; use **Refresh installed content** to rescan.
 
-Under **Starting conditions**, set the starting metal and energy and toggle
-**Starter base** and **Base Builder Turret** independently. **Apply Quickstart
+Under **Starting conditions**, set the starting metal and energy, toggle
+**Starter base** and **Base Builder Turret** independently, and choose a
+**Start boxes** layout (**Default**, **North / South**, **East / West**,
+**NW / SE**, **NE / SW**, **Random**, or **Full map**). **Apply Quickstart
 defaults** sets 2,000 metal and 5,000 energy and enables both options. BAR
 deducts up to 800 metal and 400 energy to fund the starter base. Test match and
 round-robin tournament drafts remember their own starting conditions. Parameter

@@ -186,6 +186,21 @@ class StudioMcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(start.call_args.kwargs["parallel_games"], 2)
         self.assertEqual(start.call_args.kwargs["start_options"], options)
 
+    async def test_tournament_forwards_start_box_option(self):
+        player = {"short_name": "BARb", "version": "0.1", "profile": "hard", "faction": "Armada", "ally": 0}
+        options = {
+            "starting_metal": 2000, "starting_energy": 5000,
+            "starter_base": True, "build_turret": True, "start_box": "nw_se",
+        }
+        with patch.object(self.server.match_service, "start_experiment", return_value={"id": "fixture-run"}) as start:
+            result = await self.call(
+                "start_experiment", game="BAR 1", maps=["Map A"], game_minutes=12, real_time_seconds=180,
+                game_limit=2, mode="tournament", players=[player, {**player, "ally": 1}],
+                start_options=options,
+            )
+        self.assertEqual(self.structured(result)["id"], "fixture-run")
+        self.assertEqual(start.call_args.kwargs["start_options"], options)
+
     async def test_tournament_can_start_with_all_faction_pairings(self):
         player = {"short_name": "BARb", "version": "0.1", "profile": "hard", "faction": "Armada", "ally": 0}
         experiment = {"id": "fixture-run", "limit_mode": "faction_pairings", "games_per_faction_pair": 3}

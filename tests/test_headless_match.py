@@ -145,6 +145,53 @@ class HeadlessMatchTests(unittest.TestCase):
             self.assertEqual(result["start_options"], options)
         self.assertEqual(popen.call_count, 2)
 
+    def test_start_box_configurations_emit_expected_start_pos_type_and_rects(self):
+        base = {"starting_metal": 2000, "starting_energy": 5000, "starter_base": True, "build_turret": True}
+
+        default_script = headless.build_script("Map", "Game", self.players, 5, start_options={**base, "start_box": "default"})
+        self.assertIn("StartPosType=0;", default_script)
+        self.assertNotIn("StartRectLeft=", default_script)
+
+        random_script = headless.build_script("Map", "Game", self.players, 5, start_options={**base, "start_box": "random"})
+        self.assertIn("StartPosType=1;", random_script)
+        self.assertNotIn("StartRectLeft=", random_script)
+
+        expected_boxes = {
+            "north_south": (
+                ("StartRectLeft=0;", "StartRectTop=0;", "StartRectRight=1;", "StartRectBottom=0.25;"),
+                ("StartRectLeft=0;", "StartRectTop=0.75;", "StartRectRight=1;", "StartRectBottom=1;"),
+            ),
+            "east_west": (
+                ("StartRectLeft=0.75;", "StartRectTop=0;", "StartRectRight=1;", "StartRectBottom=1;"),
+                ("StartRectLeft=0;", "StartRectTop=0;", "StartRectRight=0.25;", "StartRectBottom=1;"),
+            ),
+            "nw_se": (
+                ("StartRectLeft=0;", "StartRectTop=0;", "StartRectRight=0.35;", "StartRectBottom=0.35;"),
+                ("StartRectLeft=0.65;", "StartRectTop=0.65;", "StartRectRight=1;", "StartRectBottom=1;"),
+            ),
+            "ne_sw": (
+                ("StartRectLeft=0.65;", "StartRectTop=0;", "StartRectRight=1;", "StartRectBottom=0.35;"),
+                ("StartRectLeft=0;", "StartRectTop=0.65;", "StartRectRight=0.35;", "StartRectBottom=1;"),
+            ),
+            "full_map": (
+                ("StartRectLeft=0;", "StartRectTop=0;", "StartRectRight=1;", "StartRectBottom=1;"),
+                ("StartRectLeft=0;", "StartRectTop=0;", "StartRectRight=1;", "StartRectBottom=1;"),
+            ),
+        }
+        for mode, (ally0, ally1) in expected_boxes.items():
+            with self.subTest(start_box=mode):
+                script = headless.build_script("Map", "Game", self.players, 5, start_options={**base, "start_box": mode})
+                self.assertIn("StartPosType=2;", script)
+                section0 = script.split("[ALLYTEAM0]", 1)[1].split("[ALLYTEAM1]", 1)[0]
+                section1 = script.split("[ALLYTEAM1]", 1)[1].split("[MODOPTIONS]", 1)[0]
+                for line in ally0:
+                    self.assertIn(line, section0)
+                for line in ally1:
+                    self.assertIn(line, section1)
+
+        with self.assertRaises(MatchError):
+            headless.build_script("Map", "Game", self.players, 5, start_options={**base, "start_box": "diagonal"})
+
     def test_match_telemetry_associates_startup_and_explicit_team_events(self):
         log = r"""
 [t=00:00:08.800001][f=-000001] Skirmish AI <AI-1>: Load script: LuaRules\Configs\BARb\stable\script\hard\main.as

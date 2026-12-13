@@ -6,6 +6,17 @@ const S = window.StudioScripts;
 const QUICKSTART_DEFAULTS = Object.freeze({
     starting_metal: 2000, starting_energy: 5000, starter_base: true, build_turret: true
 });
+const START_BOX_OPTIONS = Object.freeze([
+    ["default", "Default", "Use the map's default start positions in fixed team order."],
+    ["north_south", "North / South", "Place Side 1 in the north edge box (top 25%) and Side 2 in the south edge box (bottom 25%)."],
+    ["east_west", "East / West", "Place Side 1 in the east edge box (right 25%) and Side 2 in the west edge box (left 25%)."],
+    ["nw_se", "NW / SE", "Place Side 1 in the northwest corner (35% × 35%) and Side 2 in the southeast corner."],
+    ["ne_sw", "NE / SW", "Place Side 1 in the northeast corner (35% × 35%) and Side 2 in the southwest corner."],
+    ["random", "Random", "Assign the map's default start positions in random order."],
+    ["full_map", "Full map", "Allow both sides to spawn anywhere on the map."],
+]);
+const START_BOX_LABELS = new Map(START_BOX_OPTIONS.map(([value, label]) => [value, label]));
+const DEFAULT_START_OPTIONS = Object.freeze({...QUICKSTART_DEFAULTS, start_box: "default"});
 const state = {
     projects: [], projectIssues: [], project: "", profile: "", files: [], page: "overview",
     layer: {}, factory: "", situation: "land", response: "", file: "",
@@ -16,7 +27,7 @@ const state = {
         content: null, cached: false, cacheKey: "", cacheError: "", game: "", map: "",
         first: "", second: "", faction1: "Armada", faction2: "Cortex",
         side1: [], side2: [], seriesGames: 1, swapSides: false, seriesMaps: [], factionPairs: [],
-        minutes: 120, skip: false, startOptions: QUICKSTART_DEFAULTS, snapshot: null, statusError: "", capacity: null,
+        minutes: 120, skip: false, startOptions: DEFAULT_START_OPTIONS, snapshot: null, statusError: "", capacity: null,
         history: [], historyOffset: 0, historyNext: null,
         historyFilters: {project: "", profile: "", map: "", checkpoint: ""}, historyError: ""
     }
@@ -268,7 +279,7 @@ async function refreshState(project, profile, {deferSelection = false} = {}) {
             })));
             Object.assign(state.match, {
                 game: match.game, map: match.map, minutes: match.minutes, skip: match.skip_smoke,
-                startOptions: match.start_options ?? QUICKSTART_DEFAULTS,
+                startOptions: match.start_options ? {...DEFAULT_START_OPTIONS, ...match.start_options} : DEFAULT_START_OPTIONS,
                 first: JSON.stringify(match.first), second: JSON.stringify(match.second),
                 faction1: match.faction1, faction2: match.faction2,
                 side1: teams?.[0] || [], side2: teams?.[1] || []
@@ -3292,6 +3303,7 @@ function gameParallelControl() {
 }
 
 function startingConditions(options, changed) {
+    options = {...DEFAULT_START_OPTIONS, ...options};
     const fields = element("fieldset", "match-start-options");
     const startFields = element("div", "row");
     const resourceInputs = new Map();
@@ -3325,11 +3337,20 @@ function startingConditions(options, changed) {
         startFields.append(label);
         toggleInputs.set(key, input);
     }
+    const startBoxField = dropdown(
+        "Start boxes",
+        START_BOX_OPTIONS.map(([value, label]) => [value, label]),
+        options.start_box || "default",
+        value => updateStartOption("start_box", value),
+        START_BOX_OPTIONS.map(([, label, text]) => [label, text])
+    );
+    const startBoxSelect = startBoxField.querySelector("select");
+    startFields.append(startBoxField);
     fields.append(element("legend", "", "Starting conditions"), startFields,
         button("Apply Quickstart defaults", () => {
             for (const [key, input] of resourceInputs) input.value = QUICKSTART_DEFAULTS[key];
             for (const [key, input] of toggleInputs) input.checked = QUICKSTART_DEFAULTS[key];
-            options = QUICKSTART_DEFAULTS;
+            options = {...options, ...QUICKSTART_DEFAULTS};
             changed(options);
         }),
         element("p", "muted", "With Starter base on, BAR deducts up to 800 metal and 400 energy from these amounts."));
@@ -3337,24 +3358,29 @@ function startingConditions(options, changed) {
     return {
         fields,
         reset(next) {
-            options = next;
+            options = {...DEFAULT_START_OPTIONS, ...next};
             for (const [key, input] of resourceInputs) input.value = options[key];
             for (const [key, input] of toggleInputs) input.checked = options[key];
+            startBoxSelect.value = options.start_box || "default";
         },
         read() {
             if (![...resourceInputs.values()].every(input => input.reportValidity())) return null;
-            return Object.fromEntries(inputs.map(([key, input]) => [
+            const values = Object.fromEntries(inputs.map(([key, input]) => [
                 key, input.type === "checkbox" ? input.checked : input.valueAsNumber
             ]));
+            values.start_box = startBoxSelect.value || "default";
+            return values;
         }
     };
 }
 
 function startingConditionsText(options) {
     if (!options) return "";
-    const {starting_metal, starting_energy, starter_base, build_turret} = options;
+    const {starting_metal, starting_energy, starter_base, build_turret, start_box} = options;
+    const boxLabel = START_BOX_LABELS.get(start_box || "default") || start_box || "Default";
     return `${starting_metal.toLocaleString()} metal · ${starting_energy.toLocaleString()} energy · ` +
-        `Starter base ${starter_base ? "on" : "off"} · Base Builder Turret ${build_turret ? "on" : "off"}`;
+        `Starter base ${starter_base ? "on" : "off"} · Base Builder Turret ${build_turret ? "on" : "off"} · ` +
+        `Start boxes: ${boxLabel}`;
 }
 
 function matchView(target) {

@@ -205,6 +205,9 @@ def create_server(studio: StudioClient):
         starting_energy: int = Field(ge=0, le=10_000)
         starter_base: bool
         build_turret: bool
+        start_box: Literal[
+            "default", "north_south", "east_west", "nw_se", "ne_sw", "random", "full_map"
+        ] | None = None
 
     mcp = FastMCP(
         "BAR AI Studio",
@@ -459,7 +462,8 @@ def create_server(studio: StudioClient):
             **studio.installation(), "game": game, "map_name": map_name,
             "players": [player.model_dump() for player in players],
             "minutes": game_minutes, "skip_smoke": False, "record_demo": record_demo,
-            "parallel_games": parallel_games, "start_options": start_options.model_dump() if start_options else None,
+            "parallel_games": parallel_games,
+            "start_options": start_options.model_dump(exclude_none=True) if start_options else None,
             "series": series.model_dump(exclude_none=True) if series else None,
         }))
 
@@ -490,7 +494,8 @@ def create_server(studio: StudioClient):
             "players": [player.model_dump() for player in players],
             "minutes": game_minutes, "game_limit": game_limit, "seconds_limit": real_time_seconds,
             "mode": mode, "sweep": sweep.model_dump(exclude_none=True) if sweep else None, "seed": seed,
-            "parallel_games": parallel_games, "start_options": start_options.model_dump() if start_options else None,
+            "parallel_games": parallel_games,
+            "start_options": start_options.model_dump(exclude_none=True) if start_options else None,
             "record_demo": record_demo,
             "limit_mode": limit_mode, "win_rate_step": win_rate_step, "games_per_faction_pair": games_per_faction_pair,
         }))
