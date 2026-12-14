@@ -42,6 +42,7 @@ Call `list_projects` to confirm the connection. If the tools appear but calls re
 | Find installed game names, map names, and AI identities | `get_installed_content`, `scan_installed_content` |
 | Look up a unit by name or ID | `build_unit_catalog`, `find_units` |
 | Submit a test match, track queued games, or read match logs | `start_test_match`, `get_run_status`, `list_queue_games`, `list_matches`, `read_match_log` |
+| Analyze multiple `.sdfz` replays and Studio matches | `list_replays`, `summarize_replays`, `compare_replay_cohorts`, `analyze_match_timeline`, `search_match_logs` |
 | Run a round-robin tournament or numeric parameter sweep | `start_experiment`, `preview_sweep_literal`, `get_run_status`, `list_experiments`, `get_experiment` |
 | Create a profile from a qualifying sweep candidate | `promote_sweep_candidate` |
 | Control an active run | `set_parallel_games`, `set_experiment_paused`, `cancel_match_game`, `cancel_run` |
@@ -77,3 +78,38 @@ For `start_experiment`, `game_minutes` is simulated time per game and `real_time
 For a parameter sweep, specify the workspace project and profile as the first player using the project key as `short_name`. Use an installed AI as the second player. A sweep builds its candidates from the saved workspace profile. Pass a one-based line and Unicode character column and the revision from `read_profile_file` to `preview_sweep_literal` to verify the number's starting column and length. Include the revision in the sweep parameters to guard against concurrent source edits.
 
 Use `promote_sweep_candidate` with the experiment ID, candidate ID, and new profile name. The sweep must be completed and the candidate must earn a majority from at least two clean mirrored pairs. Promotion creates a workspace profile. Use `install_project` to deploy it for ordinary matches.
+
+### Analyze replays and matches
+
+Use these read-only tools to analyze both played BAR `.sdfz` demos (`<bar_root>/data/demos/`) and Studio headless match runs (`data/studio-matches/`):
+
+- `list_replays`: Unified filterable listing across `.sdfz` demos (`source="replays"`), Studio headless matches (`source="matches"`), or both (`source="both"`), including AI-vs-AI demos.
+- `summarize_replays`: Aggregates up to 200 matches/replays into win rates by map, faction, and side, checkpoint economy/damage curves (`checkpoint_curves`), win-vs-loss divergence (`wins_vs_losses` when `focus` is set), and outlier lists (`fastest_decided`, `fastest_focus_losses`, `eco_upsets`, `high_excess`, `script_error_runs`). Accepts `experiment_id` to summarize an entire tournament or sweep.
+- `compare_replay_cohorts`: Runs `summarize_replays` on two filter objects (`cohort_a` and `cohort_b`, each with a `label`) and returns `deltas_b_minus_a`.
+- `analyze_match_timeline`: Downsamples a single match (`run_id`) or demo (`replay_file`) into interval buckets with rates (`metal_per_s`, `damage_per_s`), ratios (`metal_excess_pct`, `damage_efficiency`, `unit_kd`), automatic `turning_points` (`metal_lead_change`, `damage_lead_change`, `eco_stall`, `excess_spike`, `combat_spike`), and noise-filtered `diagnostics`.
+- `search_match_logs`: Searches and deduplicates `infolog.txt` lines across up to 50 Studio matches using built-in presets (`ai_errors`, `ai_events`, `tactical`, `engine_errors`, `gameover`) or a regex `pattern`.
+
+### Standalone Replay Analysis MCP & CLI (without Studio running)
+
+If you only need read-only replay and match analysis without launching BAR AI Studio, configure the standalone `app/replay_mcp.py` server in your MCP client (global `~/.gemini/config/mcp_config.json` or a workspace plugin `.agents/plugins/<name>/mcp_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "bar-replay-analysis": {
+      "command": "python",
+      "args": ["-m", "app.replay_mcp"]
+    }
+  }
+}
+```
+
+Pass `--repo <path>` or `--bar-root <path>` if your client does not start in the repository root or uses a non-default BAR directory.
+
+All five operations are also available without installing `mcp` via the stdlib CLI:
+
+```powershell
+python -m app.replay_analysis summarize --source both --focus mk2_config --format markdown
+python -m app.replay_analysis timeline --run-id match-20k8z_85 --interval 60 --format markdown
+python -m app.replay_analysis search-logs --preset ai_errors --max-runs 30 --format markdown
+```

@@ -115,6 +115,10 @@ class StudioClient:
             if query:
                 path += "?" + urlencode(query)
             if payload is None:
+                if path.startswith("/api/analysis/"):
+                    connection.timeout = 60
+                    if connection.sock is not None:
+                        connection.sock.settimeout(60)
                 connection.request("GET", path, headers=headers)
             else:
                 # Starting work and writing profiles can include disk-heavy synchronous preparation.
@@ -126,7 +130,7 @@ class StudioClient:
                     body = json.dumps(payload, ensure_ascii=True, allow_nan=False)
                 except ValueError as error:
                     raise StudioError("Studio tool arguments must contain valid JSON values.") from error
-                mutation_sent = path != "/api/match/cache"
+                mutation_sent = path != "/api/match/cache" and not path.startswith("/api/analysis/")
                 connection.request("POST", path, body=body, headers=headers)
             with connection.getresponse() as response:
                 try:
@@ -209,6 +213,25 @@ def create_server(studio: StudioClient):
             "default", "north_south", "east_west", "nw_se", "ne_sw", "random", "full_map"
         ] | None = None
 
+    class CohortSpec(BaseModel):
+        model_config = ConfigDict(extra="forbid", strict=True)
+
+        label: str
+        source: Literal["replays", "matches", "both"] = "both"
+        experiment_id: str | None = None
+        run_ids: list[str] | None = None
+        replay_files: list[str] | None = None
+        project: str | None = None
+        profile: str | None = None
+        map_name: str | None = None
+        query: str = ""
+        mode: Literal["", "pvp", "vs-ai", "ai-vs-ai"] = ""
+        faction: str | None = None
+        focus: str | None = None
+        min_seconds: float | None = None
+        max_seconds: float | None = None
+        limit: int = Field(default=100, ge=1, le=200)
+
     mcp = FastMCP(
         "BAR AI Studio",
         log_level="WARNING",
@@ -216,7 +239,9 @@ def create_server(studio: StudioClient):
             "Work with local BAR AI projects and headless game simulations. Use list_projects "
             "for workspace profile keys and get_installed_content for match AI identities, "
             "installed game names, and map names. Poll get_run_status after starting a scan, "
-            "match, or experiment."
+            "match, or experiment. Use summarize_replays, compare_replay_cohorts, search_match_logs, "
+            "list_replays, and analyze_match_timeline to analyze multiple BAR .sdfz replays and "
+            "Studio matches efficiently."
         ),
     )
     read_only = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
@@ -522,6 +547,129 @@ def create_server(studio: StudioClient):
     def set_experiment_paused(experiment_id: str, paused: bool) -> dict[str, Any]:
         """Request that the specified active experiment pause after in-flight games or resume."""
         return _status(studio.request("/api/experiment/pause", {"id": experiment_id, "paused": paused}))
+
+    @register_tool(annotations=read_only)
+    def list_replays(
+        source: Literal["replays", "matches", "both"] = "both",
+        query: str = "",
+        mode: Literal["", "pvp", "vs-ai", "ai-vs-ai"] = "",
+        map_name: str = "",
+        project: str | None = None,
+        profile: str | None = None,
+        has_demo_only: bool = False,
+        offset: int = 0,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """List local BAR .sdfz replays and/or Studio headless matches with unified filtering."""
+        if offset < 0 or not 1 <= limit <= 100:
+            raise StudioError("Use a nonnegative offset and a limit from 1 to 100.")
+        params: dict[str, str | int] = {
+            "source": source, "offset": offset, "limit": limit, "has_demo_only": int(has_demo_only),
+        }
+        if query:
+            params["query"] = query
+        if mode:
+            params["mode"] = mode
+        if map_name:
+            params["map"] = map_name
+        if project:
+            params["project"] = project
+        if profile:
+            params["profile"] = profile
+        return studio.request("/api/analysis/replays", **params)
+
+    @register_tool(annotations=read_only)
+    def analyze_match_timeline(
+        run_id: str | None = None,
+        replay_file: str | None = None,
+        interval_seconds: int = 60,
+        include_diagnostics: bool = True,
+    ) -> dict[str, Any]:
+        """Extract downsampled eco/combat timeline, ratios, and turning points for one match or .sdfz replay."""
+        params: dict[str, str | int] = {
+            "interval_seconds": interval_seconds,
+            "include_diagnostics": int(include_diagnostics),
+        }
+        if run_id is not None:
+            params["run_id"] = run_id
+        if replay_file is not None:
+            params["file"] = replay_file
+        return studio.request("/api/analysis/timeline", **params)
+
+    @register_tool(annotations=read_only)
+    def summarize_replays(
+        source: Literal["replays", "matches", "both"] = "both",
+        experiment_id: str | None = None,
+        run_ids: list[str] | None = None,
+        replay_files: list[str] | None = None,
+        project: str | None = None,
+        profile: str | None = None,
+        map_name: str | None = None,
+        query: str = "",
+        mode: Literal["", "pvp", "vs-ai", "ai-vs-ai"] = "",
+        faction: str | None = None,
+        focus: str | None = None,
+        min_seconds: float | None = None,
+        max_seconds: float | None = None,
+        checkpoints: list[int] | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Summarize up to 200 replays/matches into win rates, checkpoint eco/damage curves, win/loss splits, and outliers."""
+        payload: dict[str, Any] = {
+            "source": source, "query": query, "mode": mode, "limit": limit,
+        }
+        for key, value in (
+            ("experiment_id", experiment_id), ("run_ids", run_ids), ("replay_files", replay_files),
+            ("project", project), ("profile", profile), ("map_name", map_name), ("faction", faction),
+            ("focus", focus), ("min_seconds", min_seconds), ("max_seconds", max_seconds),
+            ("checkpoints", checkpoints),
+        ):
+            if value is not None:
+                payload[key] = value
+        return studio.request("/api/analysis/summarize", payload)
+
+    @register_tool(annotations=read_only)
+    def compare_replay_cohorts(
+        cohort_a: CohortSpec,
+        cohort_b: CohortSpec,
+        checkpoints: list[int] | None = None,
+    ) -> dict[str, Any]:
+        """Compare two replay/match cohorts side-by-side (win rates, checkpoint curves, and B-minus-A deltas)."""
+        payload: dict[str, Any] = {
+            "cohort_a": cohort_a.model_dump(exclude_none=True),
+            "cohort_b": cohort_b.model_dump(exclude_none=True),
+        }
+        if checkpoints is not None:
+            payload["checkpoints"] = checkpoints
+        return studio.request("/api/analysis/compare", payload)
+
+    @register_tool(annotations=read_only)
+    def search_match_logs(
+        run_ids: list[str] | None = None,
+        experiment_id: str | None = None,
+        project: str | None = None,
+        profile: str | None = None,
+        map_name: str | None = None,
+        pattern: str | None = None,
+        preset: Literal["ai_errors", "ai_events", "tactical", "engine_errors", "gameover"] | None = None,
+        ignore_case: bool = True,
+        context_lines: int = 0,
+        max_runs: int = 50,
+        max_matches_per_run: int = 20,
+        dedupe: bool = True,
+    ) -> dict[str, Any]:
+        """Search and deduplicate lines across up to 50 Studio infolog.txt files using presets or regex."""
+        payload: dict[str, Any] = {
+            "ignore_case": ignore_case, "context_lines": context_lines,
+            "max_runs": max_runs, "max_matches_per_run": max_matches_per_run, "dedupe": dedupe,
+        }
+        for key, value in (
+            ("run_ids", run_ids), ("experiment_id", experiment_id), ("project", project),
+            ("profile", profile), ("map_name", map_name), ("pattern", pattern), ("preset", preset),
+        ):
+            if value is not None:
+                payload[key] = value
+        return studio.request("/api/analysis/search-logs", payload)
 
     return mcp
 

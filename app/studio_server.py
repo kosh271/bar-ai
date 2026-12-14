@@ -24,7 +24,7 @@ from typing import Any, Callable
 
 from . import (
     cpp_workspace, discovery, game_sources, installation, native_build, native_runtime, profile_exchange, profile_text,
-    project_archive, project_history, projects, unit_icons,
+    project_archive, project_history, projects, replay_analysis, unit_icons,
 )
 from .headless import MatchError
 from .settings import (Settings, SettingsError, load_settings, load_studio_preferences, save_settings,
@@ -292,10 +292,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     return self._handle_error(error)
             if parsed.path in {"/api/replays", "/api/replays/details"}:
                 try:
-                    configured = load_settings(self.server.settings_path)
-                    root = Path(configured.bar_root).expanduser() if configured else discovery.default_root()
-                    if not configured and root is not None and not (root / "data").is_dir():
-                        root = None
+                    root = self._bar_root()
                     if parsed.path == "/api/replays/details":
                         fields = self._query_fields(parsed.query, "file")
                         return self._json(200, {"game": self.server.replay_history.details(root, fields["file"])})
@@ -311,6 +308,57 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         filters[field] = value[0]
                     offset, limit = self._page_values(query)
                     return self._json(200, self.server.replay_history.page(root, offset=offset, limit=limit, **filters))
+                except Exception as error:
+                    return self._handle_error(error)
+            if parsed.path == "/api/analysis/replays":
+                try:
+                    query = (
+                        urllib.parse.parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+                        if parsed.query else {}
+                    )
+                    allowed = {"source", "query", "mode", "map", "project", "profile", "has_demo_only", "offset", "limit"}
+                    if not set(query) <= allowed or any(len(values) != 1 for values in query.values()):
+                        raise ValueError("Unsupported or duplicate replay analysis filter parameter.")
+                    page_query = {k: query.pop(k) for k in ("offset", "limit") if k in query}
+                    offset, limit = self._page_values(page_query)
+                    has_demo_raw = query.get("has_demo_only", ["0"])[0]
+                    if has_demo_raw not in {"0", "1", "false", "true"}:
+                        raise ValueError("has_demo_only must be boolean.")
+                    return self._json(200, replay_analysis.list_replays(
+                        self.server.match_service.root,
+                        self._bar_root(),
+                        source=query.get("source", ["both"])[0],
+                        offset=offset,
+                        limit=limit,
+                        query=query.get("query", [""])[0],
+                        mode=query.get("mode", [""])[0],
+                        map_name=query.get("map", [""])[0],
+                        project=query["project"][0] or None if "project" in query else None,
+                        profile=query["profile"][0] or None if "profile" in query else None,
+                        has_demo_only=has_demo_raw in {"1", "true"},
+                    ))
+                except Exception as error:
+                    return self._handle_error(error)
+            if parsed.path == "/api/analysis/timeline":
+                try:
+                    query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+                    allowed = {"run_id", "file", "interval_seconds", "include_diagnostics"}
+                    if not set(query) <= allowed or any(len(values) != 1 for values in query.values()):
+                        raise ValueError("Unsupported or duplicate timeline query parameter.")
+                    interval_raw = query.get("interval_seconds", ["60"])[0]
+                    if not re.fullmatch(r"[0-9]{1,4}", interval_raw):
+                        raise ValueError("interval_seconds must be an integer.")
+                    diag_raw = query.get("include_diagnostics", ["1"])[0]
+                    if diag_raw not in {"0", "1", "false", "true"}:
+                        raise ValueError("include_diagnostics must be boolean.")
+                    return self._json(200, replay_analysis.analyze_timeline(
+                        self.server.match_service.root,
+                        self._bar_root(),
+                        run_id=query["run_id"][0] if "run_id" in query else None,
+                        replay_file=query["file"][0] if "file" in query else None,
+                        interval_seconds=int(interval_raw),
+                        include_diagnostics=diag_raw in {"1", "true"},
+                    ))
                 except Exception as error:
                     return self._handle_error(error)
             if parsed.path == "/api/match/history":
@@ -501,6 +549,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             "/api/experiment/literal",
             "/api/experiment/start", "/api/experiment/pause", "/api/experiment/promote", "/api/storage",
             "/api/experiment/delete",
+            "/api/analysis/summarize", "/api/analysis/compare", "/api/analysis/search-logs",
         }:
             return self._error(404, "Unknown API endpoint.")
         try:
@@ -738,6 +787,35 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         self._string(payload["id"], "id"),
                     ))
                 raise ValueError("Choose one saved experiment ID or request deletion of all experiment results.")
+            if parsed.path == "/api/analysis/summarize":
+                allowed = {
+                    "source", "experiment_id", "run_ids", "replay_files", "project", "profile",
+                    "map_name", "query", "mode", "faction", "focus", "min_seconds", "max_seconds",
+                    "checkpoints", "limit",
+                }
+                if not set(payload) <= allowed:
+                    raise ValueError("Unsupported summarize parameter.")
+                return self._json(200, replay_analysis.summarize_replays(
+                    self.server.match_service.root, self._bar_root(), **payload,
+                ))
+            if parsed.path == "/api/analysis/compare":
+                self._require_fields(payload, ("cohort_a", "cohort_b"))
+                if not set(payload) <= {"cohort_a", "cohort_b", "checkpoints"}:
+                    raise ValueError("Unsupported compare parameter.")
+                return self._json(200, replay_analysis.compare_cohorts(
+                    self.server.match_service.root, self._bar_root(), **payload,
+                ))
+            if parsed.path == "/api/analysis/search-logs":
+                allowed = {
+                    "run_ids", "experiment_id", "project", "profile", "map_name",
+                    "pattern", "preset", "ignore_case", "context_lines",
+                    "max_runs", "max_matches_per_run", "dedupe",
+                }
+                if not set(payload) <= allowed:
+                    raise ValueError("Unsupported search-logs parameter.")
+                return self._json(200, replay_analysis.search_match_logs(
+                    self.server.match_service.root, **payload,
+                ))
             if parsed.path == "/api/match/cancel":
                 expected = self._string(payload["id"], "id") if "id" in payload else None
                 return self._json(200, self.server.match_service.cancel(expected))
@@ -900,6 +978,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             "bar_root": configured.bar_root,
             "engine": configured.engine,
         }
+
+    def _bar_root(self) -> Path | None:
+        configured = load_settings(self.server.settings_path)
+        root = Path(configured.bar_root).expanduser() if configured else discovery.default_root()
+        if not configured and root is not None and not (root / "data").is_dir():
+            root = None
+        return root
 
     def _preferences_path(self) -> Path:
         return self.server.settings_path.with_name("studio-preferences.json")

@@ -9,8 +9,8 @@ end
 
 local fields = {
     "damageDealt", "damageReceived", "metalProduced", "energyProduced",
-    "metalUsed", "energyUsed", "metalReceived", "energyReceived",
-    "unitsProduced", "unitsKilled", "unitsDied",
+    "metalUsed", "energyUsed", "metalExcess", "energyExcess",
+    "metalReceived", "energyReceived", "unitsProduced", "unitsKilled", "unitsDied",
 }
 
 local gameOver = false

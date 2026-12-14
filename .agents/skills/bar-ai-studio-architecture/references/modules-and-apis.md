@@ -26,7 +26,8 @@
   - `app/studio_experiments.py` — Schedules mirrored pairs, faction pairings (up to 12,000 games), win-rate resolution budgets, standings, matchup matrices, provenance, and telemetry summaries.
   - `app/studio_sweeps.py` — Previews and patches numeric literals by line/column with SHA-256 guards, materializes isolated sweep variants, and promotes qualifying winners (`>= 2` clean mirrored pairs, `> 50%` paired score).
   - `app/system_capacity.py` — Computes default parallel games from host RAM (6 GB/game) and CPU (5%/game) targeting 75% utilization.
-  - `app/studio_replays.py` — Parses local BAR demo replays (`.sdfz`) with human players for setup and team stats.
+  - `app/studio_replays.py` — Parses local BAR demo replays (`.sdfz`) for setup, team stats, and full time-series data.
+  - `app/replay_analysis.py` — Unified stdlib replay & match analysis engine and CLI (`list`, `timeline`, `summarize`, `compare`, `search-logs`) across `.sdfz` demos and Studio runs.
 - **Native C++ & DLL Builds:**
   - `app/cpp_workspace.py` — Manages per-profile editable `cpp/` trees copied from `app/templates/barbarian-cpp.zip`.
   - `app/native_runtime.py` — Validates PE/Windows x64 DLLs, manages project-wide `runtime/` and legacy per-profile runtime attachments/overrides.
@@ -34,6 +35,7 @@
   - `app/studio_runtime.py` — Coordinates background native DLL build jobs, logs, cancellation, and status reporting.
 - **MCP & Legacy UI:**
   - `app/studio_mcp.py` — Stdio MCP server wrapping a running Studio HTTP instance.
+  - `app/replay_mcp.py` — Standalone offline read-only MCP server for replay and match analysis.
   - `app/legacy_gui.py`, `app/project_editor.py`, `app/match_editor.py`, `app/control_help.py` — Retained Tkinter desktop editor.
 
 ## HTTP API Surface (`app/studio_server.py`)
@@ -47,6 +49,7 @@
 - **Matches & Logs:** `/api/match/cache`, `/api/match/scan`, `/api/match/start`, `/api/match/status`, `/api/match/cancel`, `/api/match/cancel-game`, `/api/match/parallel`, `/api/match/history`, `/api/match/logs`, `/api/match/replay/copy`
 - **Experiments & Storage:** `/api/experiment/literal`, `/api/experiment/start`, `/api/experiment/pause`, `/api/experiment/history`, `/api/experiment/promote`, `/api/experiment/delete`, `/api/storage`
 - **Played-Game Replays:** `/api/replays`, `/api/replays/details`
+- **Replay & Match Analysis:** `/api/analysis/replays`, `/api/analysis/timeline`, `/api/analysis/summarize`, `/api/analysis/compare`, `/api/analysis/search-logs`
 
 ## Frontend Scripts (`web/studio/`)
 
@@ -71,3 +74,4 @@
 - **Content & Units:** `get_installed_content`, `scan_installed_content`, `build_unit_catalog`, `find_units`
 - **Matches & Logs:** `start_test_match`, `get_run_status`, `list_queue_games`, `list_matches`, `read_match_log`, `cancel_match_game`, `cancel_run`, `set_parallel_games`
 - **Experiments & Sweeps:** `start_experiment`, `list_experiments`, `get_experiment`, `preview_sweep_literal`, `promote_sweep_candidate`, `set_experiment_paused`
+- **Replay & Match Analysis:** `list_replays`, `analyze_match_timeline`, `summarize_replays`, `compare_replay_cohorts`, `search_match_logs`

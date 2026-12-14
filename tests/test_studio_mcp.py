@@ -339,3 +339,29 @@ class StudioMcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(marker.exists())
         status = self.structured(await self.call("get_project_install_status", project="ExampleAI"))
         self.assertEqual(status["status"], "up_to_date")
+
+    async def test_replay_analysis_tools_summarize_compare_timeline_and_search_logs(self):
+        matches = self.server.match_service.local_data / "matches"
+        run = matches / "match-mcp-analysis"
+        run.mkdir(parents=True)
+        (run / "result.json").write_text(json.dumps({
+            "map": "Map A", "outcome": "side1", "winning_sides": [0],
+            "players": [{"short_name": "ExampleAI", "version": "1", "profile": "hard", "faction": "Armada", "ally": 0}],
+            "telemetry": {"end_frame": 3600, "teams": [{"team": 0, "side": 1, "ai": "ExampleAI", "stats": {"metal_produced": 1000}}]},
+        }), encoding="utf-8")
+        (run / "infolog.txt").write_text("[f=0001800] Team 0 stats: metalProduced=500, energyProduced=5000\n", encoding="utf-8")
+
+        listed = self.structured(await self.call("list_replays", source="matches"))
+        self.assertEqual(listed["total"], 1)
+        tl = self.structured(await self.call("analyze_match_timeline", run_id="match-mcp-analysis"))
+        self.assertEqual(tl["match"]["id"], "match-mcp-analysis")
+        summary = self.structured(await self.call("summarize_replays", source="matches", focus="hard"))
+        self.assertEqual(summary["counts"]["analyzed"], 1)
+        compared = self.structured(await self.call(
+            "compare_replay_cohorts",
+            cohort_a={"label": "a", "source": "matches"},
+            cohort_b={"label": "b", "source": "matches"},
+        ))
+        self.assertEqual(compared["deltas_b_minus_a"]["win_rate_delta"], 0.0)
+        searched = self.structured(await self.call("search_match_logs", preset="gameover"))
+        self.assertEqual(searched["runs_with_hits"], 1)
