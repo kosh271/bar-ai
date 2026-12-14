@@ -124,7 +124,7 @@ class InstallationTests(unittest.TestCase):
         return SimpleNamespace(engine=engine or self.engine, dll=dll, dll_sha256=digest, from_cpp=False,
                                source_sha256=details["source_sha256"], summary=lambda: details)
 
-    def test_native_and_stock_profiles_deploy_side_by_side_and_remove_one_version(self):
+    def test_native_project_deploys_all_profiles_and_removes_one_version(self):
         clone_profile(self.project, "Custom", "hard")
         clone_profile(self.project, "Same DLL", "hard")
         runtime = self.native_runtime(b"custom DLL")
@@ -133,96 +133,74 @@ class InstallationTests(unittest.TestCase):
         unmanaged = self.target.parent / "stable"
         unmanaged.mkdir(parents=True)
         (unmanaged / "notes").write_text("keep")
-        with patch("app.native_runtime.profile_attachment", side_effect=lambda profile:
-                   (None, True) if profile.name == "hard" else (runtime, False)):
+        with patch("app.native_runtime.attached", return_value=runtime):
             result = install(self.project, self.data, self.engine, lambda _message: True)
-            self.assertEqual(result.path, self.target)
-            self.assertEqual({item["version"] for item in result.entries}, {"1", version})
+            self.assertEqual(result.path, custom)
+            self.assertEqual({item["version"] for item in result.entries}, {version})
             self.assertEqual((custom / "SkirmishAI.dll").read_bytes(), b"custom DLL")
-            self.assertEqual((self.target / "SkirmishAI.dll").read_bytes(), b"stock DLL")
-            self.assertFalse((custom / "script" / "hard").exists())
-            self.assertFalse((self.target / "script" / "custom").exists())
+            self.assertFalse(self.target.exists())
+            self.assertTrue((custom / "script" / "hard" / "main.as").is_file())
+            self.assertTrue((custom / "script" / "custom" / "main.as").is_file())
             self.assertIn("value = '" + version + "'", (custom / "AIInfo.lua").read_text())
             manifest = json.loads((custom / ".bar-ai-editor.json").read_text())
-            self.assertEqual(set(manifest["native"]), {"custom", "same-dll"})
+            self.assertEqual(set(manifest["native"]), {"hard", "custom", "same-dll"})
             self.assertEqual(inspect_status(self.project, self.data, self.engine)["status"], "up_to_date")
             self.assertFalse(install(self.project, self.data, self.engine, lambda _: False).changed)
             rows, issues = list_managed(self.data, (self.engine,))
             self.assertEqual(issues, [])
-            self.assertEqual({row["version"] for row in rows}, {"1", version})
+            self.assertEqual({row["version"] for row in rows}, {version})
             remove_installed(self.project.name, self.data, self.engine, lambda _: False, version=version)
             self.assertFalse(custom.exists())
-            self.assertTrue(self.target.exists())
             self.assertEqual((unmanaged / "notes").read_text(), "keep")
 
     def test_failed_native_runtime_update_rolls_back_all_versions_and_the_shared_lobby(self):
         clone_profile(self.project, "Custom", "hard")
-        runtime = self.native_runtime(b"first native DLL")
-        with patch("app.native_runtime.profile_attachment", side_effect=lambda profile:
-                   (None, True) if profile.name == "hard" else (runtime, False)):
+        first = self.native_runtime(b"first native DLL")
+        with patch("app.native_runtime.attached", return_value=first):
             result = install(self.project, self.data, self.engine, lambda _: True)
-            old_version = next(entry["version"] for entry in result.entries if entry["version"] != "1")
+            old_version = result.entries[0]["version"]
             previous_lobby = self.lobby.read_bytes()
-            (self.project / "profiles" / "hard" / "script" / "main.as").write_text("new")
-            runtime = self.native_runtime(b"second native DLL")
-            new_version = "1-" + runtime.dll_sha256[:16]
+        (self.project / "profiles" / "hard" / "script" / "main.as").write_text("new")
+        second = self.native_runtime(b"second native DLL")
+        new_version = "1-" + second.dll_sha256[:16]
+        with patch("app.native_runtime.attached", return_value=second):
             with patch("app.installation._write_lobby", side_effect=OSError("locked")):
                 with self.assertRaisesRegex(OSError, "locked"):
                     install(self.project, self.data, self.engine, lambda _: True)
-            self.assertFalse((self.target.parent / new_version).exists())
-            self.assertEqual((self.target.parent / old_version / "SkirmishAI.dll").read_bytes(), b"first native DLL")
-            self.assertEqual((self.target / "script" / "hard" / "main.as").read_text(), "main")
-            self.assertEqual(self.lobby.read_bytes(), previous_lobby)
+        self.assertFalse((self.target.parent / new_version).exists())
+        self.assertEqual((self.target.parent / old_version / "SkirmishAI.dll").read_bytes(), b"first native DLL")
+        self.assertEqual((self.target.parent / old_version / "script" / "hard" / "main.as").read_text(), "main")
+        self.assertEqual(self.lobby.read_bytes(), previous_lobby)
 
     def test_source_only_and_incompatible_profiles_never_get_a_stock_dll(self):
+        clone_profile(self.project, "Second", "hard")
         pending = self.native_runtime(None)
-        with patch("app.native_runtime.profile_attachment", return_value=(pending, False)):
+        with patch("app.native_runtime.attached", return_value=pending):
             status = inspect_status(self.project, self.data, self.engine)
             self.assertEqual(status["status"], "build_required")
-            self.assertEqual(status["pending_profiles"][0]["key"], "hard")
+            self.assertEqual({item["key"] for item in status["pending_profiles"]}, {"hard", "second"})
             with self.assertRaisesRegex(InstallationError, "Build"):
                 install(self.project, self.data, self.engine, lambda _: True)
         incompatible = self.native_runtime(b"custom DLL", "some-other-engine")
-        with patch("app.native_runtime.profile_attachment", return_value=(incompatible, False)):
+        with patch("app.native_runtime.attached", return_value=incompatible):
             self.assertEqual(inspect_status(self.project, self.data, self.engine)["status"], "incompatible_engine")
             with self.assertRaisesRegex(InstallationError, "some-other-engine"):
                 install(self.project, self.data, self.engine, lambda _: True)
         self.assertFalse(self.target.exists())
 
-    def test_ready_stock_profile_installs_alongside_a_source_only_profile(self):
-        clone_profile(self.project, "Source Only", "hard")
-        runtime = self.native_runtime(None)
-        unmanaged = self.target.parent / "stable"
-        unmanaged.mkdir(parents=True)
-        with patch("app.native_runtime.profile_attachment", side_effect=lambda profile:
-                   (None, True) if profile.name == "hard" else (runtime, False)):
-            result = install(self.project, self.data, self.engine, lambda _: True)
-            self.assertEqual(result.entries[0]["profiles"], [{"key": "hard", "name": "Hard"}])
-            self.assertFalse((self.target / "script" / "source-only").exists())
-            status = inspect_status(self.project, self.data, self.engine)
-            self.assertEqual(status["pending_profiles"][0]["key"], "source-only")
-            self.assertEqual(status["pending_profiles"][0]["status"], "build_required")
-            self.assertTrue(unmanaged.is_dir())
-
-    def test_reads_the_inherited_runtime_once_per_deployment_plan(self):
+    def test_reads_the_project_runtime_once_per_deployment_plan(self):
         from app import native_runtime
 
         clone_profile(self.project, "Inherited", "hard")
-        direct = clone_profile(self.project, "Override", "hard")
-        stock = clone_profile(self.project, "Stock", "hard")
-        native_runtime.set_runtime(self.project, stock, None, stock=True)
+        clone_profile(self.project, "Other", "hard")
         project_runtime = self.native_runtime(b"project DLL")
-        override_runtime = self.native_runtime(b"override DLL")
-        attachments = {self.project: project_runtime, direct: override_runtime}
-        with patch("app.native_runtime.attached", side_effect=lambda path, **_: attachments.get(path)) as read:
+        with patch("app.native_runtime.attached", return_value=project_runtime) as read:
             result = install(self.project, self.data, self.engine, lambda _: True)
         self.assertEqual(sum(call.args == (self.project,) for call in read.call_args_list), 1)
         groups = {entry["version"]: {profile["key"] for profile in entry["profiles"]}
                   for entry in result.entries}
         self.assertEqual(groups, {
-            "1": {"stock"},
-            "1-" + project_runtime.dll_sha256[:16]: {"hard", "inherited"},
-            "1-" + override_runtime.dll_sha256[:16]: {"override"},
+            "1-" + project_runtime.dll_sha256[:16]: {"hard", "inherited", "other"},
         })
 
     def test_parameter_sweep_preserves_a_native_attachment_after_project_default_changes(self):
@@ -257,9 +235,12 @@ class InstallationTests(unittest.TestCase):
             self.assertEqual(recorded["dll_sha256"], runtime.dll_sha256)
             self.assertEqual(recorded["sources"][candidate.profile]["source_sha256"], runtime.source_sha256)
             promotion = prepared.promotion
-        native_runtime.set_runtime(self.project, None, None)
         promoted = studio_sweeps.promote(self.project.parent, workspace, promotion, "v1", "Winner")
-        self.assertEqual(native_runtime.effective(self.project, promoted).fingerprint, runtime.fingerprint)
+        self.assertFalse((promoted / native_runtime.RUNTIME_DIR).exists())
+        self.assertEqual(native_runtime.effective(self.project).fingerprint, runtime.fingerprint)
+        native_runtime.set_runtime(self.project, None)
+        with self.assertRaisesRegex(headless.MatchError, "active DLL differs"):
+            studio_sweeps.promote(self.project.parent, workspace, promotion, "v1", "Too Late")
 
     def test_renamed_project_and_new_default_reuse_the_installed_identifier(self):
         install(self.project, self.data, self.engine, lambda _message: True)

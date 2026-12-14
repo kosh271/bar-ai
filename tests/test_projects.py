@@ -189,8 +189,9 @@ class ProjectTests(unittest.TestCase):
             {path.as_posix() for path in profile_files(profile)},
             {"config/ai.json", "script/init.as", "script/main.as"},
         )
-        self.assertTrue(cpp_workspace.enabled(profile))
-        files = cpp_workspace.source_files(profile / "cpp")
+        self.assertTrue(cpp_workspace.enabled(project))
+        self.assertFalse(cpp_workspace.enabled(profile))
+        files = cpp_workspace.source_files(project / "cpp")
         self.assertEqual(set(files), {
             "CMakeLists.txt",
             "VERSION",
@@ -202,7 +203,10 @@ class ProjectTests(unittest.TestCase):
             "src/ScratchAI.h",
         })
         self.assertFalse(any(name.startswith("src/circuit/") for name in files))
-        self.assertEqual(cpp_workspace.source_provenance(profile), ("", cpp_workspace.SCRATCH_TEMPLATE_REVISION))
+        self.assertEqual(cpp_workspace.source_provenance(project), ("", cpp_workspace.SCRATCH_TEMPLATE_REVISION))
+
+        cloned = clone_profile(project, "Variant", "default")
+        self.assertFalse((cloned / "cpp").exists())
 
         runtime = native_runtime.attached(project)
         self.assertIsNotNone(runtime)
@@ -216,7 +220,8 @@ class ProjectTests(unittest.TestCase):
         reimported_root = self.root / "reimported"
         reimported_root.mkdir()
         reimported = project_archive.load(reimported_root, archive)
-        self.assertTrue(cpp_workspace.enabled(reimported / "profiles" / "default"))
+        self.assertTrue(cpp_workspace.enabled(reimported))
+        self.assertFalse(cpp_workspace.enabled(reimported / "profiles" / "default"))
         self.assertIsNotNone(native_runtime.attached(reimported))
 
         with self.assertRaisesRegex(ProjectError, "already exists"):

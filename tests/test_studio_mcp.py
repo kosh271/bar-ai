@@ -2,10 +2,12 @@ import asyncio
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -19,7 +21,18 @@ from app.studio_server import StudioServer
 class StudioMcpTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent)
-        self.addCleanup(temporary.cleanup)
+
+        def cleanup_temporary():
+            for attempt in range(20):
+                try:
+                    temporary.cleanup()
+                    return
+                except PermissionError as error:
+                    if os.name != "nt" or getattr(error, "winerror", None) not in (5, 32) or attempt == 19:
+                        raise
+                    time.sleep(0.1)
+
+        self.addCleanup(cleanup_temporary)
         root = Path(temporary.name)
         stock = root / "stock"
         (stock / "config" / "hard").mkdir(parents=True)
@@ -99,29 +112,29 @@ class StudioMcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("structuredContent", result, result)
         return result["structuredContent"]
 
-    async def test_stdio_cpp_tools_generate_and_edit_sources_for_the_open_profile(self):
-        self.assertTrue((await self.call("get_profile_cpp_status"))["isError"])
-        target = {"project": "ExampleAI", "profile": "hard"}
+    async def test_stdio_cpp_tools_generate_and_edit_sources_for_the_open_project(self):
+        self.assertTrue((await self.call("get_ai_cpp_status"))["isError"])
+        target = {"project": "ExampleAI"}
         save_studio_preferences(self.server.settings_path.with_name("studio-preferences.json"), {
-            "workspace": target,
+            "workspace": {**target, "profile": "hard"},
         })
-        status = self.structured(await self.call("get_profile_cpp_status"))
-        self.assertEqual((status["project"], status["profile"]), ("ExampleAI", "hard"))
+        status = self.structured(await self.call("get_ai_cpp_status"))
+        self.assertEqual(status["project"], "ExampleAI")
         self.assertFalse(status["enabled"])
-        self.assertTrue((await self.call("enable_profile_cpp", **{**target, "profile": "other"}))["isError"])
-        self.assertTrue(self.structured(await self.call("enable_profile_cpp", **target))["valid"])
-        files = self.structured(await self.call("list_profile_cpp_files", **target, limit=1))
+        self.assertTrue((await self.call("enable_ai_cpp", project="OtherAI"))["isError"])
+        self.assertTrue(self.structured(await self.call("enable_ai_cpp", **target))["valid"])
+        files = self.structured(await self.call("list_ai_cpp_files", **target, limit=1))
         self.assertEqual(files["files"], ["CMakeLists.txt"])
         keys = {**target, "path": files["files"][0]}
-        source = self.structured(await self.call("read_profile_cpp_file", **keys, line_count=1))
+        source = self.structured(await self.call("read_ai_cpp_file", **keys, line_count=1))
         self.assertEqual(source["next_line"], 2)
-        original = (self.profile / "cpp" / keys["path"]).read_bytes().decode("utf-8")
+        original = (self.profile.parents[1] / "cpp" / keys["path"]).read_bytes().decode("utf-8")
         updated = original + "\n# MCP edit\n"
         edit = {**keys, "sha256": source["sha256"], "text": updated}
-        result = self.structured(await self.call("save_profile_cpp_file", **edit))
+        result = self.structured(await self.call("save_ai_cpp_file", **edit))
         self.assertEqual(result["sha256"], hashlib.sha256(updated.encode("utf-8")).hexdigest())
-        self.assertTrue((await self.call("save_profile_cpp_file", **edit))["isError"])
-        self.assertFalse((self.profile.parents[1] / "cpp").exists())
+        self.assertTrue((await self.call("save_ai_cpp_file", **edit))["isError"])
+        self.assertFalse((self.profile / "cpp").exists())
 
     async def test_stdio_lists_tools_and_edits_through_studio_revision_checks(self):
         tools = {tool["name"]: tool for tool in (await self.request("tools/list", {}))["tools"]}

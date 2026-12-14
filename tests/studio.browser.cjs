@@ -43,8 +43,7 @@ async function workshop(t, options = {}) {
             default_profile: "hard", profiles: options.profiles ?? [{key: "hard", name: "Hard"}]
         }],
         files: options.files ?? [{path: openingPath, text: commander, sha256: "fixture-original"}],
-        profileRuntimes: {},
-        cpp: {sources: new Set(), build: null, prerequisites: {
+        cpp: {enabled: false, build: null, prerequisites: {
             ready: true, engine: "recoil_2026.09.03",
             install_url: "https://docs.docker.com/desktop/setup/install/windows-install/",
             install_command: "winget install --id Docker.DockerDesktop --exact", message: "Start Docker."
@@ -83,44 +82,37 @@ async function workshop(t, options = {}) {
             return json({files: fixture.files});
         }
         if (pathname === "/api/runtime/attach") {
-            const profile = searchParams.get("profile");
-            const result = {scope: profile ? "profile" : "project", runtime: {
+            const result = {scope: "project", runtime: {
                 engine: data.engine, recipe: data.recipe, dll_sha256: "",
                 source_sha256: "fixture-source", source_revision: data.source_revision
             }, build: null};
-            if (profile) fixture.profileRuntimes[profile] = result;
-            else fixture.runtime = result;
+            fixture.runtime = result;
             return json(result);
         }
         if (pathname === "/api/cpp") {
-            const profile = data?.profile ?? searchParams.get("profile");
-            const keys = {project: "fixture", profile};
-            if (!fixture.project[0].profiles.some(item => item.key === profile)) return json({error: "Unknown profile."}, 400);
+            const project = data?.project ?? searchParams.get("project");
+            const keys = {project};
             if (searchParams.get("action") === "prerequisites") {
                 await fixture.prerequisiteGate;
                 return json({...keys, prerequisites: fixture.cpp.prerequisites});
             }
-            if (data?.action === "enable") fixture.cpp.sources.add(profile);
+            if (data?.action === "enable") fixture.cpp.enabled = true;
             if (data?.action === "build") fixture.cpp.build = {
-                id: data.restart ? "build-restarted" : "build-cpp", profile, cpp: true, state: "running", message: "Building"
+                id: data.restart ? "build-restarted" : "build-cpp", project, cpp: true, state: "running", message: "Building"
             };
-            const enabled = fixture.cpp.sources.has(profile);
-            return json({...keys, enabled, valid: enabled, build: fixture.cpp.build, busy: false});
+            return json({...keys, enabled: fixture.cpp.enabled, valid: fixture.cpp.enabled, build: fixture.cpp.build, busy: false});
         }
         if (pathname === "/api/runtime") {
-            const profile = data?.profile ?? searchParams.get("profile");
-            if (data?.action === "stock") fixture.profileRuntimes[profile] = {scope: "stock", runtime: null, build: null};
-            if (data?.action === "inherit") delete fixture.profileRuntimes[profile];
-            const generated = fixture.runtime?.runtime?.build?.source_kind === "studio-cpp";
-            const result = (!generated && fixture.profileRuntimes[profile]) || fixture.runtime;
+            const result = fixture.runtime;
             if (data?.action === "build") {
                 result.build = {id: "build-fixture", state: "running", message: "Building"};
             }
-            return json(result ?? {scope: "stock", runtime: null, build: null});
+            if (data?.action === "remove") fixture.runtime = null;
+            return json(fixture.runtime ?? {scope: "stock", runtime: null, build: null});
         }
         if (pathname === "/api/runtime/job") {
             if (fixture.cpp?.build) return json({build: fixture.cpp.build});
-            const result = [fixture.runtime, ...Object.values(fixture.profileRuntimes)].find(item => item?.build);
+            const result = fixture.runtime;
             result.runtime.dll_sha256 = "fixture-dll";
             result.build = {id: "build-fixture", state: "completed", message: "DLL built and saved"};
             return json({build: result.build});
@@ -314,7 +306,7 @@ test("AI runtime accepts source-only packages and displays a completed build", a
     assert.equal(requests.find(request => request.pathname === "/api/runtime/attach").data.recipe, "recoil-windows-x64");
 });
 
-test("profile C++ enables before Docker is ready and a different profile can restart the AI build", async t => {
+test("AI C++ enables before Docker is ready and persists across profile switching", async t => {
     const {fixture, page, requests} = await workshop(t, {profiles: [
         {key: "hard", name: "Hard"}, {key: "easy", name: "Easy"}
     ]});
@@ -333,7 +325,7 @@ test("profile C++ enables before Docker is ready and a different profile can res
         await runtime.getByRole("button", {name: "Enable C++", exact: true}).click();
         await generate.waitFor();
         assert.ok(await generate.isDisabled());
-        await runtime.getByText("projects/fixture/profiles/hard/cpp", {exact: true}).waitFor();
+        await runtime.getByText("projects/fixture/cpp", {exact: true}).waitFor();
     } finally { releasePrerequisites(); }
     await runtime.getByText("winget install --id Docker.DockerDesktop --exact", {exact: true}).waitFor();
     fixture.cpp.prerequisites.ready = true;
@@ -346,47 +338,21 @@ test("profile C++ enables before Docker is ready and a different profile can res
     await generate.click();
     assert.equal(cppRequests().length, 2);
     await page.getByRole("dialog").getByRole("button", {name: "Easy", exact: true}).click();
-    await runtime.getByText("C++ sources for Easy", {exact: true}).waitFor();
-    assert.equal(await generate.count(), 0);
-    assert.equal(await page.getByRole("button", {name: "Enable C++", exact: true}).count(), 1);
-    await runtime.getByRole("button", {name: "Enable C++", exact: true}).click();
-    await runtime.getByText("projects/fixture/profiles/easy/cpp", {exact: true}).waitFor();
-    assert.equal(await generate.count(), 1);
+    await runtime.getByText("projects/fixture/cpp", {exact: true}).waitFor();
+    assert.equal(await page.getByText("Profile runtime", {exact: true}).count(), 0);
     let prompt;
     page.once("dialog", dialog => { prompt = dialog.message(); return dialog.accept(); });
     await Promise.all([
         page.waitForResponse(response => response.url().endsWith("/api/cpp") && response.request().method() === "POST"),
         generate.click()
     ]);
-    assert.match(prompt, /cancel.*Hard.*restart.*current C\+\+ source files for Easy/i);
+    assert.match(prompt, /cancel.*restart.*current C\+\+ source files/i);
     assert.deepEqual(cppRequests(), [
-        {project: "fixture", profile: "hard", action: "enable"},
-        {project: "fixture", profile: "hard", action: "build"},
-        {project: "fixture", profile: "easy", action: "enable"},
-        {project: "fixture", profile: "easy", action: "build", restart: "build-cpp"}
+        {project: "fixture", action: "enable"},
+        {project: "fixture", action: "build"},
+        {project: "fixture", action: "build", restart: "build-cpp"}
     ]);
     assert.equal(fixture.preferences.workspace.profile, "hard");
-});
-
-test("existing profile attachments retain their controls without a second C++ action", async t => {
-    const {fixture, page, requests} = await workshop(t);
-    fixture.profileRuntimes.hard = {scope: "profile", runtime: {engine: "recoil_2026.09.03",
-        source_sha256: "legacy-source", dll_sha256: "legacy-dll"}, build: null};
-    await page.getByRole("button", {name: "Manage projects & profiles"}).click();
-    const heading = page.getByText("Profile runtime", {exact: true});
-    await heading.click();
-    const legacy = page.locator(".native-runtime").filter({has: heading});
-    await legacy.getByText("Custom profile runtime", {exact: true}).waitFor();
-    await legacy.getByRole("button", {name: "Use project default"}).waitFor();
-    await legacy.getByRole("button", {name: "Download DLL"}).waitFor();
-    await legacy.getByRole("button", {name: "Download native source"}).waitFor();
-    await legacy.getByText("Attach or replace runtime", {exact: true}).waitFor();
-    assert.equal(await legacy.getByRole("button", {name: "Enable C++"}).count(), 0);
-    page.once("dialog", dialog => dialog.accept());
-    await legacy.getByRole("button", {name: "Use stock DLL"}).click();
-    await legacy.getByText("Stock BARbarian DLL", {exact: true}).waitFor();
-    assert.deepEqual(requests.find(request => request.pathname === "/api/runtime").data,
-        {project: "fixture", profile: "hard", action: "stock"});
 });
 
 test("Studio publishes a profile selection after loading it and keeps the prior selection on failure", async t => {

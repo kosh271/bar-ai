@@ -29,8 +29,8 @@
   - `app/studio_replays.py` — Parses local BAR demo replays (`.sdfz`) for setup, team stats, and full time-series data.
   - `app/replay_analysis.py` — Unified stdlib replay & match analysis engine and CLI (`list`, `timeline`, `summarize`, `compare`, `search-logs`) across `.sdfz` demos and Studio runs.
 - **Native C++ & DLL Builds:**
-  - `app/cpp_workspace.py` — Manages per-profile editable `cpp/` trees copied from `app/templates/barbarian-cpp.zip`.
-  - `app/native_runtime.py` — Validates PE/Windows x64 DLLs, manages project-wide `runtime/` and legacy per-profile runtime attachments/overrides.
+  - `app/cpp_workspace.py` — Manages AI project-level editable `cpp/` trees copied from `app/templates/barbarian-cpp.zip` or `app/templates/scratch-cpp/`.
+  - `app/native_runtime.py` — Validates PE/Windows x64 DLLs and manages project-wide `runtime/` attachments.
   - `app/native_build.py` — Docker Linux-container recipe compiling `BARb` against digest-pinned `recoil-build-amd64-windows` and pinned Recoil `recoil_2026.09.03` sources, with Windows Job Object cleanup.
   - `app/studio_runtime.py` — Coordinates background native DLL build jobs, logs, cancellation, and status reporting.
 - **MCP & Legacy UI:**
@@ -70,7 +70,7 @@
 ## MCP Tools (`app/studio_mcp.py`)
 
 - **Projects & Profiles:** `list_projects`, `list_profile_files`, `read_profile_file`, `save_profile_file`, `get_project_install_status`, `install_project`
-- **Profile C++ & DLL Builds:** `get_profile_cpp_status`, `check_profile_cpp_prerequisites`, `enable_profile_cpp`, `list_profile_cpp_files`, `read_profile_cpp_file`, `save_profile_cpp_file`, `generate_ai_dll`, `read_profile_cpp_build_log`
+- **AI C++ & DLL Builds:** `get_ai_cpp_status`, `check_ai_cpp_prerequisites`, `enable_ai_cpp`, `list_ai_cpp_files`, `read_ai_cpp_file`, `save_ai_cpp_file`, `generate_ai_dll`, `read_ai_cpp_build_log`
 - **Content & Units:** `get_installed_content`, `scan_installed_content`, `build_unit_catalog`, `find_units`
 - **Matches & Logs:** `start_test_match`, `get_run_status`, `list_queue_games`, `list_matches`, `read_match_log`, `cancel_match_game`, `cancel_run`, `set_parallel_games`
 - **Experiments & Sweeps:** `start_experiment`, `list_experiments`, `get_experiment`, `preview_sweep_literal`, `promote_sweep_candidate`, `set_experiment_paused`

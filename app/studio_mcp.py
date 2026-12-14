@@ -290,55 +290,55 @@ def create_server(studio: StudioClient):
         return {"path": path, "sha256": file["sha256"]}
 
     @register_tool(annotations=read_only)
-    def get_profile_cpp_status() -> dict[str, Any]:
-        """Identify the open Studio profile, validate its C++ tree, and report its most recent build."""
+    def get_ai_cpp_status() -> dict[str, Any]:
+        """Identify the open Studio AI project, validate its C++ tree, and report its most recent build."""
         return studio.request(_SELECTED_CPP)
 
     @register_tool(annotations=read_only)
-    def check_profile_cpp_prerequisites(project: str, profile: str) -> dict[str, Any]:
-        """Check Docker and get the target engine and installation help for the open profile."""
-        return studio.request(_SELECTED_CPP, project=project, profile=profile, action="prerequisites")
+    def check_ai_cpp_prerequisites(project: str) -> dict[str, Any]:
+        """Check Docker and get the target engine and installation help for the open AI project."""
+        return studio.request(_SELECTED_CPP, project=project, action="prerequisites")
 
     @register_tool(annotations=changes_state)
-    def enable_profile_cpp(project: str, profile: str) -> dict[str, Any]:
-        """Copy Studio's stock BARbarIAn template to the open profile's cpp folder."""
-        return studio.request(_SELECTED_CPP, {"project": project, "profile": profile, "action": "enable"})
+    def enable_ai_cpp(project: str) -> dict[str, Any]:
+        """Copy Studio's stock BARbarIAn template to the open AI project's cpp folder."""
+        return studio.request(_SELECTED_CPP, {"project": project, "action": "enable"})
 
     @register_tool(annotations=read_only)
-    def list_profile_cpp_files(project: str, profile: str, offset: int = 0, limit: int = 100) -> dict[str, Any]:
-        """List paths relative to the open profile's cpp folder."""
+    def list_ai_cpp_files(project: str, offset: int = 0, limit: int = 100) -> dict[str, Any]:
+        """List paths relative to the open AI project's cpp folder."""
         if offset < 0 or not 1 <= limit <= 200:
             raise StudioError("Use a nonnegative offset and a limit from 1 to 200.")
-        files = studio.request(_SELECTED_CPP, project=project, profile=profile, action="list")["files"]
+        files = studio.request(_SELECTED_CPP, project=project, action="list")["files"]
         end = offset + limit
         return {"files": files[offset:end], "total_files": len(files), "next_offset": end if end < len(files) else None}
 
     @register_tool(annotations=read_only)
-    def read_profile_cpp_file(project: str, profile: str, path: str, start_line: int = 1, line_count: int = 100,
-                              max_chars: int = 12000, start_column: int = 1) -> dict[str, Any]:
-        """Read text and the full revision of a source file in the open profile's cpp folder."""
+    def read_ai_cpp_file(project: str, path: str, start_line: int = 1, line_count: int = 100,
+                         max_chars: int = 12000, start_column: int = 1) -> dict[str, Any]:
+        """Read text and the full revision of a source file in the open AI project's cpp folder."""
         _validate_text_page(start_line, line_count, max_chars, start_column)
-        file = studio.request(_SELECTED_CPP, project=project, profile=profile, action="read", path=path)
+        file = studio.request(_SELECTED_CPP, project=project, action="read", path=path)
         return {**_text_page(file, start_line, line_count, max_chars, start_column), "encoding": file["encoding"]}
 
     @register_tool(annotations=changes_state)
-    def save_profile_cpp_file(project: str, profile: str, path: str, sha256: str, text: str) -> dict[str, Any]:
+    def save_ai_cpp_file(project: str, path: str, sha256: str, text: str) -> dict[str, Any]:
         """Replace an existing source file using its last-read SHA-256 and complete text."""
-        return studio.request(_SELECTED_CPP, {"project": project, "profile": profile, "action": "save",
+        return studio.request(_SELECTED_CPP, {"project": project, "action": "save",
                                               "path": path, "sha256": sha256, "text": text})
 
     @register_tool(annotations=changes_state)
-    def generate_ai_dll(project: str, profile: str, restart: str | None = None) -> dict[str, Any]:
-        """Build from the open profile and activate its DLL for the AI. Restart this profile's build only with confirmation."""
-        payload = {"project": project, "profile": profile, "action": "build"}
+    def generate_ai_dll(project: str, restart: str | None = None) -> dict[str, Any]:
+        """Build from the open AI project's C++ folder and activate its DLL for the AI. Restart only with confirmation."""
+        payload = {"project": project, "action": "build"}
         if restart is not None:
             payload["restart"] = restart
         return studio.request(_SELECTED_CPP, payload)
 
     @register_tool(annotations=read_only)
-    def read_profile_cpp_build_log(project: str, profile: str, build_id: str, offset: int = 0) -> dict[str, Any]:
-        """Read up to 64 KiB of compiler output for the open profile. Continue with next_offset."""
-        return studio.request(_SELECTED_CPP, project=project, profile=profile, action="log", id=build_id, offset=offset)
+    def read_ai_cpp_build_log(project: str, build_id: str, offset: int = 0) -> dict[str, Any]:
+        """Read up to 64 KiB of compiler output for the open AI project. Continue with next_offset."""
+        return studio.request(_SELECTED_CPP, project=project, action="log", id=build_id, offset=offset)
 
     @register_tool(annotations=read_only)
     def get_project_install_status(project: str) -> dict[str, Any]:

@@ -49,92 +49,93 @@ class NativeRuntimeTests(unittest.TestCase):
             dll=dll, source=source, source_url="https://example.com/barb", source_revision="abc123",
         )
 
-    def test_profile_override_and_explicit_stock_survive_rename_and_duplicate(self):
-        default = self.bundle(dll=self.dll)
-        native_runtime.set_runtime(self.project, None, default.path)
-        self.assertEqual(native_runtime.effective(self.project, self.profile).fingerprint, default.fingerprint)
-        own = self.bundle(name="own", source=self.source)
-        native_runtime.set_runtime(self.project, self.profile, own.path)
-        self.assertEqual(native_runtime.effective(self.project, self.profile).summary()["state"], "source_only")
+    def test_project_runtime_attach_replace_and_remove(self):
+        first = self.bundle(dll=self.dll)
+        native_runtime.set_runtime(self.project, first.path)
+        self.assertEqual(native_runtime.effective(self.project).fingerprint, first.fingerprint)
+        second = self.bundle(name="second", source=self.source)
+        native_runtime.set_runtime(self.project, second.path)
+        self.assertEqual(native_runtime.effective(self.project).summary()["state"], "source_only")
         duplicate = projects.clone_profile(self.project, "Clone", "hard")
-        native_runtime.set_runtime(self.project, self.profile, None, stock=True)
-        projects.rename_profile(self.project, "hard", "Renamed")
-        self.assertIsNone(native_runtime.effective(self.project, self.profile))
-        self.assertEqual(native_runtime.effective(self.project, duplicate).fingerprint, own.fingerprint)
-        native_runtime.set_runtime(self.project, self.profile, None)
-        self.assertEqual(native_runtime.effective(self.project, self.profile).fingerprint, default.fingerprint)
+        self.assertFalse((duplicate / native_runtime.RUNTIME_DIR).exists())
+        native_runtime.set_runtime(self.project, None)
+        self.assertIsNone(native_runtime.effective(self.project))
 
-    def test_legacy_stock_profile_does_not_open_a_broken_ai_attachment(self):
-        native_runtime.set_runtime(self.project, self.profile, None, stock=True)
+    def test_broken_project_attachment_raises_project_error(self):
         folder = self.project / native_runtime.RUNTIME_DIR
         folder.mkdir()
         manifest = folder / native_runtime.MANIFEST
         manifest.write_text("{ broken", encoding="utf-8")
-        self.assertIsNone(native_runtime.effective(self.project, self.profile))
         with self.assertRaises(projects.ProjectError):
             native_runtime.effective(self.project)
-        manifest.write_text('{"build":{"source_kind":"studio-cpp"}}', encoding="utf-8")
-        with self.assertRaises(projects.ProjectError):
-            native_runtime.effective(self.project, self.profile)
 
     def test_failed_cleanup_after_activation_does_not_report_a_failed_replacement(self):
         old = self.bundle(dll=self.dll)
         new = self.bundle(name="newer", dll=self.dll, source=self.source)
-        native_runtime.set_runtime(self.project, None, old.path)
+        native_runtime.set_runtime(self.project, old.path)
         with (patch("app.projects._delete_tree", side_effect=PermissionError("locked")),
               self.assertLogs("app.native_runtime", level="WARNING")):
-            native_runtime.set_runtime(self.project, None, new.path)
+            native_runtime.set_runtime(self.project, new.path)
         self.assertEqual(native_runtime.attached(self.project).fingerprint, new.fingerprint)
 
-    def test_standalone_profile_export_attaches_inherited_runtime(self):
+    def test_standalone_profile_export_omits_runtime_and_cpp_and_import_rejects_them(self):
+        from app import cpp_workspace
+
         bundle = self.bundle(dll=self.dll, source=self.source)
-        native_runtime.set_runtime(self.project, None, bundle.path)
+        native_runtime.set_runtime(self.project, bundle.path)
+        cpp_workspace.enable(self.project, template="scratch")
         data = io.BytesIO()
         profile_exchange.write_archive(self.profile, data)
+        with zipfile.ZipFile(data) as archive:
+            names = set(archive.namelist())
+            self.assertFalse(any(name.startswith(("runtime/", "cpp/")) for name in names))
+            self.assertNotIn("native", json.loads(archive.read("profile.json")))
         destination = self.root / "Destination"
         self.write_project(destination)
         profile = profile_exchange.load_archive(destination, "Imported", data)
-        imported = native_runtime.effective(destination, profile)
-        self.assertEqual(imported.fingerprint, bundle.fingerprint)
-        self.assertEqual(imported.dll.read_bytes(), self.dll.read_bytes())
-        self.assertEqual(imported.source.read_bytes(), self.source.read_bytes())
-        self.assertEqual(native_runtime.effective(destination), None)
+        self.assertFalse((profile / native_runtime.RUNTIME_DIR).exists())
+        self.assertFalse((profile / cpp_workspace.DIRECTORY).exists())
+        self.assertIsNone(native_runtime.effective(destination))
 
-    def test_legacy_profile_import_uses_stock_in_custom_destination(self):
-        data = io.BytesIO()
-        with zipfile.ZipFile(data, "w") as archive:
-            for filename in ("profile.json", "config/main.json", "script/init.as", "script/main.as"):
-                archive.write(self.profile / filename, filename)
-        bundle = self.bundle(dll=self.dll)
-        native_runtime.set_runtime(self.project, None, bundle.path)
-        imported = profile_exchange.load_archive(self.project, "Imported", data)
-        self.assertIsNone(native_runtime.effective(self.project, imported))
-        exported = io.BytesIO()
-        profile_exchange.write_archive(imported, exported)
-        with zipfile.ZipFile(exported) as archive:
-            self.assertEqual(json.loads(archive.read("profile.json"))["native"], "stock")
+        for extra_name, extra_bytes in (("runtime/runtime.json", b"{}"), ("cpp/CMakeLists.txt", b"cmake")):
+            bad = io.BytesIO(data.getvalue())
+            with zipfile.ZipFile(bad, "a") as archive:
+                archive.writestr(extra_name, extra_bytes)
+            with self.assertRaisesRegex(projects.ProjectError, "only metadata, configuration, and scripts"):
+                profile_exchange.load_archive(destination, f"Bad {extra_name}", bad)
 
-    def test_project_archive_retains_default_and_profile_runtime(self):
-        default = self.bundle(dll=self.dll)
-        own = self.bundle(name="own", source=self.source)
-        native_runtime.set_runtime(self.project, None, default.path)
-        native_runtime.set_runtime(self.project, self.profile, own.path)
+    def test_project_archive_retains_project_runtime_and_cpp_and_rejects_profile_native_dirs(self):
+        from app import cpp_workspace
+
+        default = self.bundle(dll=self.dll, source=self.source)
+        native_runtime.set_runtime(self.project, default.path)
+        cpp_workspace.enable(self.project, template="scratch")
         data = io.BytesIO()
         project_archive.write(self.project, data)
         project = project_archive.load(self.root / "imported", data)
         self.assertEqual(native_runtime.effective(project).fingerprint, default.fingerprint)
-        self.assertEqual(native_runtime.effective(project, project / "profiles" / "hard").fingerprint,
-                         own.fingerprint)
+        self.assertTrue(cpp_workspace.enabled(project))
 
-    def test_merge_uses_chosen_runtime_and_can_pin_stock(self):
+        bad_cpp = io.BytesIO(data.getvalue())
+        with zipfile.ZipFile(bad_cpp, "a") as archive:
+            archive.writestr("profiles/hard/cpp/CMakeLists.txt", "cmake")
+        with self.assertRaisesRegex(projects.ProjectError, "AI project level"):
+            project_archive.load(self.root / "imported-bad-cpp", bad_cpp)
+
+        bad_rt = io.BytesIO(data.getvalue())
+        with zipfile.ZipFile(bad_rt, "a") as archive:
+            archive.writestr("profiles/hard/runtime/notes.txt", "stale")
+        with self.assertRaisesRegex(projects.ProjectError, "AI project level"):
+            project_archive.load(self.root / "imported-bad-rt", bad_rt)
+
+    def test_merge_creates_profile_without_copying_runtime(self):
         bundle = self.bundle(dll=self.dll)
-        native_runtime.set_runtime(self.project, None, bundle.path)
+        native_runtime.set_runtime(self.project, bundle.path)
         _, files = profile_exchange.read(self.profile)
-        other = self.bundle(name="other", source=self.source)
-        merged = profile_exchange.save_merge(self.project, "Custom", files, runtime=other)
-        stock = profile_exchange.save_merge(self.project, "Stock", files, force_stock=True)
-        self.assertEqual(native_runtime.effective(self.project, merged).fingerprint, other.fingerprint)
-        self.assertIsNone(native_runtime.effective(self.project, stock))
+        merged = profile_exchange.save_merge(self.project, "Merged", files)
+        self.assertFalse((merged / native_runtime.RUNTIME_DIR).exists())
+        self.assertNotIn("native", json.loads((merged / "profile.json").read_text(encoding="utf-8")))
+        self.assertEqual(native_runtime.effective(self.project).fingerprint, bundle.fingerprint)
 
     def test_invalid_dll_and_traversal_source_fail_before_publication(self):
         self.dll.write_bytes(b"arbitrary bytes")
@@ -149,7 +150,7 @@ class NativeRuntimeTests(unittest.TestCase):
 
     def test_project_zip_rejects_runtime_hash_changes(self):
         bundle = self.bundle(dll=self.dll)
-        native_runtime.set_runtime(self.project, None, bundle.path)
+        native_runtime.set_runtime(self.project, bundle.path)
         original = io.BytesIO()
         project_archive.write(self.project, original)
         changed = io.BytesIO()
@@ -161,13 +162,13 @@ class NativeRuntimeTests(unittest.TestCase):
             project_archive.load(self.root / "imported", changed)
         self.assertEqual(list((self.root / "imported").iterdir()), [])
 
-    def test_failed_stock_change_restores_the_profile_runtime(self):
+    def test_failed_runtime_removal_restores_the_project_runtime(self):
         bundle = self.bundle(dll=self.dll)
-        native_runtime.set_runtime(self.project, self.profile, bundle.path)
-        with patch.object(projects, "_replace_metadata", side_effect=projects.ProjectError("simulated failure")):
+        native_runtime.set_runtime(self.project, bundle.path)
+        with patch.object(native_runtime, "read", side_effect=projects.ProjectError("simulated failure")):
             with self.assertRaisesRegex(projects.ProjectError, "simulated failure"):
-                native_runtime.set_runtime(self.project, self.profile, None, stock=True)
-        self.assertEqual(native_runtime.effective(self.project, self.profile).fingerprint, bundle.fingerprint)
+                native_runtime.set_runtime(self.project, None)
+        self.assertEqual(native_runtime.effective(self.project).fingerprint, bundle.fingerprint)
 
     def test_source_crc_failure_is_rejected_before_publication(self):
         contents = self.source.read_bytes()
@@ -182,7 +183,7 @@ class NativeRuntimeTests(unittest.TestCase):
         folder = self.project / "runtime"
         folder.mkdir()
         (folder / "notes.txt").write_text("keep me", encoding="utf-8")
-        self.assertIsNone(native_runtime.effective(self.project, self.profile))
+        self.assertIsNone(native_runtime.effective(self.project))
         saved = io.BytesIO()
         project_archive.write(self.project, saved)
         imported = project_archive.load(self.root / "imported", saved)
@@ -190,33 +191,33 @@ class NativeRuntimeTests(unittest.TestCase):
         self.assertIsNone(native_runtime.effective(imported))
 
     def test_runtime_switch_preserves_unmanaged_directory(self):
-        folder = self.profile / "runtime"
+        folder = self.project / "runtime"
         folder.mkdir()
         notes = folder / "notes.txt"
         notes.write_text("keep me", encoding="utf-8")
-        native_runtime.set_runtime(self.project, self.profile, None, stock=True)
+        native_runtime.set_runtime(self.project, None)
         self.assertEqual(notes.read_text(encoding="utf-8"), "keep me")
         bundle = self.bundle(dll=self.dll)
         with self.assertRaisesRegex(projects.ProjectError, "already exists"):
-            native_runtime.set_runtime(self.project, self.profile, bundle.path)
+            native_runtime.set_runtime(self.project, bundle.path)
         self.assertEqual(notes.read_text(encoding="utf-8"), "keep me")
 
     def test_runtime_switch_refuses_malformed_attachment(self):
-        folder = self.profile / "runtime"
+        folder = self.project / "runtime"
         folder.mkdir()
         manifest = folder / "runtime.json"
         manifest.write_text("not a manifest", encoding="utf-8")
         notes = folder / "notes.txt"
         notes.write_text("keep me", encoding="utf-8")
         with self.assertRaises(projects.ProjectError):
-            native_runtime.set_runtime(self.project, self.profile, None, stock=True)
+            native_runtime.set_runtime(self.project, None)
         self.assertEqual(notes.read_text(encoding="utf-8"), "keep me")
 
     def test_runtime_switch_rechecks_directory_after_staging_a_copy(self):
         current = self.bundle(dll=self.dll)
-        native_runtime.set_runtime(self.project, self.profile, current.path)
+        native_runtime.set_runtime(self.project, current.path)
         replacement = self.bundle(name="replacement", source=self.source)
-        notes = self.profile / "runtime" / "notes.txt"
+        notes = self.project / "runtime" / "notes.txt"
         copy = native_runtime.copy_bundle
 
         def add_notes(runtime, destination):
@@ -225,7 +226,7 @@ class NativeRuntimeTests(unittest.TestCase):
 
         with patch.object(native_runtime, "copy_bundle", side_effect=add_notes):
             with self.assertRaises(projects.ProjectError):
-                native_runtime.set_runtime(self.project, self.profile, replacement.path)
+                native_runtime.set_runtime(self.project, replacement.path)
         self.assertEqual(notes.read_text(encoding="utf-8"), "just added")
 
     def test_source_and_workspace_archives_reject_bzip2(self):

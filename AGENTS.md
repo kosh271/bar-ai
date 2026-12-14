@@ -8,7 +8,7 @@
 - `web/studio/` — Vanilla HTML/CSS/JS frontend served statically by `app/studio_server.py`, plus dynamically generated `/session.js`.
 - `tests/` — Python `unittest` suite (`test_*.py`), Node.js `node:test` unit suite (`studio_*.test.js`), and optional Playwright Chromium suite (`studio.browser.cjs`).
 - `docs/` — User guides for BARbarIAn recipes, AngelScript capabilities/limits (`docs/circuitai-angelscript-limits.md`), MCP setup (`docs/mcp.md`), and profile strategy notes.
-- `projects/` — *(gitignored)* User's editable BAR AI projects. Each project has its own Studio-managed local Git repo (`.git`), `project.json`, `profiles/<profile>/`, and optional `runtime/`. **Do not modify or delete user projects unless explicitly asked.**
+- `projects/` — *(gitignored)* User's editable BAR AI projects. Each project has its own Studio-managed local Git repo (`.git`), `project.json`, `profiles/<profile>/`, and optional `cpp/` and `runtime/`. **Do not modify or delete user projects unless explicitly asked.**
 - `data/` — *(gitignored)* Local `settings.json`, `studio-preferences.json`, content/archive caches, match/experiment runs (`data/studio-matches/`), and native Docker build artifacts (`data/native-builds/`). **Do not modify or delete unless explicitly asked.**
 
 ## Stack & Dependency Constraints
@@ -31,7 +31,7 @@
 | Safe AI install / remove into BAR engine | `app/installation.py` |
 | Headless matches, series, tournaments, sweeps | `app/headless.py`, `app/studio_matches.py`, `app/studio_experiments.py`, `app/studio_sweeps.py`, `app/system_capacity.py`, `app/headless.cfg`, `app/match_stats.lua` |
 | Played-game replay inspection | `app/studio_replays.py` |
-| Editable profile C++ & Docker DLL build | `app/cpp_workspace.py`, `app/native_runtime.py`, `app/native_build.py`, `app/studio_runtime.py`, `app/templates/barbarian-cpp.zip` |
+| Editable AI C++ & Docker DLL build | `app/cpp_workspace.py`, `app/native_runtime.py`, `app/native_build.py`, `app/studio_runtime.py`, `app/templates/barbarian-cpp.zip` |
 | MCP stdio bridge | `app/studio_mcp.py` |
 | Web Studio UI | `web/studio/index.html`, `config.js`, `scripts.js`, `editors.js`, `openings.js`, `grids.js`, `experiments.js`, `storage.js`, `guides.js`, `logs.js`, `replays.js`, `tooltips.js`, `studio.js`, `style.css` |
 | Legacy desktop GUI | `app/legacy_gui.py`, `app/project_editor.py`, `app/match_editor.py`, `app/control_help.py` |

@@ -70,7 +70,7 @@ three-tier boundary documented in `docs/circuitai-angelscript-limits.md`:
    - Forwarding `#include` scripts are followed by Studio editors; editing an
      included file can affect other scripts that include it.
 
-3. **Native C++ DLL (`projects/<AI>/profiles/<profile>/cpp/` -> `projects/<AI>/runtime/`):**
+3. **Native C++ DLL (`projects/<AI>/cpp/` -> `projects/<AI>/runtime/`):**
    - Required when a needed event, data accessor, command, or task does not
      exist in the stock BARbarIAn DLL.
    - Enabled from bundled `app/templates/barbarian-cpp.zip` (Recoil

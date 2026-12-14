@@ -10,11 +10,11 @@ from uuid import uuid4
 from . import cpp_workspace, native_build, native_runtime, projects
 
 
-def describe(project: Path, profile: Path | None) -> tuple[str, native_runtime.Runtime | None]:
-    runtime = native_runtime.effective(project, profile)
+def describe(project: Path) -> tuple[str, native_runtime.Runtime | None]:
+    runtime = native_runtime.attached(project)
     if runtime is None:
         return "stock", None
-    return ("profile" if profile is not None and runtime.path.parent == profile else "project"), runtime
+    return "project", runtime
 
 
 class RuntimeBuilds:
@@ -29,12 +29,9 @@ class RuntimeBuilds:
         self.stop = threading.Event()
         self.worker: threading.Thread | None = None
 
-    def status(self, project: Path, profile: Path | None) -> dict:
-        scope, runtime = describe(project, profile)
-        profile_key = profile.name if profile is not None else ""
-        relevant = self.job and self.job["project"] == project.name and (
-            self.job["profile"] == profile_key or (scope == "project" and not self.job["profile"])
-        )
+    def status(self, project: Path) -> dict:
+        scope, runtime = describe(project)
+        relevant = self.job and self.job["project"] == project.name
         job = None
         if relevant:
             fingerprint = runtime.fingerprint if runtime is not None else None
@@ -58,37 +55,33 @@ class RuntimeBuilds:
             raise projects.ProjectError("That build is no longer in Studio's build status.")
         return job
 
-    def cpp_job(self, project: str, profile: str, *, selected: bool) -> dict | None:
+    def cpp_job(self, project: str) -> dict | None:
         job = self.job
-        if (not selected and job and job.get("cpp") and job["project"] == project and job["state"] == "running"):
+        if job and job.get("cpp") and job["project"] == project and job["state"] == "running":
             return job
-        return next((job for job in reversed(self.cpp_jobs.values())
-                     if (job["project"], job["profile"]) == (project, profile)), None)
+        return next((job for job in reversed(self.cpp_jobs.values()) if job["project"] == project), None)
 
-    def start(self, project: Path, profile: Path | None, on_start, on_finish) -> None:
+    def start(self, project: Path, on_start, on_finish) -> None:
         if self.worker is not None and self.worker.is_alive():
             raise projects.ProjectError("A native build is already running.")
-        scope, runtime = describe(project, profile)
+        _scope, runtime = describe(project)
         if runtime is None or runtime.source is None or not runtime.recipe:
             raise projects.ProjectError("Attach a source ZIP and select a supported build recipe first.")
         if runtime.dll is not None:
             raise projects.ProjectError("This runtime already has a DLL.")
-        target = profile if scope == "profile" else None
-        self._launch(project, target, runtime, on_start, on_finish)
+        self._launch(project, runtime, on_start, on_finish)
 
-    def start_cpp(self, project: Path, profile: Path, on_start, on_finish, *, restart: str = "",
-                  selected: bool = False) -> None:
+    def start_cpp(self, project: Path, on_start, on_finish, *, restart: str = "") -> None:
         previous = self.job
         if restart and (not previous or previous["id"] != restart or previous["project"] != project.name
-                        or not previous.get("cpp") or previous.get("restarting")
-                        or (selected and previous["profile"] != profile.name)):
+                        or not previous.get("cpp") or previous.get("restarting")):
             raise projects.ProjectError("The running build changed. Refresh its status before restarting.")
         if previous and previous["state"] == "running" and not restart:
             raise projects.ProjectError("A native build is already running.")
-        cpp_workspace.source_files(profile / cpp_workspace.DIRECTORY)
-        self._launch(project, profile, native_runtime.attached(project), on_start, on_finish, cpp=True)
+        cpp_workspace.source_files(project / cpp_workspace.DIRECTORY)
+        self._launch(project, native_runtime.attached(project), on_start, on_finish, cpp=True)
 
-    def _launch(self, project, profile, runtime, on_start, on_finish, *, cpp=False) -> None:
+    def _launch(self, project, runtime, on_start, on_finish, *, cpp=False) -> None:
         job_id = uuid4().hex
         self.directory.mkdir(parents=True, exist_ok=True)
         if projects._is_link(self.directory):
@@ -105,8 +98,7 @@ class RuntimeBuilds:
         message = "Cancelling the previous compilation before restarting." if restarting else (
             "Building with the managed Recoil Docker recipe."
         )
-        job = {"id": job_id, "project": project.name, "profile": profile.name if profile else "",
-               "state": "running", "message": message}
+        job = {"id": job_id, "project": project.name, "state": "running", "message": message}
         if cpp:
             job.update(cpp=True, restarting=restarting)
         worker = threading.Thread(
@@ -135,9 +127,8 @@ class RuntimeBuilds:
         self.job["message"] = "Cancelling the native build."
         return dict(self.job)
 
-    def cancel_for(self, project_key: str, profile_key: str | None = None) -> None:
-        if (self.job and self.job["state"] == "running" and self.job["project"] == project_key
-                and (profile_key is None or self.job["profile"] == profile_key)):
+    def cancel_for(self, project_key: str) -> None:
+        if self.job and self.job["state"] == "running" and self.job["project"] == project_key:
             self.cancel(self.job["id"])
 
     def shutdown(self) -> bool:
@@ -149,7 +140,7 @@ class RuntimeBuilds:
         return worker is None or not worker.is_alive()
 
     def _run(self, job, original, run, stop, on_finish, previous) -> None:
-        project_key, profile_key = job["project"], job["profile"]
+        project_key = job["project"]
         cpp = job.get("cpp", False)
         state, message = "failed", "Native build failed."
         try:
@@ -162,13 +153,13 @@ class RuntimeBuilds:
                         raise native_build.BuildCancelled("Native build cancelled.")
                     if cpp:
                         job.update(restarting=False, message="Building with the managed Recoil Docker recipe.")
-                    project, profile = self._current(project_key, profile_key)
-                    runtime = self._current_attachment(project, None if cpp else profile, original)
+                    project = projects.project_path(self.projects_root, project_key)
+                    runtime = self._current_attachment(project, original)
                     snapshot = scratch / "runtime"
                     if cpp:
                         archive = scratch / "source.zip"
-                        contents = cpp_workspace.capture(profile)
-                        source_url, source_revision = cpp_workspace.source_provenance(profile)
+                        contents = cpp_workspace.capture(project)
+                        source_url, source_revision = cpp_workspace.source_provenance(project)
                     else:
                         native_runtime.copy_bundle(runtime, snapshot)
                         runtime = native_runtime.read(snapshot)
@@ -185,19 +176,18 @@ class RuntimeBuilds:
                 options = {"managed": True, "image_cache": self.directory / "images"} if cpp else {}
                 receipt = native_build.build(runtime, output, run / "build.log", stop=stop, **options)
                 if cpp:
-                    receipt.update(source_kind=native_runtime.CPP_SOURCE_KIND, source_profile=profile_key)
+                    receipt.update(source_kind=native_runtime.CPP_SOURCE_KIND)
                 with self.lock:
                     if stop.is_set():
                         raise native_build.BuildCancelled("Native build cancelled.")
-                    project, profile = self._current(project_key, profile_key)
-                    target = None if cpp else profile
-                    self._current_attachment(project, target, original)
+                    project = projects.project_path(self.projects_root, project_key)
+                    self._current_attachment(project, original)
                     bundle = native_runtime.create_bundle(
                         scratch / "completed", engine=runtime.engine, recipe=runtime.recipe, dll=output,
                         source=runtime.source, source_url=runtime.source_url, source_revision=runtime.source_revision,
                         build=receipt,
                     )
-                    native_runtime.set_runtime(project, target, bundle.path)
+                    native_runtime.set_runtime(project, bundle.path)
                     self.output_fingerprint = bundle.fingerprint
                 state, message = "completed", "DLL built and saved. Install the AI to use it in a match."
         except native_build.BuildCancelled as error:
@@ -209,13 +199,9 @@ class RuntimeBuilds:
                 job.update(state=state, message=message[:1000])
             on_finish()
 
-    def _current(self, project_key: str, profile_key: str) -> tuple[Path, Path | None]:
-        project = projects.project_path(self.projects_root, project_key)
-        return project, projects._profile_path(project, profile_key) if profile_key else None
-
     @staticmethod
-    def _current_attachment(project, profile, original) -> native_runtime.Runtime | None:
-        _, current = describe(project, profile)
+    def _current_attachment(project, original) -> native_runtime.Runtime | None:
+        _, current = describe(project)
         if current != original:
             raise projects.ProjectError("The native runtime changed during the build. Build the current source again.")
         return current

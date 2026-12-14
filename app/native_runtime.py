@@ -15,7 +15,6 @@ import zipfile
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
 
 from . import projects
 
@@ -204,7 +203,7 @@ def _manifest_value(data: object, directory: Path) -> Runtime:
     build = data.get("build")
     if build is not None:
         if (not isinstance(build, dict)
-                or not _BUILD_FIELDS <= build.keys() <= _BUILD_FIELDS | {"source_kind", "source_profile"}
+                or not _BUILD_FIELDS <= build.keys() <= _BUILD_FIELDS | {"source_kind"}
                 or build.get("source_kind", CPP_SOURCE_KIND) != CPP_SOURCE_KIND
                 or ("source_kind" in build and (not fields["dll_sha256"] or not fields["source_sha256"]))
                 or any(not isinstance(value, str) or not value or len(value) > 2048
@@ -212,9 +211,6 @@ def _manifest_value(data: object, directory: Path) -> Runtime:
                 or build["engine"] != engine
                 or any(build[field] != fields[field] for field in ("recipe", "source_sha256", "dll_sha256"))):
             raise projects.ProjectError("Native build receipt does not match its runtime.")
-        if "source_profile" in build and ("source_kind" not in build or not re.fullmatch(
-                r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", build["source_profile"])):
-            raise projects.ProjectError("Invalid source profile in the native build receipt.")
     return Runtime(path=directory, engine=engine, build=build, **fields)
 
 
@@ -287,76 +283,23 @@ def _read_attachment(slots: list[Path], *, verify_source_crc: bool = False) -> R
     return read(slots[0], verify_source_crc=verify_source_crc)
 
 
-def attached(owner: Path, *, verify_source_crc: bool = False) -> Runtime | None:
-    return _read_attachment(_runtime_slots(owner), verify_source_crc=verify_source_crc)
+def attached(project: Path, *, verify_source_crc: bool = False) -> Runtime | None:
+    return _read_attachment(_runtime_slots(project), verify_source_crc=verify_source_crc)
 
 
-def _profile_metadata(profile: Path) -> dict[str, str]:
-    metadata = profile / "profile.json"
-    if projects._is_link(metadata):
-        raise projects.ProjectError("Profile metadata cannot be a link.")
-    return projects._read_metadata(metadata, ("name",))
+def effective(project: Path) -> Runtime | None:
+    return attached(project)
 
 
-def profile_attachment(profile: Path, *, verify_source_crc: bool = False) -> tuple[Runtime | None, bool]:
-    direct = attached(profile, verify_source_crc=verify_source_crc)
-    if direct and direct.from_cpp:
-        raise projects.ProjectError("A generated C++ runtime belongs in an AI project, outside its profiles.")
-    stock = _profile_metadata(profile).get("native") == "stock"
-    if direct and stock:
-        raise projects.ProjectError("A stock profile cannot also have a native runtime attachment.")
-    return direct, stock
-
-
-def effective(project: Path, profile: Path | None = None) -> Runtime | None:
-    if profile is None:
-        return attached(project)
-    return for_profile(profile, lambda: attached(project), generated=claims_generated_runtime(project))
-
-
-def claims_generated_runtime(project: Path) -> bool:
-    """Treat a generated DLL as authoritative even if its payload has become unreadable."""
-    directory = project / RUNTIME_DIR
-    if projects._is_link(project) or projects._is_link(directory):
-        return False
-    manifest = directory / MANIFEST
-    try:
-        _regular(manifest, MAX_MANIFEST_BYTES)
-        data = json.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError, projects.ProjectError):
-        return False
-    build = data.get("build") if isinstance(data, dict) else None
-    return isinstance(build, dict) and build.get("source_kind") == CPP_SOURCE_KIND
-
-
-def for_profile(profile: Path, default: Callable[[], Runtime | None], *, generated: bool) -> Runtime | None:
-    if generated:
-        return default()
-    direct, stock = profile_attachment(profile)
-    return direct if direct or stock else default()
-
-
-def set_runtime(project: Path, profile: Path | None, bundle: Path | None, *, stock: bool = False) -> None:
-    if stock and (profile is None or bundle is not None):
-        raise projects.ProjectError("The stock override applies to a profile without a custom attachment.")
-    owner = project if profile is None else profile
-    if profile is not None and (
-            profile != project / "profiles" / profile.name or projects._is_link(profile.parent)):
-        raise projects.ProjectError("Native runtime profile does not belong to this project.")
+def set_runtime(project: Path, bundle: Path | None) -> None:
     if projects._is_link(project):
         raise projects.ProjectError("Native runtime owner must be a regular workspace folder.")
-    destination = owner / RUNTIME_DIR
-    slots = _runtime_slots(owner)
+    destination = project / RUNTIME_DIR
+    slots = _runtime_slots(project)
     previous = _read_attachment(slots)
     if bundle is not None and not previous and slots:
         raise projects.ProjectError("A runtime path already exists. Move it before attaching a native runtime.")
-    metadata = _profile_metadata(profile) if profile is not None else {}
-    updated = dict(metadata)
-    if stock:
-        updated["native"] = "stock"
-    else:
-        updated.pop("native", None)
-    stage = Path(tempfile.mkdtemp(prefix=".staging-", dir=owner))
+    stage = Path(tempfile.mkdtemp(prefix=".staging-", dir=project))
     saved = stage / "previous"
     staged = stage / RUNTIME_DIR
     moved = False
@@ -365,12 +308,9 @@ def set_runtime(project: Path, profile: Path | None, bundle: Path | None, *, sto
     try:
         if bundle is not None:
             incoming = read(bundle)
-            if profile is not None and incoming.from_cpp:
-                raise projects.ProjectError("A generated C++ runtime belongs in an AI project, outside its profiles.")
             copy_bundle(incoming, staged)
-        slots = _runtime_slots(owner)
-        if (_read_attachment(slots) != previous or (bundle is not None and not previous and slots)
-                or (profile is not None and _profile_metadata(profile) != metadata)):
+        slots = _runtime_slots(project)
+        if _read_attachment(slots) != previous or (bundle is not None and not previous and slots):
             raise projects.ProjectError("The native runtime changed before it could be replaced.")
         if previous:
             destination.rename(saved)
@@ -380,8 +320,6 @@ def set_runtime(project: Path, profile: Path | None, bundle: Path | None, *, sto
             if bundle is not None:
                 staged.rename(destination)
                 moved = True
-            if profile is not None and metadata != updated:
-                projects._replace_metadata(profile / "profile.json", updated)
             committed = True
         except (OSError, projects.ProjectError) as error:
             try:

@@ -4494,7 +4494,7 @@ function workspaceFeedback() {
     feedback.setAttribute("role", "status");
     return feedback;
 }
-function nativeRuntimePanel(project, {profile = "", sourceProfile = "", profiles = []} = {}) {
+function nativeRuntimePanel(project) {
     const panel = element("details", "workspace-manager-disclosure native-runtime");
     const body = element("div", "native-runtime-body"), feedback = workspaceFeedback();
     const info = element("div"), controls = element("div", "workspace-manager-actions");
@@ -4502,22 +4502,18 @@ function nativeRuntimePanel(project, {profile = "", sourceProfile = "", profiles
     log.hidden = true;
     log.tabIndex = 0;
     log.setAttribute("aria-label", "Native build log");
-    const keys = profile ? {project, profile} : {project};
+    const keys = {project};
     const query = new URLSearchParams(keys);
     const url = `/api/runtime?${query}`;
-    const cppKeys = {project, profile: sourceProfile};
-    const cppUrl = `/api/cpp?${new URLSearchParams(cppKeys)}`;
-    const profileName = key => profiles.find(item => item.key === key)?.name || key;
+    const cppKeys = {project};
+    const cppUrl = `/api/cpp?${query}`;
     const setup = element("div", "native-runtime-body");
     const cpp = button("Enable C++", () => run(async () => {
         if (!cppStatus.enabled) return api("/api/cpp", {...cppKeys, action: "enable"});
         const {build} = await api(cppUrl);
         const restart = build?.state === "running" ? build.id : "";
-        if (restart) {
-            const question = build.profile === sourceProfile
-                ? `Cancel the current compilation and restart it using the current C++ source files for ${profileName(sourceProfile)}?`
-                : `Cancel the compilation from ${profileName(build.profile)} and restart it using the current C++ source files for ${profileName(sourceProfile)}?`;
-            if (!confirm(question)) return;
+        if (restart && !confirm("Cancel the current compilation and restart it using the current C++ source files?")) {
+            return null;
         }
         return api("/api/cpp", {...cppKeys, action: "build", ...(restart ? {restart} : {})});
     }), "button primary");
@@ -4549,9 +4545,8 @@ function nativeRuntimePanel(project, {profile = "", sourceProfile = "", profiles
     }, true), "button primary");
     attachment.append(element("summary", "", "Attach or replace runtime"), engineLabel, dllLabel, sourceLabel,
         repoLabel, commitLabel, attach);
-    if (sourceProfile) body.append(cpp, setup);
-    body.append(info, controls, attachment, feedback, log);
-    panel.append(element("summary", "", profile ? "Profile runtime" : "AI runtime"), body);
+    body.append(cpp, setup, info, controls, attachment, feedback, log);
+    panel.append(element("summary", "", "AI runtime"), body);
     let busy = false, refreshTimer, previousJob = "", completedJob = "", ownsAttachment = false;
     let runtimeStatus, cppStatus, requirements, legacyBuild, prerequisiteError = "";
     let refreshId = 0, prerequisiteId = 0;
@@ -4567,7 +4562,6 @@ function nativeRuntimePanel(project, {profile = "", sourceProfile = "", profiles
             runtimeStatus = result;
             renderRuntime();
         }, failed);
-        if (!sourceProfile) return runtime;
         await Promise.all([runtime, api(cppUrl).then(result => {
             if (!current()) return;
             cppStatus = result;
@@ -4593,9 +4587,8 @@ function nativeRuntimePanel(project, {profile = "", sourceProfile = "", profiles
     }
     function perform(action) {
         return () => {
-            const owner = profile ? "profile" : "AI";
-            const changesAttachment = ["inherit", "stock", "remove"].includes(action);
-            if (ownsAttachment && changesAttachment && !confirm(`Remove this ${owner}’s saved DLL and source ZIP?`)) return;
+            const changesAttachment = action === "remove";
+            if (ownsAttachment && changesAttachment && !confirm("Remove this AI’s saved DLL and source ZIP?")) return;
             return run(() => api("/api/runtime", {...keys, action}), changesAttachment);
         };
     }
@@ -4627,10 +4620,9 @@ function nativeRuntimePanel(project, {profile = "", sourceProfile = "", profiles
     function renderRequirements() {
         updateCppButton();
         setup.replaceChildren();
-        if (!sourceProfile) return;
-        setup.append(element("p", "", `C++ sources for ${profileName(sourceProfile)}`));
+        setup.append(element("p", "", "C++ sources for this AI"));
         if (cppStatus?.enabled) {
-            setup.append(element("p", "path", `projects/${project}/profiles/${sourceProfile}/cpp`),
+            setup.append(element("p", "path", `projects/${project}/cpp`),
                 element("p", "muted", "A successful build replaces the DLL used by all profiles of this AI."));
         }
         if (cppStatus?.dll_stale) {
@@ -4661,7 +4653,7 @@ function nativeRuntimePanel(project, {profile = "", sourceProfile = "", profiles
     }
     function updateLegacyBuild() {
         const ready = requirements?.legacy_ready ?? requirements?.ready;
-        if (legacyBuild) legacyBuild.disabled = busy || (sourceProfile && (!ready || cppStatus?.busy));
+        if (legacyBuild) legacyBuild.disabled = busy || !ready || cppStatus?.busy;
     }
     function renderRuntime() {
         if (!visible()) return;
@@ -4671,8 +4663,8 @@ function nativeRuntimePanel(project, {profile = "", sourceProfile = "", profiles
         clearTimeout(refreshTimer);
         const generated = runtime?.build?.source_kind === "studio-cpp";
         const label = scope === "stock" ? "Stock BARbarian DLL" : generated ? "Generated DLL for all profiles"
-            : scope === "profile" ? "Custom profile runtime" : "Custom AI runtime";
-        ownsAttachment = scope === (profile ? "profile" : "project");
+            : "Custom AI runtime";
+        ownsAttachment = scope === "project";
         if (runtimeStatus) info.replaceChildren(element("p", "", label));
         if (runtime) {
             info.append(element("p", "muted", `${runtime.engine} · ${runtime.dll_sha256 ? "DLL attached" : "Source only"}`));
@@ -4688,16 +4680,11 @@ function nativeRuntimePanel(project, {profile = "", sourceProfile = "", profiles
                     element("p", "path", `Recoil commit ${runtime.build.engine_revision}`),
                     element("p", "path", runtime.build.compiler_image),
                     element("p", "path", `Source ZIP SHA-256 ${runtime.source_sha256}`));
-                if (runtime.build.source_profile) {
-                    inputs.append(element("p", "", `Built from the ${profileName(runtime.build.source_profile)} profile`));
-                }
                 info.append(inputs);
             }
         }
         controls.replaceChildren();
-        if (profile && !generated) {
-            controls.append(button("Use project default", perform("inherit")), button("Use stock DLL", perform("stock")));
-        } else if (!profile && ownsAttachment) controls.append(button("Remove AI runtime", perform("remove")));
+        if (ownsAttachment) controls.append(button("Remove AI runtime", perform("remove")));
         if (runtime?.dll_sha256) controls.append(download("dll", "Download DLL", "SkirmishAI.dll"));
         if (runtime?.source_sha256) controls.append(download("source", "Download native source", "source.zip"));
         legacyBuild = undefined;
@@ -4762,7 +4749,7 @@ function nativeRuntimePanel(project, {profile = "", sourceProfile = "", profiles
     panel.addEventListener("toggle", () => {
         if (panel.open) {
             void refresh();
-            if (sourceProfile) void checkRequirements();
+            void checkRequirements();
         } else clearTimeout(refreshTimer);
     });
     return panel;
@@ -4866,8 +4853,7 @@ function mergeProfiles(project, profile) {
             if (result.runtime?.differs || result.runtime?.selected) {
                 const runtime = result.runtime.selected;
                 const detail = runtime ? `${runtime.engine} · ${runtime.dll_sha256 || "source only"}` : "Stock BARbarian DLL";
-                const owner = result.runtime.ai ? "AI runtime" : `Native runtime from ${chosen}`;
-                results.append(element("p", "muted", `${owner} · ${detail}`));
+                results.append(element("p", "muted", `AI runtime · ${detail}`));
             }
             for (const [label, findings] of [["Validation errors", errors], ["Validation warnings", warnings]]) {
                 if (!findings.length) continue;
@@ -5023,7 +5009,7 @@ function manageProject() {
         const profileFeedback = workspaceFeedback();
         profiles.append(list, editor);
         let managedKey = state.profile || project.profiles[0]?.key;
-        let aiRuntime, sourceKey, sourceName;
+        const aiRuntime = nativeRuntimePanel(project.key);
 
         function showProfile() {
             const profile = project.profiles.find(item => item.key === managedKey);
@@ -5088,18 +5074,7 @@ function manageProject() {
             deletion.append(remove);
             if (remove.disabled) deletion.append(element("span", "muted", project.profiles.length <= 1
                 ? "A project must keep at least one profile." : "Choose another default before deleting this profile."));
-            editor.replaceChildren(heading, nameRow, actions,
-                nativeRuntimePanel(project.key, {profile: profile.key, profiles: project.profiles}), deletion);
-            if (sourceKey !== profile.key || sourceName !== profile.name) {
-                sourceKey = profile.key;
-                sourceName = profile.name;
-                const panel = nativeRuntimePanel(project.key, {sourceProfile: sourceKey, profiles: project.profiles});
-                if (aiRuntime) {
-                    panel.open = aiRuntime.open;
-                    aiRuntime.replaceWith(panel);
-                }
-                aiRuntime = panel;
-            }
+            editor.replaceChildren(heading, nameRow, actions, deletion);
         }
         function renderList() {
             const counts = new Map();
@@ -5182,8 +5157,8 @@ function manageProject() {
             mutate(event, async () => (await projectArchiveRequest(`/api/profile/import?${query}`, profileArchive.files[0])).json(),
                 "Profile imported.", profileImportFeedback);
         });
-        if (aiRuntime) box.append(aiRuntime);
-        box.append(disclosure("Import a profile", profileArchiveLabel, nameLabel, importProfile, profileImportFeedback),
+        box.append(aiRuntime,
+            disclosure("Import a profile", profileArchiveLabel, nameLabel, importProfile, profileImportFeedback),
             disclosure("Project settings", projectLabel, projectActions, projectDeletion, projectFeedback));
     }
     const importProject = disclosure("Import a project", archiveLabel, button("Import project ZIP", event => {
