@@ -1062,17 +1062,31 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         return matches[0]
 
     def _create_project(self, payload: dict[str, Any]) -> dict[str, str]:
-        self._require_fields(payload, ("bar_root", "source", "name"))
-        name = self._string(payload["name"], "name")
-        source = self._stock_source(payload)
-        with game_sources.stock_directory(source, self.server.projects_root) as stock:
-            created = projects.create_project(
-                self.server.projects_root,
-                name,
-                stock,
-                source_label=source.label,
-            )
-        result = {"project": created.name, "name": name.strip()}
+        template = self._string(payload["template"], "template") if "template" in payload else "bar"
+        if template == "scratch":
+            if set(payload) - {"template", "name"}:
+                raise ValueError("Invalid fields for the from-scratch AI template.")
+            self._require_fields(payload, ("name",))
+            name = self._string(payload["name"], "name")
+            created = projects.create_scratch_project(self.server.projects_root, name)
+            default_profile = "default"
+        elif template == "bar":
+            if set(payload) - {"bar_root", "source", "name", "template"}:
+                raise ValueError("Invalid fields for creating an AI from BAR.")
+            self._require_fields(payload, ("bar_root", "source", "name"))
+            name = self._string(payload["name"], "name")
+            source = self._stock_source(payload)
+            with game_sources.stock_directory(source, self.server.projects_root) as stock:
+                created = projects.create_project(
+                    self.server.projects_root,
+                    name,
+                    stock,
+                    source_label=source.label,
+                )
+            default_profile = "hard"
+        else:
+            raise ValueError("Choose a valid AI template.")
+        result = {"project": created.name, "profile": default_profile, "name": name.strip()}
         error = self._initialize_history(created)
         if error:
             result["history_error"] = error

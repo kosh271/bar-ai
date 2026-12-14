@@ -19,7 +19,7 @@ from app.installation import (
     remove,
     remove_installed,
 )
-from app.projects import clone_profile, create_project, rename_project, set_default_profile
+from app.projects import clone_profile, create_project, create_scratch_project, rename_project, set_default_profile
 
 
 TEST_DIR = Path(__file__).resolve().parent
@@ -428,6 +428,25 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(unmanaged["status"], "modified_externally")
         self.assertTrue(unmanaged["installed"])
         self.assertFalse(unmanaged["managed"])
+
+    def test_scratch_project_requires_native_build_before_install(self):
+        from app import native_build
+
+        scratch = create_scratch_project(self.project.parent, "Scratch AI")
+        wrong_engine = inspect_status(scratch, self.data, self.engine)
+        self.assertEqual(wrong_engine["status"], "incompatible_engine")
+
+        matching_stock = self.data / "engine" / native_build.ENGINE / "AI" / "Skirmish" / "BARb" / "stable"
+        matching_stock.mkdir(parents=True)
+        for name in ("AIInfo.lua", "AIOptions.lua", "SkirmishAI.dll"):
+            (matching_stock / name).write_bytes((self.stock / name).read_bytes())
+
+        status = inspect_status(scratch, self.data, native_build.ENGINE)
+        self.assertEqual(status["status"], "build_required")
+        self.assertFalse(status["installed"])
+        self.assertEqual(status["deployments"], [])
+        self.assertEqual(len(status["pending_profiles"]), 1)
+        self.assertEqual(status["pending_profiles"][0]["status"], "build_required")
 
 
 if __name__ == "__main__":

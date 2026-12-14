@@ -3955,9 +3955,14 @@ function render() {
     }
     if (!state.profile && state.page !== "match") {
         const empty = element("div", "panel");
+        const actions = element("div", "row");
+        actions.append(
+            button("New AI from BAR", () => createProject("", "bar"), "button primary"),
+            button("New AI from scratch", () => createProject("", "scratch"))
+        );
         empty.append(element("h2", "", "Create your first AI"),
-            element("p", "muted", "Start with a copy of the BARbarIAn hard profile from an installed game. The original game files stay unchanged."),
-            button("New AI from BAR", () => createProject(), "button primary"));
+            element("p", "muted", "Start with a copy of the BARbarIAn hard profile from an installed game, or create a minimal from-scratch native C++ AI. The original game files stay unchanged."),
+            actions);
         target.append(empty); return;
     }
     try {
@@ -4374,61 +4379,96 @@ function cloneProject() {
         }, "button primary"));
     showDialog("Create an AI", box);
 }
-function createProject(project = "") {
+function createProject(project = "", initialTemplate = "bar") {
     if (state.saving) { message("Wait for the save to finish.", true); return; }
     const box = element("div"), [nameLabel, name] = textInput(project ? "Profile name" : "AI name");
     const [rootLabel, root] = textInput("BAR installation folder", state.settings?.bar_root || state.defaultBarRoot, "C:\\Games\\Beyond-All-Reason");
     const sourceBox = element("div"), feedback = element("p", "muted");
     feedback.setAttribute("role", "status");
+    const description = element("p", "muted");
+    const barSection = element("div");
     let source = null;
     let searchRequest = 0;
+    let templateSelect = null;
     root.addEventListener("input", () => {
         searchRequest++;
         source = null;
         sourceBox.replaceChildren();
         feedback.textContent = "";
     });
-    box.append(element("p", "muted", "Select an installed game version to copy its working hard profile. The source and your existing AIs are not changed."),
-        nameLabel, rootLabel, button("Find installed game versions", async () => {
-            const request = ++searchRequest;
-            source = null;
-            sourceBox.replaceChildren();
-            feedback.textContent = "Finding installed game versions…";
-            try {
-                const result = await api("/api/sources", {bar_root: root.value});
-                if (request !== searchRequest) return;
-                source = element("select");
-                describeControl(source, "Choose the installed game to copy the Hard profile from. Different releases can ship different settings and scripts.");
-                const choices = [["", "Choose a game version"], ...result.sources.map(item => [item.label, item.label])];
-                selectOptions(source, choices, result.suggested || "");
-                const label = element("label", "field", "Source game version"); label.append(source);
-                sourceBox.replaceChildren(label);
-                feedback.textContent = result.suggested ? "Suggested from the last game log; verify it is the version you want." :
-                    result.sources.length ? "Choose the game version to copy." : "No installed game sources were found.";
-            } catch (error) {
-                if (request === searchRequest) feedback.textContent = errorText(error);
-            }
-        }), sourceBox, feedback, button(project ? "Create profile" : "Create AI", async event => {
-            if (state.saving) return;
-            const submit = event.currentTarget;
-            let started = false;
-            try {
-                if (!source || !source.value) throw Error("Find and choose an installed game version first.");
-                if (!confirmDiscard()) return;
-                state.saving = started = true; status(); submit.disabled = true;
+    barSection.append(rootLabel, button("Find installed game versions", async () => {
+        const request = ++searchRequest;
+        source = null;
+        sourceBox.replaceChildren();
+        feedback.textContent = "Finding installed game versions…";
+        try {
+            const result = await api("/api/sources", {bar_root: root.value});
+            if (request !== searchRequest) return;
+            source = element("select");
+            describeControl(source, "Choose the installed game to copy the Hard profile from. Different releases can ship different settings and scripts.");
+            const choices = [["", "Choose a game version"], ...result.sources.map(item => [item.label, item.label])];
+            selectOptions(source, choices, result.suggested || "");
+            const label = element("label", "field", "Source game version"); label.append(source);
+            sourceBox.replaceChildren(label);
+            feedback.textContent = result.suggested ? "Suggested from the last game log; verify it is the version you want." :
+                result.sources.length ? "Choose the game version to copy." : "No installed game sources were found.";
+        } catch (error) {
+            if (request === searchRequest) feedback.textContent = errorText(error);
+        }
+    }), sourceBox);
+    const barCopy = "Select an installed game version to copy its working hard profile. The source and your existing AIs are not changed.";
+    const scratchCopy = "Create a minimal native C++ SkirmishAI using Recoil's OOAICallback wrapper (no BARbarIAn code). Open Manage projects & profiles → AI runtime afterward to generate its DLL.";
+    if (!project) {
+        templateSelect = element("select");
+        selectOptions(templateSelect, [
+            ["bar", "BARbarIAn hard profile (from installed BAR)"],
+            ["scratch", "From-scratch native C++ AI (minimal Recoil template)"]
+        ], initialTemplate === "scratch" ? "scratch" : "bar");
+        const templateLabel = element("label", "field", "Starting point");
+        templateLabel.append(templateSelect);
+        const updateMode = () => {
+            const isScratch = templateSelect.value === "scratch";
+            description.textContent = isScratch ? scratchCopy : barCopy;
+            barSection.hidden = isScratch;
+            feedback.textContent = "";
+        };
+        templateSelect.addEventListener("change", updateMode);
+        updateMode();
+        box.append(description, templateLabel, nameLabel, barSection, feedback);
+    } else {
+        description.textContent = barCopy;
+        box.append(description, nameLabel, barSection, feedback);
+    }
+    box.append(button(project ? "Create profile" : "Create AI", async event => {
+        if (state.saving) return;
+        const submit = event.currentTarget;
+        let started = false;
+        try {
+            const isScratch = !project && templateSelect?.value === "scratch";
+            if (!isScratch && (!source || !source.value)) throw Error("Find and choose an installed game version first.");
+            if (!confirmDiscard()) return;
+            state.saving = started = true; status(); submit.disabled = true;
+            let result;
+            if (isScratch) {
+                result = await api("/api/create-project", {template: "scratch", name: name.value});
+            } else {
                 const input = {bar_root: root.value, source: source.value, name: name.value};
-                const result = project
+                result = project
                     ? await api("/api/project/manage", {...input, project, action: "create_profile"})
                     : await api("/api/create-project", input);
-                await refreshState(result.project, result.profile || "hard"); await loadProfile(); $("dialog").close();
-                const history = result.history_error ? "\nProject history unavailable: " + result.history_error : "";
-                message(`${project ? "Profile" : "AI"} created from the selected game version.` + history, !!history);
-            } catch (error) { feedback.textContent = errorText(error); }
-            finally {
-                if (started) { state.saving = false; status(); submit.disabled = false; }
             }
-        }, "button primary"));
-    showDialog(project ? "New profile from BAR" : "New AI from BAR", box);
+            await refreshState(result.project, result.profile || (isScratch ? "default" : "hard")); await loadProfile(); $("dialog").close();
+            const history = result.history_error ? "\nProject history unavailable: " + result.history_error : "";
+            const note = isScratch
+                ? "From-scratch C++ AI created. Open Manage projects & profiles → AI runtime to generate its DLL."
+                : `${project ? "Profile" : "AI"} created from the selected game version.`;
+            message(note + history, !!history);
+        } catch (error) { feedback.textContent = errorText(error); }
+        finally {
+            if (started) { state.saving = false; status(); submit.disabled = false; }
+        }
+    }, "button primary"));
+    showDialog(project ? "New profile from BAR" : "New AI", box);
 }
 async function projectArchiveRequest(url, file) {
     const response = await fetch(url, {

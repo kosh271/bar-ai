@@ -463,6 +463,24 @@ class MultiAIRosterScriptTests(unittest.TestCase):
         self.assertEqual(script_2v1.count("AllyTeam=0;"), 2)
         self.assertEqual(script_2v1.count("AllyTeam=1;"), 1)
 
+    def test_native_profile_load_satisfies_smoke_check_and_telemetry(self):
+        players = [
+            Player("ScratchAI", "1-0123456789abcdef", "default", "Armada", 0, "Scratch AI"),
+            Player("BARb", "stable", "hard", "Cortex", 1, "BARbarIAn"),
+        ]
+        log = "\n".join((
+            "[f=-000001] Skirmish AI <Scratch AI-1-0123456789abcdef>: Load profile: default",
+            "[f=-000001] Skirmish AI <Scratch AI-1-0123456789abcdef>: Scratch AI (0) initialized!",
+            "[f=-000001] Skirmish AI <BARbarIAn-stable>: Load script: LuaRules/Configs/BARb/stable/script/hard/main.as",
+            "[f=-000001] Skirmish AI <BARbarIAn-stable>: BARb 1.6.29 (1) Initialized!",
+        ))
+        self.assertEqual(headless._smoke_load_errors(log, players), [])
+        with tempfile.TemporaryDirectory() as directory:
+            summary = headless.match_telemetry(Path(directory), players, log, log)
+        self.assertEqual(summary["ai_script_errors"], 0)
+        self.assertEqual(summary["teams"][0]["profile_loaded"], "default")
+        self.assertEqual(summary["teams"][1]["profile_loaded"], "hard")
+
 
 if __name__ == "__main__":
     unittest.main()

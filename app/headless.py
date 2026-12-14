@@ -621,7 +621,7 @@ def _ai_telemetry() -> dict:
 def _count_script_diagnostic(team: dict, message: str) -> None:
     # A successful load contains an arbitrary filesystem path, which may itself
     # include words such as "failed" or "missing".
-    if message.lstrip().casefold().startswith("load script:"):
+    if message.lstrip().casefold().startswith(("load script:", "load profile:")):
         return
     if _AI_COMPILE_ERROR.search(message) or _AI_RUNTIME_ERROR.search(message):
         team["ai_script_errors"] += 1
@@ -636,6 +636,10 @@ def _ai_event(team: dict, message: str) -> None:
         parts = script.split("/")
         if len(parts) >= 2:
             team["profile_loaded"] = parts[-2]
+    elif message.casefold().startswith("load profile:"):
+        tokens = message.split(":", 1)[1].strip().split()
+        if tokens:
+            team["profile_loaded"] = tokens[0][:100]
     elif factory := _FACTORY.match(message):
         team["factory"] = factory[1][:500]
     elif opener := _OPENER.match(message):
@@ -784,6 +788,8 @@ def _smoke_load_errors(text: str, players: list[Player]) -> list[str]:
         path = match.group(2).strip().replace("\\", "/").casefold().split("/")
         if len(path) >= 2:
             loads.add((match.group(1).casefold(), path[-2]))
+    for match in re.finditer(r"Skirmish AI <([^>\r\n]+)>: Load profile:[ \t]*([^\s\r\n]+)", text, re.IGNORECASE):
+        loads.add((match.group(1).casefold(), match.group(2).casefold()))
     for tag, profile in sorted(expected):
         if (tag, profile) not in loads:
             errors.append(f"{tag}, profile {profile}: no script load was found.")

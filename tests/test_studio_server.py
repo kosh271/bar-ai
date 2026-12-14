@@ -1489,7 +1489,7 @@ class StudioServerTests(unittest.TestCase):
                 body={"bar_root": "C:/BAR", "source": source.label, "name": "Fresh AI"},
             )
             self.assertEqual(status, 200)
-            self.assertEqual(response, {"project": "FreshAI", "name": "Fresh AI"})
+            self.assertEqual(response, {"project": "FreshAI", "profile": "hard", "name": "Fresh AI"})
             self.assertEqual(discover.call_count, 2)
             self.assertEqual(listed.call_count, 2)
             extracted.assert_called_once_with(source, self.projects)
@@ -1509,6 +1509,30 @@ class StudioServerTests(unittest.TestCase):
             self.assertEqual(status, 400)
             self.assertIn("source is no longer available", error["error"])
             create.assert_not_called()
+
+    def test_create_project_with_scratch_template_initializes_minimal_cpp_project(self):
+        with patch("app.studio_server.StudioRequestHandler._initialize_history", return_value=None):
+            status, response, _ = self._request(
+                "/api/create-project", method="POST",
+                body={"template": "scratch", "name": "Scratch Bot"},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(response, {
+                "project": "ScratchBot",
+                "profile": "default",
+                "name": "Scratch Bot",
+            })
+            cpp_status_code, cpp_info, _ = self._request("/api/cpp?project=ScratchBot&profile=default")
+            self.assertEqual(cpp_status_code, 200)
+            self.assertTrue(cpp_info["enabled"])
+            self.assertTrue(cpp_info["valid"])
+
+            bad_status, bad_error, _ = self._request(
+                "/api/create-project", method="POST",
+                body={"template": "unknown", "name": "Bad Bot"},
+            )
+            self.assertEqual(bad_status, 400)
+            self.assertIn("valid AI template", bad_error["error"])
 
 
 class StudioInstallSeriesHistoryTests(unittest.TestCase):

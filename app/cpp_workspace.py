@@ -18,6 +18,10 @@ TEMPLATE = Path(__file__).with_name("templates") / "barbarian-cpp.zip"
 TEMPLATE_URL = "https://github.com/rlcevg/CircuitAI"
 # The BARb submodule of the Recoil release pinned by native_build.
 TEMPLATE_REVISION = "f4a6ca3ae096631894e194cfa9b4e8e53f4fb78c"
+SCRATCH_TEMPLATE = Path(__file__).with_name("templates") / "scratch-cpp"
+SCRATCH_SOURCE_LABEL = "From-scratch C++ template"
+SCRATCH_TEMPLATE_REVISION = "studio-scratch-cpp"
+TEMPLATES = ("barbarian", "scratch")
 _SOURCE_EXTENSIONS = frozenset({
     ".asm", ".c", ".cc", ".cmake", ".cpp", ".cxx", ".def", ".h", ".hh", ".hpp", ".hxx", ".in",
     ".inc", ".ipp", ".json", ".lua", ".md", ".rc", ".s", ".tpp", ".txt",
@@ -30,16 +34,37 @@ def enabled(profile: Path) -> bool:
     return os.path.lexists(profile / DIRECTORY)
 
 
-def enable(profile: Path) -> None:
+def enable(profile: Path, *, template: str = "barbarian") -> None:
+    if template not in TEMPLATES:
+        raise projects.ProjectError(f"Unsupported C++ template: {template}")
     destination = projects._unique_child(profile, DIRECTORY)
-    if not TEMPLATE.is_file():
+    if template == "barbarian" and not TEMPLATE.is_file():
         raise projects.ProjectError("Studio's BARbarIAn C++ template is missing.")
+    if template == "scratch" and not SCRATCH_TEMPLATE.is_dir():
+        raise projects.ProjectError("Studio's from-scratch C++ template is missing.")
     with tempfile.TemporaryDirectory(prefix=".staging-", dir=profile) as temporary:
         source = Path(temporary) / DIRECTORY
-        native_runtime.extract_source(TEMPLATE, source)
+        if template == "barbarian":
+            native_runtime.extract_source(TEMPLATE, source)
+        else:
+            files = source_files(SCRATCH_TEMPLATE)
+            for relative, item in files.items():
+                target = source / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(_read(item))
         source_files(source)
         projects._unique_child(profile, DIRECTORY)
         source.rename(destination)
+
+
+def source_provenance(profile: Path) -> tuple[str, str]:
+    try:
+        metadata = projects._read_metadata(profile / "profile.json", ("name",))
+    except projects.ProjectError:
+        metadata = {}
+    if metadata.get("source") == SCRATCH_SOURCE_LABEL or not (profile / DIRECTORY / "src" / "circuit").is_dir():
+        return "", SCRATCH_TEMPLATE_REVISION
+    return TEMPLATE_URL, TEMPLATE_REVISION
 
 
 def source_files(root: Path) -> dict[str, Path]:

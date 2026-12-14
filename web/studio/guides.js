@@ -4,7 +4,7 @@ window.StudioGuides = {
     overview: {
         intro: "Overview is the starting point for building and testing a BARbarIAn strategy in Beyond All Reason (BAR). The AI project is your editable copy, and its profiles are alternate strategies you can select when starting a match. Check the project and profile shown here before editing. Use the cards to find the settings you need, then validate, save, install, and test your changes.",
         brief: [
-            "Choose an AI project and profile in the sidebar. Use New AI from BAR to start from the installed game's BARbarIAn Hard profile.",
+            "Choose an AI project and profile in the sidebar. Use New AI to start from an installed game's BARbarIAn Hard profile or from the minimal native C++ template.",
             "Duplicate profile to try a variant inside the same AI, or use Create AI from this project to make a separate project.",
             "Choose a section based on what you want to observe. Opening controls first factory queues, Production changes later unit preferences, and Defense changes how the AI requests defensive structures.",
             "Return to Overview for Validate profile and use Review changes in the header. Close BAR, then use Save, install & test to write and deploy the files and open Test match. Set up the roster there and choose Queue match."

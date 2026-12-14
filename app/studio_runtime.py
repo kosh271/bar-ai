@@ -168,6 +168,7 @@ class RuntimeBuilds:
                     if cpp:
                         archive = scratch / "source.zip"
                         contents = cpp_workspace.capture(profile)
+                        source_url, source_revision = cpp_workspace.source_provenance(profile)
                     else:
                         native_runtime.copy_bundle(runtime, snapshot)
                         runtime = native_runtime.read(snapshot)
@@ -178,7 +179,7 @@ class RuntimeBuilds:
                     del contents
                     runtime = native_runtime.create_bundle(
                         snapshot, engine=native_build.ENGINE, recipe=native_build.RECIPE, source=archive,
-                        source_url=cpp_workspace.TEMPLATE_URL, source_revision=cpp_workspace.TEMPLATE_REVISION,
+                        source_url=source_url, source_revision=source_revision,
                     )
                 output = scratch / "built.dll"
                 options = {"managed": True, "image_cache": self.directory / "images"} if cpp else {}
