@@ -183,6 +183,7 @@ async function workshop(t, options = {}) {
         if (pathname === "/api/sources") return json({error: "Fixture installation could not be inspected."}, 400);
         if (pathname === "/api/match/logs") return json({offset: 0, next_offset: null, ends_with_newline: true,
             lines: lines.map(text => ({text: "[t=00:00:01.000] [f=1] " + text, category: "other"}))});
+        if (pathname === "/api/match/replay/copy") return json({path: `Fixture BAR/data/demos/${data.path.split("/").pop()}`});
         if (pathname === "/api/save") {
             fixture.files = data.files.map(file => ({...file, sha256: "fixture-saved"}));
             return json({files: fixture.files});
@@ -1111,6 +1112,30 @@ test("all faction pairings previews and saves exact counts across the selected m
     assert.equal(data.game_limit, undefined);
 });
 
+test("full coverage multiplies all faction pairings across selected maps and describes the budget", async t => {
+    const {page, requests} = await workshop(t, {content: {...content, maps: [...content.maps, {name: "Second Map"}]}});
+    await nav(page, "Tournaments & sweeps").press("Enter");
+    await page.getByRole("checkbox", {name: "Fixture AI · Hard"}).check();
+    await page.getByRole("checkbox", {name: "Fixture AI · Easy"}).check();
+    const faction = page.getByRole("combobox", {name: "Faction for Fixture AI · Hard"});
+    const budget = page.getByRole("combobox", {name: "Game budget"});
+    await budget.selectOption({label: "Full coverage"});
+    await faction.waitFor({state: "hidden"});
+    const count = page.getByRole("region", {name: "Match count"});
+    await count.getByText(/all 9 Armada, Cortex, and Legion faction pairings/i).waitFor();
+    await count.getByRole("status").filter({hasText: "18 games scheduled"}).waitFor();
+    await page.getByRole("button", {name: "Add Second Map", exact: true}).click();
+    await count.getByRole("status").filter({hasText: "36 games scheduled"}).waitFor();
+    const started = page.waitForResponse(response => response.url().endsWith("/api/experiment/start"));
+    await page.getByRole("button", {name: "Start experiment", exact: true}).press("Enter");
+    assert.equal((await started).status(), 200);
+    const {data} = requests.find(request => request.pathname === "/api/experiment/start");
+    assert.equal(data.limit_mode, "full_coverage");
+    assert.deepEqual(data.maps, ["Fixture Map", "Second Map"]);
+    assert.equal(data.games_per_faction_pair, undefined);
+    assert.equal(data.game_limit, undefined);
+});
+
 test("a saved tournament loads its exact schedule from the paged summary", async t => {
     const {page} = await workshop(t, {savedExperiment: {
         id: "fixture-saved", mode: "tournament", seed: 4321, start_options: startOptions,
@@ -1127,6 +1152,33 @@ test("a saved tournament loads its exact schedule from the paged summary", async
     await page.getByRole("cell", {name: "Fixture AI/hard (Legion)", exact: true}).waitFor();
     await page.getByText("Engine and content fingerprints", {exact: true}).press("Enter");
     await page.getByText("fixture-engine-digest", {exact: true}).waitFor();
+});
+
+test("experiment history game results copies a recorded replay to BAR demos when present", async t => {
+    const {page, requests} = await workshop(t, {savedExperiment: {
+        id: "fixture-replays", mode: "tournament", record_demo: true,
+        rankings: [
+            {id: "v1", label: "Fixture AI · hard · Armada"},
+            {id: "v2", label: "Other AI · easy · Cortex"},
+        ],
+        games: [
+            {index: 1, map: "Fixture Map", side1: "v1", side2: "v2", outcome: "side1",
+                run_id: "match-recorded", replays: [{path: "demos/game1.sdfz", size_bytes: 128}]},
+            {index: 2, map: "Fixture Map", side1: "v2", side2: "v1", outcome: "side2",
+                run_id: "match-unrecorded", replays: []},
+        ],
+    }});
+    await nav(page, "Tournaments & sweeps").press("Enter");
+    const history = page.locator("#experiment-history");
+    const table = history.getByRole("table", {name: "game results", exact: true});
+    const copyButtons = table.getByRole("button", {name: "Copy to BAR demos", exact: true});
+    assert.equal(await copyButtons.count(), 1);
+    const copied = page.waitForResponse(response => response.url().endsWith("/api/match/replay/copy"));
+    await copyButtons.first().click();
+    assert.equal((await copied).status(), 200);
+    await table.getByText("Copied to BAR demos", {exact: true}).waitFor();
+    const request = requests.find(item => item.pathname === "/api/match/replay/copy");
+    assert.deepEqual(request?.data, {run_id: "match-recorded", path: "demos/game1.sdfz"});
 });
 
 test("the saved leaderboard groups matchup headings and fits the available width", async t => {

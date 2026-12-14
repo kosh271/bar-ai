@@ -222,7 +222,7 @@ def _studio_preferences(value: object) -> dict:
         limit_mode = draft.get("limit_mode", "max_games")
         win_rate_step = draft.get("win_rate_step", 5)
         games_per_faction_pair = draft.get("games_per_faction_pair", 2)
-        if (limit_mode not in ("max_games", "coverage", "resolution", "faction_pairings")
+        if (limit_mode not in ("max_games", "coverage", "full_coverage", "resolution", "faction_pairings")
                 or type(win_rate_step) is not int or not 1 <= win_rate_step <= 100
                 or type(games_per_faction_pair) is not int or not 1 <= games_per_faction_pair <= 100):
             raise SettingsError("Invalid Studio tournament game budget.")

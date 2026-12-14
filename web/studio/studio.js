@@ -2931,15 +2931,7 @@ function trackedGameDetails(body, game) {
             try { await navigator.clipboard.writeText(path); message("Replay path copied."); }
             catch (error) { message(errorText(error), true); }
         }));
-        if (state.settings) actions.append(button("Copy to BAR demos", async event => {
-            const action = event.currentTarget;
-            action.disabled = true;
-            try {
-                const result = await api("/api/match/replay/copy", {run_id, path: replay.path});
-                message("Replay copied to " + result.path);
-            } catch (error) { message(errorText(error), true); }
-            finally { action.disabled = false; }
-        }));
+        if (state.settings) actions.append(copyReplayButton(run_id, replay.path));
         body.append(element("p", "path", path), actions);
     }
 }
@@ -3090,6 +3082,50 @@ function matchLogButton(runId, label = "View logs") {
             "Open the log for this run to search messages and inspect warnings, errors, or a crash.");
     }
     return element("span", "muted", "—");
+}
+
+function copyReplayButton(runId, replayPath, {inlineFeedback = false} = {}) {
+    const wrap = inlineFeedback ? element("div", "replay-copy-control") : null;
+    const feedback = inlineFeedback ? element("div", "muted") : null;
+    if (feedback) {
+        feedback.setAttribute("role", "status");
+        feedback.hidden = true;
+    }
+    const control = button("Copy to BAR demos", async event => {
+        const action = event.currentTarget;
+        action.disabled = true;
+        if (feedback) {
+            feedback.hidden = true;
+            feedback.className = "muted";
+            feedback.textContent = "";
+        }
+        try {
+            const result = await api("/api/match/replay/copy", {run_id: runId, path: replayPath});
+            message("Replay copied to " + result.path);
+            if (feedback) {
+                feedback.textContent = "Copied to BAR demos";
+                feedback.title = result.path;
+                feedback.hidden = false;
+            }
+        } catch (error) {
+            const text = errorText(error);
+            message(text, true);
+            if (feedback) {
+                feedback.className = "inline-error";
+                feedback.textContent = text;
+                feedback.hidden = false;
+            }
+        } finally {
+            action.disabled = !state.settings;
+        }
+    }, "action", "Copy the recorded replay into BAR's demos folder so the replay can appear in BAR.");
+    if (!state.settings) {
+        control.disabled = true;
+        control.title = "Save a BAR installation in AI install / remove before copying a replay.";
+    }
+    if (!wrap) return control;
+    wrap.append(control, feedback);
+    return wrap;
 }
 
 function renderSeriesScoreboard(container, scores = []) {
@@ -4556,6 +4592,10 @@ function nativeRuntimePanel(project, {profile = "", sourceProfile = "", profiles
         if (cppStatus?.enabled) {
             setup.append(element("p", "path", `projects/${project}/profiles/${sourceProfile}/cpp`),
                 element("p", "muted", "A successful build replaces the DLL used by all profiles of this AI."));
+        }
+        if (cppStatus?.dll_stale) {
+            setup.append(element("p", "notice warning",
+                "The built DLL is out of sync with the current C++ sources. Generate the DLL again to apply these files."));
         }
         if (cppStatus?.error) setup.append(element("p", "", cppStatus.error));
         if (requirements?.engine) {

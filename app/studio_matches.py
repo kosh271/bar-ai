@@ -1363,19 +1363,50 @@ class MatchService:
                 entry[field] = rows[offset:end]
         return {"experiment": entry, "total_games": total, "next_game_offset": end if end < total else None}
 
+    @staticmethod
+    def _game_replays(metadata: dict) -> list[dict]:
+        replays = metadata.get("replays")
+        if not isinstance(replays, list):
+            return []
+        result = []
+        for item in replays:
+            if not isinstance(item, dict):
+                continue
+            path = item.get("path")
+            if isinstance(path, str) and _REPLAY_PATH.fullmatch(path):
+                entry: dict[str, str | int] = {"path": path}
+                if type(item.get("size_bytes")) is int and item["size_bytes"] >= 0:
+                    entry["size_bytes"] = item["size_bytes"]
+                result.append(entry)
+        return result
+
     def _hydrate_experiment_artifacts(self, entry: dict) -> None:
         # Read legacy artifacts only for the selected experiment.
         games = entry.get("games")
-        for game in games[:100] if isinstance(games, list) else ():
+        if not isinstance(games, list):
+            return
+        record_demo = entry.get("record_demo")
+        limit = len(games) if record_demo is True else 100
+        for index, game in enumerate(games[:limit]):
             if not isinstance(game, dict):
                 continue
             run_id = game.get("run_id")
-            if (("side_totals" not in game or (entry.get("mode") == "sweep" and "telemetry_verified" not in game))
-                    and isinstance(run_id, str) and _RUN_ID.fullmatch(run_id)):
-                metadata = self._artifact_metadata(run_id)
+            if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
+                continue
+            needs_telemetry = index < 100 and (
+                "side_totals" not in game
+                or (entry.get("mode") == "sweep" and "telemetry_verified" not in game)
+            )
+            needs_replays = "replays" not in game and record_demo is not False and run_id.startswith("match-")
+            if not (needs_telemetry or needs_replays):
+                continue
+            metadata = self._artifact_metadata(run_id)
+            if needs_telemetry:
                 metrics = studio_experiments.telemetry_metrics(metadata)
                 game.setdefault("side_totals", metrics["side_totals"])
                 game.setdefault("telemetry_verified", metrics["telemetry_verified"])
+            if needs_replays:
+                game["replays"] = self._game_replays(metadata)
 
     @staticmethod
     def _refresh_legacy_promotion(entry: dict) -> None:
@@ -1575,10 +1606,10 @@ class MatchService:
             self._validate_parallel_games(parallel_games)
         if mode not in ("tournament", "sweep"):
             raise headless.MatchError("Choose tournament or sweep mode.")
-        if (limit_mode not in ("max_games", "coverage", "resolution", "faction_pairings")
+        if (limit_mode not in ("max_games", "coverage", "full_coverage", "resolution", "faction_pairings")
                 or (mode == "sweep" and limit_mode != "max_games")):
             raise headless.MatchError("Choose a valid game budget for the experiment.")
-        all_factions = limit_mode == "faction_pairings"
+        all_factions = limit_mode in ("faction_pairings", "full_coverage")
         if limit_mode == "max_games" and (type(game_limit) is not int or not 1 <= game_limit <= 100):
             raise headless.MatchError("The game count budget must be an integer from 1 to 100.")
         if limit_mode == "resolution" and (type(win_rate_step) is not int or not 1 <= win_rate_step <= 100):
@@ -1598,11 +1629,14 @@ class MatchService:
         if not isinstance(players, list) or not 2 <= len(players) <= 16:
             raise headless.MatchError("Choose 2 to 16 AI variants.")
         faction_comparisons = len(players) * (len(players) - 1) // 2 * len(_VALID_FACTIONS) ** 2
-        if all_factions:
+        if limit_mode == "faction_pairings":
             if type(games_per_faction_pair) is not int or not 1 <= games_per_faction_pair <= 100:
                 raise headless.MatchError("Choose 1 to 100 games per faction pairing.")
             if faction_comparisons * games_per_faction_pair > _MAX_FACTION_PAIRING_GAMES:
                 raise headless.MatchError(f"All faction pairings can schedule up to {_MAX_FACTION_PAIRING_GAMES:,} games.")
+        elif limit_mode == "full_coverage":
+            if faction_comparisons * len(maps) * 2 > _MAX_FACTION_PAIRING_GAMES:
+                raise headless.MatchError(f"Full coverage can schedule up to {_MAX_FACTION_PAIRING_GAMES:,} games.")
         if mode == "sweep" and (len(players) != 2 or not isinstance(sweep, dict)):
             raise headless.MatchError("Provide a source profile and opponent for the sweep.")
         if start_options is not None:
@@ -1636,7 +1670,7 @@ class MatchService:
                 experiment["start_options"] = start_options
             if limit_mode == "resolution":
                 experiment["win_rate_step"] = win_rate_step
-            if all_factions:
+            if limit_mode == "faction_pairings":
                 experiment["games_per_faction_pair"] = games_per_faction_pair
             if mode == "sweep":
                 experiment["promotion_policy"] = {"minimum_valid_pairs": studio_experiments.MIN_PROMOTION_PAIRS,
@@ -1736,12 +1770,15 @@ class MatchService:
                                        else 2 * (len(candidates) - 1))
                     total_games = games_per_round * pairs_per_matchup
                     single_games = 0
-                    if all_factions:
+                    if limit_mode == "faction_pairings":
                         total_games = faction_comparisons * games_per_faction_pair
                         single_games = faction_comparisons * (games_per_faction_pair % 2)
+                    elif limit_mode == "full_coverage":
+                        total_games = faction_comparisons * len(maps) * 2
                     planned = studio_experiments.matrix(
                         candidates, maps, mode, seed=seed, pairs_per_matchup=pairs_per_matchup,
-                        games_per_faction_pair=games_per_faction_pair if all_factions else None,
+                        games_per_faction_pair=games_per_faction_pair if limit_mode == "faction_pairings" else None,
+                        full_coverage=limit_mode == "full_coverage",
                     )
                     if limit_mode == "max_games":
                         planned = islice(planned, max(1, game_limit - game_limit % 2))
@@ -1828,6 +1865,7 @@ class MatchService:
                             "factions": [player.faction for player in match_players],
                             "archive_checksums": metadata.get("archive_checksums", {}),
                             "outcome": outcome, "run_id": run_id, "summary": summary[:4000],
+                            "replays": self._game_replays(metadata),
                             "simulated_limit": simulated_limit,
                             "elapsed_seconds": round(time.monotonic() - task.started, 2), **metrics,
                         }, logs

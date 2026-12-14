@@ -204,26 +204,48 @@ function experimentPlayer(choice, ally, faction = ally === 0 ? "Armada" : "Corte
     return {short_name, version, profile, faction, ally};
 }
 
+const TOURNAMENT_BUDGET_DESCRIPTIONS = Object.freeze({
+    coverage: "Minimum coverage schedules one mirrored pair (both starting sides) for every profile matchup on every selected map, using each profile's chosen faction setting. Adding maps increases the scheduled game count.",
+    full_coverage: "Full coverage schedules all 9 Armada, Cortex, and Legion faction pairings on both starting sides for every profile matchup on every selected map (up to 12,000 games). Every profile plays all three factions, and adding maps multiplies the scheduled game count.",
+    faction_pairings: "All faction pairings schedules a fixed number of games for each of the 9 Armada, Cortex, and Legion pairings in every profile matchup (up to 12,000 games) and spreads them across the selected maps. Adding maps distributes games across more maps without increasing the total; choose Full coverage to play every faction pairing on every map.",
+    resolution: "Win-rate resolution gives each profile matchup at least one mirrored pair per selected map and adds side-swapped pairs until every matchup has enough decided games for the requested win-rate step. Adding maps increases the total whenever map coverage exceeds the win-rate target.",
+    max_games: "Maximum games caps the minimum-coverage schedule at a fixed total number of games, rounded down to whole starting-side pairs (except a 1-game cap). Games cycle through matchups and selected maps until the cap is reached.",
+});
+
 function tournamentBudgetBreakdown(profiles, maps, kind, limit) {
+    const description = TOURNAMENT_BUDGET_DESCRIPTIONS[kind] || "";
     const matchups = profiles * (profiles - 1) / 2;
     const matchupLabel = `${matchups} matchup${matchups === 1 ? "" : "s"}`;
+    const mapLabel = `${maps} selected map${maps === 1 ? "" : "s"}`;
     const steps = [
         `${profiles} × (${profiles} − 1) ÷ 2 = ${matchups} distinct matchup${matchups === 1 ? "" : "s"}. Dividing by 2 counts each pairing once.`,
     ];
+    if (kind === "full_coverage") {
+        const factionCount = experimentFactions.length;
+        const pairings = factionCount ** 2;
+        const perPairing = 2 * maps;
+        const gameCount = matchups * pairings * perPairing;
+        const error = gameCount > 12000 ? "Full coverage can schedule up to 12,000 games." : "";
+        steps.push(`${factionCount} factions per profile × ${factionCount} opposing factions = ${pairings} faction pairings per matchup.`);
+        steps.push(`${mapLabel} × 2 starting sides = ${perPairing} games per faction pairing for full map coverage.`);
+        steps.push(`${matchupLabel} × ${pairings} faction pairings × ${maps} map${maps === 1 ? "" : "s"} × 2 starting sides = ${gameCount} games.`);
+        return {description, steps, total: `${gameCount} games ${error ? "requested" : "scheduled"}`, error,
+            note: error || "Every profile plays Armada, Cortex, and Legion in every combination on every selected map, with starting sides swapped within each pair."};
+    }
     if (kind === "faction_pairings") {
         const factionCount = experimentFactions.length;
         const pairings = factionCount ** 2;
         const gameCount = matchups * pairings * limit;
         const error = gameCount > 12000 ? "All faction pairings can schedule up to 12,000 games." : "";
         steps.push(`${factionCount} factions per profile × ${factionCount} opposing factions = ${pairings} faction pairings per matchup.`);
-        steps.push(`${matchupLabel} × ${pairings} faction pairings × ${limit} ${limit === 1 ? "game" : "games"} per pairing.`);
+        steps.push(`${matchupLabel} × ${pairings} faction pairings × ${limit} ${limit === 1 ? "game" : "games"} per pairing = ${gameCount} games, distributed across ${mapLabel}.`);
         const sideNote = limit % 2 ? " An odd count leaves one extra game per faction pairing without a starting-side swap." : "";
-        return {steps, total: `${gameCount} games ${error ? "requested" : "scheduled"}`, error,
-            note: error || `Games are distributed across the selected maps. Starting sides swap within each pair.${sideNote}`};
+        return {description, steps, total: `${gameCount} games ${error ? "requested" : "scheduled"}`, error,
+            note: error || `Games are distributed across ${mapLabel} rather than multiplied per map. Starting sides swap within each pair.${sideNote}`};
     }
     const coverageGames = 2 * maps;
     const fullCoverage = matchups * coverageGames;
-    steps.push(`${maps} selected map${maps === 1 ? "" : "s"} × 2 starting sides = ${coverageGames} games per matchup for full map coverage.`);
+    steps.push(`${mapLabel} × 2 starting sides = ${coverageGames} games per matchup for full map coverage.`);
     if (kind === "max_games") {
         steps.push(`${matchupLabel} × ${coverageGames} games per matchup = ${fullCoverage} games for full coverage.`);
         // Match the scheduler's one-game exception and keep other caps on whole pairs.
@@ -238,7 +260,7 @@ function tournamentBudgetBreakdown(profiles, maps, kind, limit) {
         const scheduled = Math.min(fullCoverage, cap);
         const missing = fullCoverage - scheduled;
         const total = `${scheduled} game${scheduled === 1 ? "" : "s"} scheduled`;
-        return {steps, total: missing ? `${total} · ${missing} unscheduled` : total, missing};
+        return {description, steps, total: missing ? `${total} · ${missing} unscheduled` : total, missing};
     }
 
     let perMatchup = coverageGames;
@@ -261,7 +283,7 @@ function tournamentBudgetBreakdown(profiles, maps, kind, limit) {
         note = `If all games are decided, one win changes a matchup’s win rate by ${about}${step} percentage ${actualStep === 1 ? "point" : "points"}.`;
     }
     const total = `${matchupLabel} × ${perMatchup} games per matchup = ${matchups * perMatchup} games scheduled`;
-    return {steps, total, note};
+    return {description, steps, total, note};
 }
 
 function experimentForm(content) {
@@ -299,8 +321,9 @@ function experimentForm(content) {
     const [factionGamesLabel, factionGames] = experimentNumber("Games per faction pairing", setups.tournament.games_per_faction_pair, 1, 100);
     describeControl(factionGames, "Schedule this many games for each of the nine faction pairings in every profile matchup. The count is shared across the selected maps. Even counts give both profiles the same number of starts on each side for each pairing.");
     const budgetOptions = [
-        ["coverage", "Minimum coverage", "Plays both starting sides for every profile matchup on every selected map."],
-        ["faction_pairings", "All faction pairings", "Schedules a set number of games for each faction combination in every profile matchup."],
+        ["coverage", "Minimum coverage", "Plays both starting sides for every profile matchup on every selected map using each profile's chosen faction."],
+        ["full_coverage", "Full coverage", "Plays all nine faction pairings on both starting sides for every profile matchup on every selected map."],
+        ["faction_pairings", "All faction pairings", "Schedules a fixed number of games per faction pairing in every profile matchup and spreads them across the selected maps."],
         ["resolution", "Win-rate resolution", "Adds games to each profile matchup for the selected win-rate step."],
         ["max_games", "Maximum games", "Caps the total number of games."],
     ];
@@ -321,11 +344,12 @@ function experimentForm(content) {
     coverage.setAttribute("aria-labelledby", "experiment-budget-heading");
     const budgetHeading = element("h3", "", "Match count");
     budgetHeading.id = "experiment-budget-heading";
+    const budgetSummary = element("p", "experiment-budget-summary");
     const budgetSteps = element("ol");
     const budgetTotal = element("p", "experiment-budget-total");
     budgetTotal.setAttribute("role", "status");
     const budgetNote = element("p", "muted");
-    coverage.append(budgetHeading, budgetSteps, budgetTotal, budgetNote);
+    coverage.append(budgetHeading, budgetSummary, budgetSteps, budgetTotal, budgetNote);
     const starting = startingConditions(setups[mode].start_options, options => {
         setups[mode].start_options = options;
         saveDraft();
@@ -336,13 +360,25 @@ function experimentForm(content) {
         gamesLabel.hidden = games.disabled = kind !== "max_games";
         resolutionLabel.hidden = resolution.disabled = kind !== "resolution";
         factionGamesLabel.hidden = factionGames.disabled = kind !== "faction_pairings";
-        setFactionMode(kind === "faction_pairings");
+        setFactionMode(kind === "faction_pairings" || kind === "full_coverage");
     }
     function updateCoverage() {
-        coverage.hidden = mode !== "tournament" || candidates.size < 2 || !tournamentMaps.size ||
-            [games, resolution, factionGames].some(input => !input.disabled && !input.validity.valid);
+        coverage.hidden = mode !== "tournament";
         if (coverage.hidden) return;
         const kind = setups.tournament.limit_mode;
+        budgetSummary.textContent = TOURNAMENT_BUDGET_DESCRIPTIONS[kind] || "";
+        const ready = candidates.size >= 2 && tournamentMaps.size > 0 &&
+            ![games, resolution, factionGames].some(input => !input.disabled && !input.validity.valid);
+        budgetSteps.hidden = !ready;
+        budgetTotal.hidden = !ready;
+        if (!ready) {
+            budgetSteps.replaceChildren();
+            budgetTotal.textContent = "";
+            budgetTotal.classList.remove("inline-error");
+            budgetNote.hidden = false;
+            budgetNote.textContent = "Select at least 2 profiles and 1 map with a valid budget limit to calculate the match count.";
+            return;
+        }
         const limitInput = {resolution, faction_pairings: factionGames, max_games: games}[kind];
         const {steps, total, missing, note, error} = tournamentBudgetBreakdown(candidates.size, tournamentMaps.size, kind, limitInput?.valueAsNumber);
         budgetSteps.replaceChildren(...steps.map(step => element("li", "", step)));
@@ -597,9 +633,12 @@ function experimentForm(content) {
                 if (candidates.size < 2 || candidates.size > 16) throw Error("Select 2 to 16 distinct profiles.");
                 payload.limit_mode = setups.tournament.limit_mode;
                 if (!resolution.disabled) payload.win_rate_step = resolution.valueAsNumber;
-                if (!factionGames.disabled) {
-                    payload.games_per_faction_pair = factionGames.valueAsNumber;
-                    const {error} = tournamentBudgetBreakdown(candidates.size, maps.size, payload.limit_mode, payload.games_per_faction_pair);
+                if (!factionGames.disabled) payload.games_per_faction_pair = factionGames.valueAsNumber;
+                if (payload.limit_mode === "faction_pairings" || payload.limit_mode === "full_coverage") {
+                    const {error} = tournamentBudgetBreakdown(
+                        candidates.size, maps.size, payload.limit_mode,
+                        payload.limit_mode === "faction_pairings" ? payload.games_per_faction_pair : undefined
+                    );
                     if (error) throw Error(error);
                 }
                 payload.players = Array.from(candidates, ([choice, faction], index) =>
@@ -983,7 +1022,13 @@ function experimentResults(experiment, openSections = null, opponentColumns = nu
     if (experiment.start_options) box.append(element("p", "muted", startingConditionsText(experiment.start_options)));
     if (experiment.seed !== undefined) box.append(element("p", "muted", `Schedule seed ${experiment.seed}`));
     const coverage = experiment.coverage;
-    if (experiment.limit_mode === "faction_pairings" && coverage) {
+    if (experiment.limit_mode === "full_coverage" && coverage) {
+        const mapCount = experiment.maps?.length || 0;
+        box.append(element("p", "muted",
+            `Full coverage across ${mapCount} ${mapCount === 1 ? "map" : "maps"} (all 9 faction pairings per map) · ` +
+            `${coverage.completed_games} / ${coverage.scheduled_games} games completed · ` +
+            `${coverage.completed_pairs} / ${coverage.scheduled_pairs} mirrored pairs completed`));
+    } else if (experiment.limit_mode === "faction_pairings" && coverage) {
         const count = experiment.games_per_faction_pair;
         box.append(element("p", "muted",
             `${count} ${count === 1 ? "game" : "games"} planned per faction pairing · ` +
@@ -1071,14 +1116,21 @@ function experimentResults(experiment, openSections = null, opponentColumns = nu
     const games = experiment.games || [];
     if (games.length) {
         box.append(experimentMatchupMatrices(experiment, openSections, opponentColumns, grids));
-        const table = experimentTable(["Game", "Map", "Matchup", "Resources", "Damage dealt", "Game time", "Script errors", "Logs"]);
+        const table = experimentTable(["Game", "Map", "Matchup", "Resources", "Damage dealt", "Game time", "Script errors", "Logs", "Replay"]);
         table.classList.add("experiment-game-results");
         table.tHead.rows[0].cells[3].title = "Metal produced + energy produced / 60. Sorting uses both sides combined.";
         table.tHead.rows[0].cells[4].title = "Sorting uses both sides' damage combined.";
         const labels = new Map(finalists.map(row => [row.id, row.label]));
         for (const game of games) {
-            const tr = element("tr"), logs = element("td");
+            const tr = element("tr"), logs = element("td"), replayCell = element("td", "experiment-replay-cell");
             logs.append(matchLogButton(game.run_id));
+            const replays = typeof game.run_id === "string" && game.run_id.startsWith("match-")
+                ? (game.replays || []).filter(item => typeof item?.path === "string" && item.path) : [];
+            if (replays.length) {
+                for (const item of replays) replayCell.append(copyReplayButton(game.run_id, item.path, {inlineFeedback: true}));
+            } else {
+                replayCell.append(element("span", "muted", "—"));
+            }
             const scriptErrors = game.unassigned_script_errors
                 ? `${game.script_errors} (${game.unassigned_script_errors} unassigned)` : game.script_errors ?? 0;
             const matchup = element("td", "game-matchup");
@@ -1101,7 +1153,7 @@ function experimentResults(experiment, openSections = null, opponentColumns = nu
             const phase = {timeout: "Timed out", failed: "Failed", cancelled: "Cancelled"}[game.outcome];
             if (phase) time.append(element("div", "muted", phase));
             tr.append(element("td", "", String(game.index)), element("td", "", game.map),
-                matchup, ...stats, time, element("td", "", String(scriptErrors)), logs);
+                matchup, ...stats, time, element("td", "", String(scriptErrors)), logs, replayCell);
             const outcome = {side1: "Side 1 won", side2: "Side 2 won", draw: "Draw", timeout: "Timeout"}[game.outcome];
             gridData(tr, {
                 0: game.index, 3: gridCombined(game.side_totals, "resources"), 4: gridCombined(game.side_totals, "damage"),
@@ -1112,7 +1164,7 @@ function experimentResults(experiment, openSections = null, opponentColumns = nu
         const details = element("details", "experiment-results-details");
         details.dataset.section = "games";
         details.open = openSections?.has("games") ?? true;
-        details.append(element("summary", "", `Game results (${games.length})`), experimentTableWrap(table, "game results", grids, [7]));
+        details.append(element("summary", "", `Game results (${games.length})`), experimentTableWrap(table, "game results", grids, [7, 8]));
         box.append(details);
     }
     return box;

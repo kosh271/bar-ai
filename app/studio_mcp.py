@@ -475,7 +475,7 @@ def create_server(studio: StudioClient):
         sweep: Sweep | None = None, seed: int | None = None,
         parallel_games: int | None = None, start_options: StartOptions | None = None,
         record_demo: bool = False,
-        limit_mode: Literal["max_games", "coverage", "resolution", "faction_pairings"] = "max_games",
+        limit_mode: Literal["max_games", "coverage", "full_coverage", "resolution", "faction_pairings"] = "max_games",
         win_rate_step: int | None = None, games_per_faction_pair: int | None = None,
     ) -> dict[str, Any]:
         """Start a round-robin tournament or numeric parameter sweep. Players use short_name, version, profile,
@@ -484,10 +484,11 @@ def create_server(studio: StudioClient):
         line and column, and numeric values. Supply the last-read file sha256 to guard the literal
         selection against concurrent edits. game_minutes is simulated per game. real_time_seconds caps the whole
         run and is optional for tournaments. Use game_limit with max_games, coverage for one side-swapped pair
-        per matchup and map, or resolution with win_rate_step in percentage points and enough mirrored games
-        per matchup across the maps. Use faction_pairings with games_per_faction_pair to give each profile
+        per matchup and map, full_coverage for one side-swapped pair for every one of the nine faction pairings
+        per matchup on every selected map, or resolution with win_rate_step in percentage points and enough mirrored
+        games per matchup across the maps. Use faction_pairings with games_per_faction_pair to give each profile
         all three factions and schedule exactly that many games for each of the nine faction assignments per
-        profile matchup across the selected maps. If supplied, parallel_games changes the shared limit for concurrent games.
+        profile matchup distributed across the selected maps. If supplied, parallel_games changes the shared limit for concurrent games.
         Poll get_run_status for preparation errors, progress, and the experiment ID."""
         return _status(studio.request("/api/experiment/start", {
             **studio.installation(), "game": game, "maps": maps,

@@ -1151,6 +1151,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         job = builds.cpp_job(project.name, profile.name, selected=selected)
         running = builds.job
         result = {"project": project.name, "profile": profile.name, "enabled": enabled, "valid": False,
+                  "dll_stale": False,
                   "build": dict(job) if job else None,
                   "busy": bool(running and running["state"] == "running" and running is not job)}
         if enabled:
@@ -1160,6 +1161,14 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 result["error"] = str(error)
             else:
                 result.update(valid=True, source_files=len(files))
+                try:
+                    runtime = native_runtime.attached(project)
+                except (OSError, projects.ProjectError):
+                    runtime = None
+                if (runtime is not None and runtime.from_cpp and runtime.dll is not None
+                        and runtime.source is not None
+                        and runtime.build.get("source_profile") in (None, profile.name)):
+                    result["dll_stale"] = not cpp_workspace.matches_source_archive(profile, runtime.source, files=files)
         return result
 
     def _cpp_get(self, query: str, *, selected: bool) -> dict:

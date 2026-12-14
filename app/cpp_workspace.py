@@ -8,6 +8,7 @@ from pathlib import Path
 import stat
 import tempfile
 import zipfile
+import zlib
 
 from . import native_runtime, projects
 
@@ -114,6 +115,26 @@ def write_snapshot(contents: dict[str, bytes], archive: Path) -> None:
         for relative, data in contents.items():
             # ZIP member dates default to the fixed ZIP epoch, independent of checkout times.
             output.writestr(zipfile.ZipInfo(relative), data, compress_type=zipfile.ZIP_DEFLATED)
+
+
+def matches_source_archive(profile: Path, archive: Path, *, files: dict[str, Path] | None = None) -> bool:
+    """Return whether a profile's C++ files match a built runtime's source ZIP byte-for-byte."""
+    current = source_files(profile / DIRECTORY) if files is None else files
+    try:
+        with zipfile.ZipFile(archive) as source:
+            entries = {info.filename: info for info in source.infolist() if not info.is_dir()}
+            if entries.keys() != current.keys():
+                return False
+            for relative, path in current.items():
+                info = entries[relative]
+                data = _read(path)
+                if len(data) != info.file_size or (zlib.crc32(data) & 0xFFFFFFFF) != info.CRC:
+                    return False
+                if source.read(info) != data:
+                    return False
+    except (OSError, zipfile.BadZipFile, zlib.error, RuntimeError, EOFError, projects.ProjectError):
+        return False
+    return True
 
 
 def _source_path(profile: Path, relative: str) -> Path:

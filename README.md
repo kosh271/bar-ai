@@ -105,8 +105,11 @@ round-robin tournament drafts remember their own starting conditions. Parameter
 sweeps also have separate starting conditions. The selected settings apply to
 the smoke test and every game in the run. The results show the recorded settings.
 
-Tournaments offer four game budgets. **Minimum coverage** schedules both
-starting sides for every profile pairing on every selected map. **All faction
+Tournaments offer five game budgets. **Minimum coverage** schedules both
+starting sides for every profile pairing on every selected map using each
+profile's chosen faction setting. **Full coverage** schedules both starting
+sides for all nine Armada, Cortex, and Legion assignments in every profile
+matchup on every selected map, up to 12,000 games in total. **All faction
 pairings** lets you set 1–100 games for each of the nine Armada, Cortex, and
 Legion assignments in every profile matchup, up to 12,000 games in total.
 The games for each assignment are spread across the selected map pool.
