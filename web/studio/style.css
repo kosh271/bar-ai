@@ -759,6 +759,70 @@ dialog:has(.played-game-details) { max-width: 1120px; }
 .played-game-details h3 { margin-top: 24px; }
 .played-game-details .table-wrap { border: 1px solid var(--line); border-radius: 8px; }
 .played-game-number { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.legacy-native-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+}
+.legacy-native-banner-copy {
+    flex: 1 1 280px;
+}
+.legacy-native-dialog {
+    display: grid;
+    gap: 12px;
+}
+.legacy-native-dialog p {
+    margin: 0;
+}
+.legacy-native-auto {
+    margin-bottom: 0;
+    padding: 16px;
+}
+.legacy-native-auto ul {
+    margin: 8px 0 12px;
+    padding-left: 20px;
+}
+.legacy-native-section {
+    display: grid;
+    gap: 8px;
+}
+.legacy-native-section h3 {
+    margin: 4px 0 0;
+}
+.legacy-native-item {
+    display: grid;
+    gap: 8px;
+    padding: 13px 15px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: #141d27;
+}
+.legacy-split-form {
+    display: grid;
+    gap: 10px;
+    padding: 12px;
+    border-top: 1px solid var(--line);
+    margin-top: 4px;
+}
+.legacy-split-form[hidden] {
+    display: none;
+}
+.legacy-split-form .field {
+    margin: 0;
+}
+.legacy-split-checkbox {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: #c3d0db;
+}
+.legacy-native-footer {
+    justify-content: flex-end;
+    padding-top: 6px;
+}
 @media (max-width:600px){
     .workspace-profiles {
         grid-template-columns:minmax(0,1fr);

@@ -38,10 +38,10 @@ async function workshop(t, options = {}) {
     const fixture = {
         snapshot: {state: "idle"},
         preferences: options.preferences,
-        project: options.newProject ? [] : [{
+        project: options.newProject ? [] : (options.projects ?? [{
             key: "fixture", name: "Fixture Project", history_error: "Fixture history unavailable",
             default_profile: "hard", profiles: options.profiles ?? [{key: "hard", name: "Hard"}]
-        }],
+        }]),
         files: options.files ?? [{path: openingPath, text: commander, sha256: "fixture-original"}],
         cpp: {enabled: false, build: null, prerequisites: {
             ready: true, engine: "recoil_2026.09.03",
@@ -135,6 +135,18 @@ async function workshop(t, options = {}) {
             if (data.action === "set_default") project.default_profile = profile.key;
             if (data.action === "delete_profile") project.profiles = project.profiles.filter(item => item !== profile);
             return json({project: project.key, profile: data.action === "delete_profile" ? "" : profile.key});
+        }
+        if (pathname === "/api/project/migrate-native") {
+            const project = fixture.project.find(item => item.key === data.project);
+            const steps = project?.legacy_native?.auto_upgrade_steps ?? [`Applied ${data.action}`];
+            if (project) delete project.legacy_native;
+            return json({
+                project: data.project,
+                action: data.action,
+                summary: "Updated project to the AI-level C++/DLL layout.",
+                steps,
+                legacy_native: null
+            });
         }
         if (pathname === "/api/match/cache") return json({content: options.content ?? content});
         if (pathname === "/api/match/status") return json(fixture.snapshot);
@@ -1211,4 +1223,67 @@ test("the saved leaderboard groups matchup headings and fits the available width
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375);
     await history.getByText("Matchup matrices", {exact: true}).press("Enter");
     assert.equal(await pairings.isVisible(), false);
+});
+
+test("legacy per-profile native project auto-opens migration dialog, supports do-nothing banner, and auto-upgrades on switch", async t => {
+    const legacyInfo = {
+        has_project_cpp: false,
+        has_project_runtime: false,
+        legacy_receipt: null,
+        profile_cpp: [{key: "hard", name: "Hard", path: "profiles/hard/cpp", link: false}],
+        profile_runtimes: [],
+        stock_overrides: [],
+        can_auto_upgrade: true,
+        auto_upgrade_steps: ["Move profiles/hard/cpp to cpp"]
+    };
+    const {page, requests} = await workshop(t, {
+        projects: [
+            {
+                key: "modern", name: "Modern AI", history_error: "Fixture history unavailable",
+                default_profile: "hard", profiles: [{key: "hard", name: "Hard"}, {key: "easy", name: "Easy"}]
+            },
+            {
+                key: "legacy", name: "Legacy AI", history_error: "Fixture history unavailable",
+                default_profile: "hard", profiles: [{key: "hard", name: "Hard"}, {key: "easy", name: "Easy"}],
+                legacy_native: legacyInfo
+            }
+        ],
+        preferences: {workspace: {project: "legacy", profile: "hard"}}
+    });
+
+    const dialog = page.locator("dialog#dialog");
+    await dialog.getByRole("heading", {name: "Update project layout · Legacy AI"}).waitFor();
+    await dialog.getByRole("button", {name: "Do nothing for now"}).click();
+    assert.equal(await dialog.evaluate(node => node.open), false);
+
+    const banner = page.locator(".legacy-native-banner");
+    await banner.getByText("Legacy per-profile C++/DLL layout detected.", {exact: true}).waitFor();
+
+    // Switching profiles inside the same project does not reopen the dismissed dialog.
+    await page.locator("#profile").selectOption("easy");
+    await page.waitForTimeout(100);
+    assert.equal(await dialog.evaluate(node => node.open), false);
+
+    // Reopening from the banner works.
+    await banner.getByRole("button", {name: "Review & update layout"}).click();
+    await dialog.getByRole("heading", {name: "Update project layout · Legacy AI"}).waitFor();
+    await dialog.getByRole("button", {name: "Do nothing for now"}).click();
+
+    // Switch to modern AI (no dialog), then reload on modern AI and switch to legacy AI via #project.
+    await page.locator("#project").selectOption("modern");
+    assert.equal(await page.locator(".legacy-native-banner").count(), 0);
+    assert.equal(await dialog.evaluate(node => node.open), false);
+
+    await page.reload();
+    await page.locator("#project").selectOption("legacy");
+    await dialog.getByRole("heading", {name: "Update project layout · Legacy AI"}).waitFor();
+    await dialog.getByRole("button", {name: "Update project automatically"}).click();
+
+    await dialog.getByRole("heading", {name: "Project updated · Legacy AI"}).waitFor();
+    await dialog.getByText("Move profiles/hard/cpp to cpp", {exact: true}).waitFor();
+    await dialog.getByRole("button", {name: "Done"}).click();
+    assert.equal(await page.locator(".legacy-native-banner").count(), 0);
+
+    const migrateReq = requests.find(item => item.pathname === "/api/project/migrate-native");
+    assert.deepEqual(migrateReq?.data, {project: "legacy", action: "auto_upgrade"});
 });

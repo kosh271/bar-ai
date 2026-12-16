@@ -19,6 +19,7 @@ const START_BOX_LABELS = new Map(START_BOX_OPTIONS.map(([value, label]) => [valu
 const DEFAULT_START_OPTIONS = Object.freeze({...QUICKSTART_DEFAULTS, start_box: "default"});
 const state = {
     projects: [], projectIssues: [], project: "", profile: "", files: [], page: "overview",
+    dismissedLegacyNative: new Set(),
     layer: {}, factory: "", situation: "land", response: "", file: "",
     settings: null, defaultBarRoot: "", catalog: null, unitNames: new Map(), icons: {available: false, message: "", cache: new Map()}, saving: false, history: [], installStatus: null,
     experiments: {history: [], historyOffset: 0, historyNext: null, selected: "", error: "",
@@ -747,6 +748,8 @@ function overview(target) {
     info.append(actions);
     actions.append(button("Validate profile", () => showValidation(C.validateProfile(state.files, state.catalog))));
     if (selectedProject()?.history_error) info.append(notice("Project history unavailable: " + selectedProject().history_error, true));
+    const legacyBanner = legacyNativeBanner(selectedProject());
+    if (legacyBanner) info.append(legacyBanner);
     info.append(notice("Compatibility is not verified against the selected DLL. Settings and scripts can behave differently between AI versions."));
     target.append(info);
     const grid = element("div", "grid");
@@ -5157,6 +5160,8 @@ function manageProject() {
             mutate(event, async () => (await projectArchiveRequest(`/api/profile/import?${query}`, profileArchive.files[0])).json(),
                 "Profile imported.", profileImportFeedback);
         });
+        const legacyBanner = legacyNativeBanner(project);
+        if (legacyBanner) box.append(legacyBanner);
         box.append(aiRuntime,
             disclosure("Import a profile", profileArchiveLabel, nameLabel, importProfile, profileImportFeedback),
             disclosure("Project settings", projectLabel, projectActions, projectDeletion, projectFeedback));
@@ -5309,6 +5314,372 @@ function projectInventoryIssues() {
     return panel;
 }
 
+let legacyNativeDialogProject = "";
+
+function maybeShowLegacyNativeDialog({force = false} = {}) {
+    const project = selectedProject();
+    if (!project?.legacy_native) return;
+    if (!force && (state.dismissedLegacyNative.has(project.key) || $("dialog").open)) return;
+    legacyNativeDialog(project);
+}
+
+function legacyNativeBanner(project) {
+    const legacy = project?.legacy_native;
+    if (!legacy) return null;
+    const parts = [];
+    if (legacy.legacy_receipt) parts.push("a legacy runtime receipt");
+    if (legacy.profile_cpp.length) {
+        parts.push(`${legacy.profile_cpp.length} per-profile C++ folder${legacy.profile_cpp.length === 1 ? "" : "s"}`);
+    }
+    if (legacy.profile_runtimes.length) {
+        parts.push(`${legacy.profile_runtimes.length} per-profile native runtime${legacy.profile_runtimes.length === 1 ? "" : "s"}`);
+    }
+    if (legacy.stock_overrides.length) {
+        parts.push(`${legacy.stock_overrides.length} stock DLL override${legacy.stock_overrides.length === 1 ? "" : "s"}`);
+    }
+    const banner = element("div", "notice warning legacy-native-banner");
+    const copy = element("div", "legacy-native-banner-copy");
+    copy.append(
+        element("strong", "", "Legacy per-profile C++/DLL layout detected. "),
+        document.createTextNode(
+            `This project still has ${parts.join(", ")}. C++ sources and native DLLs now live at the AI project root.`
+        )
+    );
+    const actions = element("div", "row");
+    actions.append(button("Review & update layout", () => legacyNativeDialog(project), "button primary"));
+    banner.append(copy, actions);
+    return banner;
+}
+
+function legacyNativeDialog(project, {noticeText = "", createdProject = null} = {}) {
+    const legacy = project?.legacy_native;
+    if (!legacy) return;
+    legacyNativeDialogProject = project.key;
+    const box = element("div", "workspace-manager legacy-native-dialog");
+    const feedback = workspaceFeedback();
+    if (noticeText) showWorkspaceFeedback(feedback, noticeText);
+
+    box.append(
+        element("p", "",
+            `This branch stores C++ sources (cpp/) and native DLL runtimes (runtime/) once per AI project (${project.key}/) instead of inside individual profiles. Update ${project.name} so builds, installs, and ZIP exports work cleanly.`),
+        element("p", "muted",
+            "Automatic updates create a Project History backup checkpoint when Git history is available, or you can choose Do nothing for now and update later from Overview.")
+    );
+
+    const actionButtons = [];
+    async function runMigration(payload, confirmPrompt = "") {
+        if (state.saving) return;
+        if (confirmPrompt && !confirm(confirmPrompt)) return;
+        state.saving = true;
+        status();
+        for (const control of actionButtons) control.disabled = true;
+        showWorkspaceFeedback(feedback, "Updating project layout…");
+        try {
+            const result = await api("/api/project/migrate-native", {project: project.key, ...payload});
+            const nextProfile = result.removed_profile === state.profile ? "" : state.profile;
+            const selection = await refreshState(state.project, nextProfile, {deferSelection: true});
+            selectWorkspace(selection.project, selection.profile);
+            await loadInstallStatus();
+            await loadProfile(selection.profile, selection.project);
+            const updated = selectedProject();
+            if (!updated?.legacy_native) {
+                state.dismissedLegacyNative.delete(project.key);
+                legacyNativeDialogProject = "";
+                showLegacyMigrationComplete(project.name, result);
+                return;
+            }
+            legacyNativeDialog(updated, {
+                noticeText: result.checkpoint_error
+                    ? `${result.summary} (Backup checkpoint skipped: ${result.checkpoint_error})`
+                    : result.summary,
+                createdProject: result.created_project || null
+            });
+        } catch (error) {
+            showWorkspaceFeedback(feedback, errorText(error));
+            for (const control of actionButtons) control.disabled = false;
+        } finally {
+            state.saving = false;
+            status();
+        }
+    }
+
+    function registerButton(label, handler, cls = "button") {
+        const btn = button(label, handler, cls);
+        actionButtons.push(btn);
+        return btn;
+    }
+
+    if (createdProject) {
+        const createdNotice = element("div", "notice legacy-native-created");
+        createdNotice.append(
+            document.createTextNode(`Created new AI project ${createdProject.name} (${createdProject.key}). `),
+            registerButton(`Open ${createdProject.name}`, () => switchToCreatedProject(createdProject))
+        );
+        box.append(createdNotice);
+    }
+
+    if (legacy.can_auto_upgrade) {
+        const auto = element("section", "panel legacy-native-auto");
+        const steps = element("ul");
+        for (const step of legacy.auto_upgrade_steps) steps.append(element("li", "", step));
+        auto.append(
+            element("h3", "", "Recommended automatic update"),
+            element("p", "muted", "This project can be updated without conflicts:"),
+            steps,
+            registerButton("Update project automatically", () => runMigration({action: "auto_upgrade"}), "button primary")
+        );
+        box.append(auto);
+    } else if (legacy.profile_cpp.length > 1 || legacy.profile_runtimes.length > 1 ||
+            (legacy.profile_cpp.length && legacy.has_project_cpp) ||
+            (legacy.profile_runtimes.length && legacy.has_project_runtime) ||
+            (legacy.stock_overrides.length && (legacy.has_project_runtime || legacy.profile_runtimes.length))) {
+        box.append(notice(
+            "Multiple profiles have conflicting C++ sources, native DLLs, or stock overrides. Pick one profile to promote to the AI root or split differing profiles into separate AI projects.",
+            true
+        ));
+    }
+
+    function attachSplitForm(container, item, splitLabel) {
+        const form = element("div", "legacy-split-form");
+        form.hidden = true;
+        const [nameLabel, nameInput] = textInput("New AI project name", `${project.name} ${item.name}`);
+        const isDefault = project.default_profile.toLowerCase() === item.key.toLowerCase();
+        const isOnly = project.profiles.length <= 1;
+        const removeWrap = element("label", "legacy-split-checkbox");
+        const removeCheck = element("input");
+        removeCheck.type = "checkbox";
+        removeCheck.disabled = isDefault || isOnly;
+        removeWrap.append(removeCheck, document.createTextNode(`Remove profile "${item.name}" from ${project.name}`));
+        const formRow = element("div", "workspace-manager-actions");
+        const createBtn = registerButton("Create AI project", () => {
+            const newName = nameInput.value.trim();
+            if (!newName) {
+                showWorkspaceFeedback(feedback, "Enter a name for the new AI project.");
+                return;
+            }
+            void runMigration({
+                action: "split_profile",
+                profile: item.key,
+                name: newName,
+                remove_from_source: removeCheck.checked
+            });
+        }, "button primary");
+        const cancelBtn = button("Cancel", () => { form.hidden = true; });
+        formRow.append(createBtn, cancelBtn);
+        form.append(nameLabel, removeWrap);
+        if (isDefault || isOnly) {
+            form.append(element("p", "muted", isOnly
+                ? "Cannot remove the only profile in this project; its legacy items will be cleaned from the source profile instead."
+                : "Cannot remove the default profile; its legacy items will be cleaned from the source profile instead."));
+        }
+        form.append(formRow);
+        const toggleBtn = registerButton(splitLabel, () => {
+            form.hidden = !form.hidden;
+            if (!form.hidden) nameInput.focus();
+        });
+        container.append(form);
+        return toggleBtn;
+    }
+
+    if (legacy.legacy_receipt) {
+        const section = element("section", "legacy-native-section");
+        section.append(element("h3", "", "Legacy runtime build receipt"));
+        const card = element("div", "legacy-native-item");
+        card.append(
+            element("p", "path", `${project.key}/runtime/runtime.json`),
+            element("p", "muted",
+                `Contains legacy build.source_profile ("${legacy.legacy_receipt.source_profile || ""}"), which blocks reading the runtime on this branch.`),
+            element("div", "workspace-manager-actions",
+                ...(legacy.legacy_receipt.valid_without_source_profile
+                    ? [registerButton("Update runtime receipt", () => runMigration({action: "clean_receipt"}))]
+                    : [element("p", "muted", "The remaining runtime.json fields are invalid; remove or replace runtime/ in Project settings.")]))
+        );
+        section.append(card);
+        box.append(section);
+    }
+
+    if (legacy.profile_cpp.length) {
+        const section = element("section", "legacy-native-section");
+        section.append(element("h3", "", "Per-profile C++ source folders"));
+        for (const item of legacy.profile_cpp) {
+            const card = element("div", "legacy-native-item");
+            card.append(
+                element("strong", "", item.name),
+                element("p", "path", `${project.key}/${item.path}`)
+            );
+            if (item.link) {
+                card.append(element("p", "muted", "This path is a symbolic link or junction. Remove or replace it manually outside Studio."));
+            } else {
+                const actions = element("div", "workspace-manager-actions");
+                const moveLabel = legacy.has_project_cpp ? "Replace AI cpp/" : "Move to AI root (cpp/)";
+                const moveConfirm = legacy.has_project_cpp
+                    ? `Replace ${project.key}/cpp/ with ${item.path}? The existing ${project.key}/cpp/ folder will be overwritten.`
+                    : "";
+                actions.append(
+                    registerButton(moveLabel, () => runMigration({
+                        action: "promote_cpp",
+                        profile: item.key,
+                        replace: legacy.has_project_cpp
+                    }, moveConfirm))
+                );
+                const splitBtn = attachSplitForm(card, item, "Split into new AI project");
+                actions.append(
+                    splitBtn,
+                    registerButton("Remove legacy folder", () => runMigration(
+                        {action: "remove_profile_cpp", profile: item.key, confirm: true},
+                        `Permanently remove ${item.path}?`
+                    ), "button subtle workspace-manager-danger")
+                );
+                card.append(actions);
+            }
+            section.append(card);
+        }
+        box.append(section);
+    }
+
+    if (legacy.profile_runtimes.length) {
+        const section = element("section", "legacy-native-section");
+        section.append(element("h3", "", "Per-profile native DLL runtimes"));
+        for (const item of legacy.profile_runtimes) {
+            const card = element("div", "legacy-native-item");
+            card.append(
+                element("strong", "", item.name),
+                element("p", "path", `${project.key}/${item.path}`)
+            );
+            const detail = item.error
+                ? `Cannot read runtime: ${item.error}`
+                : `${item.engine || "Unknown engine"} · ${item.has_dll ? "DLL attached" : "Source only"}${item.has_source ? " · source.zip" : ""}`;
+            card.append(element("p", "muted", detail));
+            if (item.link) {
+                card.append(element("p", "muted", "This path is a symbolic link or junction. Remove or replace it manually outside Studio."));
+            } else {
+                const actions = element("div", "workspace-manager-actions");
+                if (!item.error) {
+                    const moveLabel = legacy.has_project_runtime ? "Replace AI runtime/" : "Move to AI root (runtime/)";
+                    const moveConfirm = legacy.has_project_runtime
+                        ? `Replace ${project.key}/runtime/ with ${item.path}?`
+                        : "";
+                    actions.append(
+                        registerButton(moveLabel, () => runMigration({
+                            action: "promote_runtime",
+                            profile: item.key,
+                            replace: legacy.has_project_runtime
+                        }, moveConfirm))
+                    );
+                    actions.append(attachSplitForm(card, item, "Split into new AI project"));
+                }
+                actions.append(
+                    registerButton("Remove legacy runtime", () => runMigration(
+                        {action: "remove_profile_runtime", profile: item.key, confirm: true},
+                        `Permanently remove ${item.path}?`
+                    ), "button subtle workspace-manager-danger")
+                );
+                card.append(actions);
+            }
+            section.append(card);
+        }
+        box.append(section);
+    }
+
+    if (legacy.stock_overrides.length) {
+        const section = element("section", "legacy-native-section");
+        section.append(element("h3", "", "Legacy stock DLL profile overrides"));
+        for (const item of legacy.stock_overrides) {
+            const card = element("div", "legacy-native-item");
+            card.append(
+                element("strong", "", item.name),
+                element("p", "path", `${project.key}/${item.path}`),
+                element("p", "muted",
+                    `Declares "native": "${item.value}". Every profile in an AI project now shares the AI's DLL (or stock BARbarian if the AI has no runtime/).`)
+            );
+            const actions = element("div", "workspace-manager-actions");
+            actions.append(
+                registerButton("Use AI's runtime (clear flag)", () => runMigration({
+                    action: "clear_stock_override",
+                    profile: item.key
+                })),
+                attachSplitForm(card, item, "Split into stock-BARbarian AI")
+            );
+            card.append(actions);
+            section.append(card);
+        }
+        box.append(section);
+    }
+
+    const manual = element("details", "workspace-manager-disclosure");
+    const manualBody = element("div", "tree-body");
+    const manualList = element("ol");
+    if (legacy.legacy_receipt) {
+        manualList.append(element("li", "",
+            `Edit ${project.key}/runtime/runtime.json and remove the "source_profile" field inside "build".`));
+    }
+    for (const item of legacy.profile_cpp) {
+        manualList.append(element("li", "",
+            `Move ${project.key}/${item.path} to ${project.key}/cpp (or move it into a separate AI project if multiple profiles have distinct C++ sources).`));
+    }
+    for (const item of legacy.profile_runtimes) {
+        manualList.append(element("li", "",
+            `Move ${project.key}/${item.path} to ${project.key}/runtime (or split it into its own AI project if profiles use different DLLs).`));
+    }
+    for (const item of legacy.stock_overrides) {
+        manualList.append(element("li", "",
+            `Remove the "native" field from ${project.key}/${item.path}, or split that profile into its own stock AI project.`));
+    }
+    manualBody.append(manualList);
+    manual.append(element("summary", "", "Manual update instructions"), manualBody);
+
+    const footer = element("div", "workspace-manager-actions legacy-native-footer");
+    const dismiss = button("Do nothing for now", () => {
+        state.dismissedLegacyNative.add(project.key);
+        legacyNativeDialogProject = "";
+        $("dialog").close();
+        if (state.page === "overview") render();
+    });
+    footer.append(dismiss);
+
+    box.append(manual, feedback, footer);
+    showDialog(`Update project layout · ${project.name}`, box);
+}
+
+async function switchToCreatedProject(created) {
+    if (state.saving) return;
+    legacyNativeDialogProject = "";
+    $("dialog").close();
+    state.saving = true;
+    status();
+    try {
+        const {project, profile} = await refreshState(created.key, created.profile, {deferSelection: true});
+        await loadProfile(profile, project);
+        message(`Opened ${created.name}.`);
+        maybeShowLegacyNativeDialog();
+    } catch (error) {
+        message(errorText(error), true);
+    } finally {
+        state.saving = false;
+        status();
+    }
+}
+
+function showLegacyMigrationComplete(projectName, result) {
+    const box = element("div", "workspace-manager legacy-native-dialog");
+    box.append(element("p", "", result.summary));
+    if (result.steps?.length) {
+        const list = element("ul");
+        for (const step of result.steps) list.append(element("li", "", step));
+        box.append(list);
+    }
+    if (result.checkpoint_error) {
+        box.append(notice(`Backup checkpoint skipped: ${result.checkpoint_error}`, true));
+    }
+    const actions = element("div", "workspace-manager-actions legacy-native-footer");
+    if (result.created_project) {
+        actions.append(button(`Open ${result.created_project.name}`, () => switchToCreatedProject(result.created_project)));
+    }
+    actions.append(button("Done", () => $("dialog").close(), "button primary"));
+    box.append(actions);
+    showDialog(`Project updated · ${projectName}`, box);
+}
+
 async function submitDeployment(action, target, onConfirmation = () => {}) {
     const confirmations = [];
     for (;;) {
@@ -5443,6 +5814,13 @@ $("dialog-close").addEventListener("click", () => $("dialog").close());
 $("dialog").addEventListener("cancel", event => {
     if ($("dialog-close").disabled) event.preventDefault();
 });
+$("dialog").addEventListener("close", () => {
+    if (legacyNativeDialogProject) {
+        state.dismissedLegacyNative.add(legacyNativeDialogProject);
+        legacyNativeDialogProject = "";
+        if (state.page === "overview") render();
+    }
+});
 $("new-project").addEventListener("click", () => createProject());
 $("manage-project").addEventListener("click", manageProject);
 $("clone").addEventListener("click", cloneProfile);
@@ -5471,6 +5849,7 @@ $("project").addEventListener("change", async event => {
         const {project, profile} = await refreshState(target, "", {deferSelection: true});
         await loadProfile(profile, project);
         message("");
+        maybeShowLegacyNativeDialog();
     } catch (error) {
         message(errorText(error), true);
     } finally { state.saving = false; status(); }
@@ -5520,6 +5899,7 @@ setInterval(heartbeat, 30_000);
         try { setCatalog((await api("/api/catalog/latest")).catalog); }
         catch (error) { message("Could not load saved unit catalog: " + errorText(error), true); }
         await loadProfile();
+        maybeShowLegacyNativeDialog();
     }
     catch (error) { message("Could not load workshop: " + errorText(error), true); }
 })();

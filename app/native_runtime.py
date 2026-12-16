@@ -202,6 +202,11 @@ def _manifest_value(data: object, directory: Path) -> Runtime:
         raise projects.ProjectError("A native runtime requires a DLL or a source ZIP.")
     build = data.get("build")
     if build is not None:
+        if isinstance(build, dict) and "source_profile" in build:
+            raise projects.ProjectError(
+                "This project uses a legacy per-profile native build receipt (build.source_profile). "
+                "Open the project in Studio to update it to the AI-level C++/DLL format."
+            )
         if (not isinstance(build, dict)
                 or not _BUILD_FIELDS <= build.keys() <= _BUILD_FIELDS | {"source_kind"}
                 or build.get("source_kind", CPP_SOURCE_KIND) != CPP_SOURCE_KIND

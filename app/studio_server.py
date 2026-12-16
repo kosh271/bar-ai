@@ -23,8 +23,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 from . import (
-    cpp_workspace, discovery, game_sources, installation, native_build, native_runtime, profile_exchange, profile_text,
-    project_archive, project_history, projects, replay_analysis, unit_icons,
+    cpp_workspace, discovery, game_sources, installation, legacy_native, native_build, native_runtime,
+    profile_exchange, profile_text, project_archive, project_history, projects, replay_analysis, unit_icons,
 )
 from .headless import MatchError
 from .settings import (Settings, SettingsError, load_settings, load_studio_preferences, save_settings,
@@ -538,7 +538,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             "/api/save", "/api/clone", "/api/clone-project", "/api/sources",
             "/api/create-project", "/api/inspect", "/api/history", "/api/history/checkpoint", "/api/history/restore",
             "/api/history/diff",
-            "/api/project/manage", "/api/project/import",
+            "/api/project/manage", "/api/project/migrate-native", "/api/project/import",
             "/api/profile/merge-preview", "/api/profile/merge",
             "/api/runtime", "/api/runtime/job", "/api/cpp", "/api/cpp/selected",
             "/api/preferences",
@@ -621,6 +621,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             if parsed.path == "/api/project/manage":
                 with self.server.write_lock:
                     return self._json(200, self._manage_project(payload))
+            if parsed.path == "/api/project/migrate-native":
+                with self.server.write_lock:
+                    return self._json(200, self._migrate_native(payload))
             if parsed.path in {"/api/profile/merge-preview", "/api/profile/merge"}:
                 try:
                     with self.server.write_lock:
@@ -969,6 +972,12 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 }
                 if initialize_history:
                     entry["history_error"] = self._initialize_history(project)
+                try:
+                    legacy = legacy_native.inspect_project(project)
+                except (projects.ProjectError, OSError):
+                    legacy = None
+                if legacy is not None:
+                    entry["legacy_native"] = legacy
                 result.append(entry)
         return result
 
@@ -1126,6 +1135,32 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         else:
             raise ValueError("Unknown project management action.")
         return {"project": project.name, "profile": profile}
+
+    def _migrate_native(self, payload: dict[str, Any]) -> dict[str, Any]:
+        allowed = {"project", "action", "profile", "replace", "confirm", "name", "remove_from_source"}
+        if not set(payload) <= allowed:
+            raise ValueError("Unknown legacy migration fields.")
+        self._require_fields(payload, ("project", "action"))
+        project = self._project(self._string(payload["project"], "project"))
+        action = self._string(payload["action"], "action")
+        job = self.server.runtime_builds.job
+        if job and job["state"] == "running" and job["project"] == project.name:
+            raise ValueError("Wait for or cancel the running native build before updating this project.")
+        profile = self._string(payload["profile"], "profile") if "profile" in payload else ""
+        name = self._string(payload["name"], "name") if "name" in payload else ""
+        for field in ("replace", "confirm", "remove_from_source"):
+            if field in payload and not isinstance(payload[field], bool):
+                raise ValueError(f"{field} must be a boolean.")
+        return legacy_native.migrate_project(
+            self.server.projects_root,
+            project,
+            action,
+            profile=profile,
+            replace=payload.get("replace", False),
+            confirm=payload.get("confirm", False),
+            name=name,
+            remove_from_source=payload.get("remove_from_source", False),
+        )
 
     @staticmethod
     def _page_values(query: dict[str, list[str]]) -> tuple[int, int]:

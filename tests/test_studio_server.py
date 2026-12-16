@@ -1526,6 +1526,88 @@ class StudioServerTests(unittest.TestCase):
             self.assertEqual(bad_status, 400)
             self.assertIn("valid AI template", bad_error["error"])
 
+    def test_state_and_migrate_native_endpoints_detect_and_upgrade_legacy_projects(self):
+        # Modern project omits legacy_native
+        status, state, _ = self._request("/api/state")
+        self.assertEqual(status, 200)
+        self.assertNotIn("legacy_native", state["projects"][0])
+
+        # Add legacy per-profile cpp/ and stock override
+        project = self.projects / "ExampleAI"
+        hard = project / "profiles" / "hard"
+        (hard / "cpp" / "src").mkdir(parents=True)
+        (hard / "cpp" / "data").mkdir()
+        (hard / "cpp" / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.27)\n", encoding="utf-8")
+        (hard / "cpp" / "data" / "AIInfo.lua").write_text("return {}\n", encoding="utf-8")
+        (hard / "cpp" / "src" / "AIExport.cpp").write_text("int x = 1;\n", encoding="utf-8")
+        self._request("/api/clone", method="POST", body={"project": "ExampleAI", "profile": "hard", "name": "Easy"})
+        easy = project / "profiles" / "easy"
+        (easy / "profile.json").write_text(json.dumps({"name": "Easy", "native": "stock"}), encoding="utf-8")
+
+        for endpoint in ("/api/state", "/api/projects"):
+            code, payload, _ = self._request(endpoint)
+            self.assertEqual(code, 200)
+            legacy = payload["projects"][0]["legacy_native"]
+            self.assertTrue(legacy["can_auto_upgrade"])
+            self.assertEqual([item["key"] for item in legacy["profile_cpp"]], ["hard"])
+            self.assertEqual([item["key"] for item in legacy["stock_overrides"]], ["easy"])
+
+        # Auth and request validation
+        self.assertEqual(
+            self._request("/api/project/migrate-native", method="POST",
+                          body={"project": "ExampleAI", "action": "auto_upgrade"}, token=False)[0],
+            401,
+        )
+        self.assertEqual(
+            self._request("/api/project/migrate-native", method="POST",
+                          body={"project": "ExampleAI", "action": "auto_upgrade", "replace": "yes"})[0],
+            400,
+        )
+
+        # Refused while a native build is running for this project
+        self.server.runtime_builds.job = {"id": "b1", "project": "ExampleAI", "state": "running"}
+        try:
+            busy_status, busy_body, _ = self._request(
+                "/api/project/migrate-native", method="POST",
+                body={"project": "ExampleAI", "action": "auto_upgrade"},
+            )
+            self.assertEqual(busy_status, 400)
+            self.assertIn("running native build", busy_body["error"])
+        finally:
+            self.server.runtime_builds.job = None
+
+        # Auto-upgrade succeeds and clears legacy_native
+        up_status, up_body, _ = self._request(
+            "/api/project/migrate-native", method="POST",
+            body={"project": "ExampleAI", "action": "auto_upgrade"},
+        )
+        self.assertEqual(up_status, 200)
+        self.assertIsNone(up_body["legacy_native"])
+        self.assertTrue((project / "cpp" / "src" / "AIExport.cpp").is_file())
+        self.assertFalse((hard / "cpp").exists())
+        self.assertNotIn("legacy_native", self._request("/api/state")[1]["projects"][0])
+
+        # Split profile via endpoint creates a new project
+        (easy / "cpp" / "src").mkdir(parents=True)
+        (easy / "cpp" / "data").mkdir()
+        (easy / "cpp" / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.27)\n", encoding="utf-8")
+        (easy / "cpp" / "data" / "AIInfo.lua").write_text("return {}\n", encoding="utf-8")
+        (easy / "cpp" / "src" / "AIExport.cpp").write_text("int y = 2;\n", encoding="utf-8")
+        split_status, split_body, _ = self._request(
+            "/api/project/migrate-native", method="POST",
+            body={
+                "project": "ExampleAI",
+                "action": "split_profile",
+                "profile": "easy",
+                "name": "Easy Native",
+                "remove_from_source": True,
+            },
+        )
+        self.assertEqual(split_status, 200)
+        self.assertEqual(split_body["created_project"]["key"], "EasyNative")
+        self.assertEqual(split_body["removed_profile"], "easy")
+        self.assertTrue((self.projects / "EasyNative" / "cpp" / "src" / "AIExport.cpp").is_file())
+
 
 class StudioInstallSeriesHistoryTests(unittest.TestCase):
     def setUp(self):
