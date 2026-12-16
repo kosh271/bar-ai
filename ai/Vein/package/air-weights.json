@@ -1,0 +1,9 @@
+{
+  "layers": [
+    {
+      "weights": [[1.0, 1.0, 0.30, 0.20]],
+      "bias": [-1.5],
+      "activation": "linear"
+    }
+  ]
+}

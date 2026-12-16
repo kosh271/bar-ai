@@ -1,0 +1,31 @@
+{
+  "worth_threshold": 0,
+  "max_budget_metal": 1100,
+  "worth": {
+    "layers": [
+      {
+        "weights": [[0.90, 0.70, 1.00, -1.25, 0.35, -0.10]],
+        "bias": [-0.58],
+        "activation": "linear"
+      }
+    ]
+  },
+  "spend": {
+    "layers": [
+      {
+        "weights": [[0.22, 0.14, 0.17, -0.30, 0.33, 0.18]],
+        "bias": [0.025],
+        "activation": "linear"
+      }
+    ]
+  },
+  "template": {
+    "layers": [
+      {
+        "weights": [[0.25, 0.24, 0.20, 0.10, 0.16, 0.05]],
+        "bias": [0],
+        "activation": "linear"
+      }
+    ]
+  }
+}
