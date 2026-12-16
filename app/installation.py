@@ -8,7 +8,7 @@ import os
 import re
 import shutil
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -128,11 +128,19 @@ class _Deployment:
 
 
 def _deployments(project: Path, name: str, default: str, engine: str) -> tuple[list[_Deployment], list[dict]]:
+    game_keys: dict[str, str] = {}
     try:
         runtime = native_runtime.attached(project)
         profiles = list_profiles(project)
+        reserved_keys = {key.casefold() for key, _ in profiles}
         for key, _label in profiles:
-            _profile_path(project, key)
+            profile = _profile_path(project, key)
+            game_key = profile_game_key(profile)
+            if game_key != key:
+                if game_key.casefold() in reserved_keys:
+                    raise InstallationError(f"In-game profile key {game_key!r} collides with another profile.")
+                reserved_keys.add(game_key.casefold())
+            game_keys[key] = game_key
     except ProjectError as error:
         raise InstallationError(str(error)) from error
     blocked = runtime_for_engine(runtime, engine)
@@ -141,7 +149,7 @@ def _deployments(project: Path, name: str, default: str, engine: str) -> tuple[l
         return [], [{"key": key, "name": label, "status": status, "message": message} for key, label in profiles]
     version = runtime_version(runtime)
     native = {key: runtime.summary() for key, _label in profiles} if runtime is not None else {}
-    return [_Deployment(version, profiles, runtime, native, name, default)], []
+    return [_Deployment(version, profiles, runtime, native, name, default, game_keys)], []
 
 
 def _hashes(root: Path) -> dict[str, str]:

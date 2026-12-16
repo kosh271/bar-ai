@@ -91,6 +91,12 @@ def _read_metadata(path: Path, fields: tuple[str, ...]) -> dict[str, str]:
         if not isinstance(value["source"], str):
             raise ProjectError(f"Invalid source metadata: {path}")
         result["source"] = value["source"]
+    if path.name == "profile.json" and "game_key" in value:
+        key = value["game_key"]
+        if (not isinstance(key, str) or len(key) > 64
+                or not re.fullmatch(r"[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*", key) or key.upper() in _DEVICES):
+            raise ProjectError(f"Invalid in-game profile key: {path}")
+        result["game_key"] = key
     try:
         for text in result.values():
             text.encode("utf-8")

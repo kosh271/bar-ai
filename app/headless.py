@@ -790,6 +790,11 @@ def _smoke_load_errors(text: str, players: list[Player]) -> list[str]:
             loads.add((match.group(1).casefold(), path[-2]))
     for match in re.finditer(r"Skirmish AI <([^>\r\n]+)>: Load profile:[ \t]*([^\s\r\n]+)", text, re.IGNORECASE):
         loads.add((match.group(1).casefold(), match.group(2).casefold()))
+    for match in re.finditer(
+        r"Skirmish AI <([^>\r\n]+)>: (?:[^\r\n]*? \| )?Native profile loaded: ([\w-]+)(?=\s|$)",
+        text, re.IGNORECASE,
+    ):
+        loads.add((match.group(1).casefold(), match.group(2).casefold()))
     for tag, profile in sorted(expected):
         if (tag, profile) not in loads:
             errors.append(f"{tag}, profile {profile}: no profile load was found.")

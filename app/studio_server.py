@@ -592,6 +592,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             "/api/experiment/start", "/api/experiment/pause", "/api/experiment/promote", "/api/storage",
             "/api/experiment/delete",
             "/api/analysis/summarize", "/api/analysis/compare", "/api/analysis/search-logs",
+            "/api/vein/live/connect", "/api/vein/live/disconnect", "/api/vein/live/save",
         }:
             return self._error(404, "Unknown API endpoint.")
         try:
