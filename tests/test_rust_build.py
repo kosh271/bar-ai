@@ -164,7 +164,7 @@ class RustBuildTest(unittest.TestCase):
         args, limit, env, cwd = captured_calls[0]
         self.assertEqual(args[:3], ["cargo", "build", "--release"])
         self.assertEqual(limit, rust_build.MAX_CARGO_JSON_BYTES)
-        self.assertEqual(Path(env["CARGO_TARGET_DIR"]), cache)
+        self.assertEqual(Path(env["CARGO_TARGET_DIR"]), cache.resolve())
         validate.assert_called_once()
         self.assertEqual(self.dll.read_bytes(), dll_bytes)
         self.assertEqual(receipt["recipe"], rust_build.RECIPE)

@@ -139,10 +139,11 @@ def _head(project: Path) -> str:
     return result.stdout.decode("ascii").strip() if result.returncode == 0 else ""
 
 
-def _check_index(project: Path) -> None:
+def _check_index(project: Path) -> bool:
     entries = _git(project, "ls-files", "-v", "-z").stdout.split(b"\0")
     if any(entry and (entry[:1].islower() or entry.startswith(b"S ")) for entry in entries):
         raise HistoryError("Git has assume-unchanged or skip-worktree files; clear those flags outside Studio first.")
+    return any(entries)
 
 
 def _porcelain_entries(raw: bytes) -> list[tuple[str, str]]:
@@ -203,12 +204,13 @@ def checkpoint(project: Path, description: str) -> str:
         raise HistoryError("Enter a checkpoint description on one line.")
     _check_tree(project)
     head = _head(project)
-    _check_index(project)
+    has_tracked = _check_index(project)
     staged = _git(project, "diff", "--cached", "--quiet", allowed=(0, 1))
     if staged.returncode:
         raise HistoryError("Git already has staged changes. Commit or unstage them outside Studio first.")
     try:
-        _git(project, "add", "--update", "--", ".")
+        if has_tracked:
+            _git(project, "add", "--update", "--", ".")
         _git(project, "add", "--all", *_PUBLIC_PATHSPECS)
         changed = _git(project, "diff", "--cached", "--quiet", allowed=(0, 1))
         if not changed.returncode:

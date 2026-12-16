@@ -215,6 +215,24 @@ class ProjectHistoryTests(unittest.TestCase):
         self.assertFalse(history.status_summary(self.project)["dirty"])
         self.assertEqual(index.read_bytes(), before)
 
+    def test_initial_baseline_skips_git_add_update_until_files_are_tracked(self):
+        from unittest.mock import patch
+
+        calls = []
+        real_git = history._git
+
+        def spy_git(project, *args, **kwargs):
+            calls.append(args)
+            return real_git(project, *args, **kwargs)
+
+        with patch("app.project_history._git", side_effect=spy_git):
+            history.ensure(self.project)
+            self.assertFalse(any(args[:2] == ("add", "--update") for args in calls))
+            calls.clear()
+            self.file.write_text("changed", encoding="utf-8")
+            history.checkpoint(self.project, "Update metadata")
+            self.assertTrue(any(args[:2] == ("add", "--update") for args in calls))
+
 
 if __name__ == "__main__":
     unittest.main()
