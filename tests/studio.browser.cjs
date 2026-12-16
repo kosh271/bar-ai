@@ -111,6 +111,12 @@ async function workshop(t, options = {}) {
             return json(fixture.runtime ?? {scope: "stock", runtime: null, build: null});
         }
         if (pathname === "/api/runtime/job") {
+            const output = searchParams.get("output");
+            if (output === "download") {
+                res.writeHead(200, {"Content-Type": "text/plain"});
+                return res.end("[1/362] Compiling sources\n[362/362] Linking SkirmishAI.dll\n");
+            }
+            if (output === "tail") return json({tail: "[362/362] Linking SkirmishAI.dll"});
             if (fixture.cpp?.build) return json({build: fixture.cpp.build});
             const result = fixture.runtime;
             result.runtime.dll_sha256 = "fixture-dll";
@@ -581,6 +587,26 @@ test("AI C++ enables before Docker is ready and persists across profile switchin
     await runtime.getByText("The DLL will target recoil_2026.09.03. Your BAR installation selection uses Fixture Engine.", {exact: true}).waitFor();
     await generate.click();
     await runtime.getByText("Building", {exact: true}).waitFor();
+    assert.ok(await generate.evaluate(button => button.classList.contains("is-building")));
+    const statusCard = runtime.locator(".native-build-status");
+    const progressBar = runtime.locator(".native-build-progress");
+    await statusCard.waitFor();
+    await progressBar.waitFor();
+    const [buttonBox, statusBox] = await Promise.all([generate.boundingBox(), statusCard.boundingBox()]);
+    assert.ok(buttonBox && statusBox);
+    assert.ok(statusBox.y >= buttonBox.y + buttonBox.height - 1);
+    assert.ok(statusBox.y - (buttonBox.y + buttonBox.height) < 32);
+
+    fixture.cpp.build = {
+        ...fixture.cpp.build,
+        elapsed_seconds: 12,
+        progress: {current: 142, total: 362, detail: "[142/362] Building CXX object foo.cpp.obj"}
+    };
+    await runtime.getByText("142 / 362 (39%)", {exact: false}).waitFor();
+    await runtime.getByText("[142/362] Building CXX object foo.cpp.obj", {exact: true}).waitFor();
+    assert.deepEqual(await progressBar.evaluate(bar => ({value: bar.value, max: bar.max})), {value: 142, max: 362});
+    assert.ok(await runtime.evaluate(panel => panel.scrollWidth <= panel.clientWidth + 1));
+
     const cppRequests = () => requests.filter(request => request.pathname === "/api/cpp").map(request => request.data);
     page.once("dialog", dialog => dialog.dismiss());
     await generate.click();

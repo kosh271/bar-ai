@@ -786,11 +786,53 @@ dialog.viewer #dialog-content{flex:1;min-height:0;display:flex;flex-direction:co
     width:100%;
     box-sizing:border-box;
 }
+.native-runtime-summary-badge {
+    display:inline-flex;
+    align-items:center;
+    gap:5px;
+    margin-inline-start:8px;
+    padding:2px 8px;
+    border-radius:999px;
+    font-size:11px;
+    font-weight:600;
+    border:1px solid var(--line);
+    background:#1b2531;
+    color:var(--muted);
+    vertical-align:middle;
+}
+.native-runtime-summary-badge[hidden] {
+    display:none;
+}
+.native-runtime-summary-badge[data-state="starting"],
+.native-runtime-summary-badge[data-state="running"] {
+    border-color:#8a6534;
+    background:#2f2518;
+    color:#f0c486;
+}
+.native-runtime-summary-badge[data-state="starting"]::before,
+.native-runtime-summary-badge[data-state="running"]::before {
+    content:"";
+    width:6px;
+    height:6px;
+    border-radius:50%;
+    background:var(--orange);
+    animation:native-build-pulse 1.2s ease-in-out infinite;
+}
+.native-runtime-summary-badge[data-state="failed"] {
+    border-color:#8f4a46;
+    background:#321e1e;
+    color:var(--red);
+}
 .native-runtime-body {
     display:grid;
-    gap:8px;
+    gap:10px;
     min-width:0;
     padding-block:8px;
+}
+.native-runtime-setup {
+    display:grid;
+    gap:6px;
+    min-width:0;
 }
 .native-runtime-body .field input {
     box-sizing:border-box;
@@ -798,6 +840,197 @@ dialog.viewer #dialog-content{flex:1;min-height:0;display:flex;flex-direction:co
 }
 .native-runtime-body p {
     overflow-wrap:anywhere;
+}
+.native-runtime-body > .workspace-manager-actions[hidden] {
+    display:none;
+}
+.native-runtime-build-btn {
+    display:inline-flex;
+    align-items:center;
+    justify-content:center;
+    gap:8px;
+}
+.native-runtime-build-btn.is-building::before {
+    content:"";
+    width:13px;
+    height:13px;
+    flex:none;
+    border-radius:50%;
+    border:2px solid #19212a55;
+    border-top-color:#19212a;
+    animation:native-build-spin .85s linear infinite;
+}
+.native-build-status {
+    display:grid;
+    gap:8px;
+    padding:11px 12px;
+    border:1px solid var(--line);
+    border-left:3px solid var(--line);
+    border-radius:7px;
+    background:#121a24;
+    min-width:0;
+}
+.native-build-status[hidden] {
+    display:none;
+}
+.native-build-status[data-state="starting"],
+.native-build-status[data-state="running"] {
+    border-color:#694e2c;
+    border-left-color:var(--orange);
+    background:#1c1b18;
+}
+.native-build-status[data-state="completed"] {
+    border-color:#3a5c50;
+    border-left-color:var(--mint);
+    background:#13201d;
+}
+.native-build-status[data-state="failed"] {
+    border-color:#723d3a;
+    border-left-color:var(--red);
+    background:#241819;
+}
+.native-build-status[data-state="cancelled"],
+.native-build-status[data-state="busy"] {
+    border-color:#445260;
+    border-left-color:#7d90a1;
+    background:#151d26;
+}
+.native-build-status.is-fresh {
+    animation:native-build-pop .5s ease-out;
+}
+.native-build-status-head {
+    display:flex;
+    flex-wrap:wrap;
+    align-items:center;
+    gap:6px 8px;
+    min-width:0;
+}
+.native-build-indicator {
+    width:12px;
+    height:12px;
+    flex:none;
+    border-radius:50%;
+    border:2px solid #f0a85a40;
+    border-top-color:var(--orange);
+    animation:native-build-spin .85s linear infinite;
+}
+.native-build-indicator[hidden] {
+    display:none;
+}
+.native-build-badge {
+    display:inline-flex;
+    align-items:center;
+    padding:2px 8px;
+    border-radius:999px;
+    font-size:11px;
+    font-weight:700;
+    letter-spacing:.3px;
+    border:1px solid var(--line);
+    background:#1b2531;
+    color:var(--muted);
+}
+.native-build-status[data-state="starting"] .native-build-badge,
+.native-build-status[data-state="running"] .native-build-badge {
+    border-color:#8a6534;
+    background:#2f2518;
+    color:#f0c486;
+}
+.native-build-status[data-state="completed"] .native-build-badge {
+    border-color:#446b5c;
+    background:#1a2e28;
+    color:var(--mint);
+}
+.native-build-status[data-state="failed"] .native-build-badge {
+    border-color:#8f4a46;
+    background:#321e1e;
+    color:var(--red);
+}
+.native-build-meta {
+    margin-inline-start:auto;
+    font-size:11px;
+    color:var(--muted);
+    font-variant-numeric:tabular-nums;
+    white-space:nowrap;
+}
+.native-build-progress {
+    display:block;
+    width:100%;
+    height:7px;
+    margin:0;
+    border:0;
+    border-radius:999px;
+    overflow:hidden;
+    background:#24313f;
+    accent-color:var(--orange);
+}
+.native-build-progress[hidden] {
+    display:none;
+}
+.native-build-progress::-webkit-progress-bar {
+    background:#24313f;
+    border-radius:999px;
+}
+.native-build-progress::-webkit-progress-value {
+    background:var(--orange);
+    border-radius:999px;
+    transition:width .25s ease;
+}
+.native-build-progress::-moz-progress-bar {
+    background:var(--orange);
+    border-radius:999px;
+}
+.native-build-progress:indeterminate::-webkit-progress-bar {
+    background:linear-gradient(90deg, #24313f 0%, #24313f 25%, #f0a85a 50%, #24313f 75%, #24313f 100%);
+    background-size:200% 100%;
+    animation:native-build-indeterminate 1.4s linear infinite;
+}
+.native-build-progress:indeterminate::-moz-progress-bar {
+    background:linear-gradient(90deg, #24313f 0%, #24313f 25%, #f0a85a 50%, #24313f 75%, #24313f 100%);
+    background-size:200% 100%;
+    animation:native-build-indeterminate 1.4s linear infinite;
+}
+.native-build-status .native-build-message {
+    margin:0;
+    font-size:13px;
+    color:var(--text);
+    overflow-wrap:anywhere;
+}
+.native-build-detail {
+    margin:0;
+    overflow-wrap:anywhere;
+}
+.native-build-detail[hidden],
+.native-build-actions[hidden] {
+    display:none;
+}
+@keyframes native-build-spin {
+    to { transform:rotate(360deg); }
+}
+@keyframes native-build-pulse {
+    0%, 100% { opacity:1; }
+    50% { opacity:.35; }
+}
+@keyframes native-build-indeterminate {
+    from { background-position:200% 0; }
+    to { background-position:0 0; }
+}
+@keyframes native-build-pop {
+    from { box-shadow:0 0 0 2px #f0a85a88; }
+    to { box-shadow:0 0 0 0 #f0a85a00; }
+}
+@media (prefers-reduced-motion:reduce) {
+    .native-runtime-summary-badge[data-state="starting"]::before,
+    .native-runtime-summary-badge[data-state="running"]::before,
+    .native-runtime-build-btn.is-building::before,
+    .native-build-indicator,
+    .native-build-progress:indeterminate::-webkit-progress-bar,
+    .native-build-progress:indeterminate::-moz-progress-bar,
+    .native-build-status.is-fresh {
+        animation:none;
+    }
+    .native-build-progress::-webkit-progress-value {
+        transition:none;
+    }
 }
 .native-runtime-log {
     max-height:250px;

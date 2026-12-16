@@ -42,3 +42,42 @@ test("a new scan is polled while the previous match history is loading", async (
     })()`, context);
     assert.equal(vm.runInContext("state.match.content?.games[0]", context), "BAR");
 });
+
+test("api sends X-Workshop-Client, retries GET on transient TypeError, and formats network errors", async () => {
+    const calls = [];
+    let getAttempts = 0;
+    let VmTypeError;
+    const context = vm.createContext({
+        window: {WORKSHOP_TOKEN: "tok"},
+        fetch: async (url, options) => {
+            calls.push({url, options});
+            if (options.method === "GET" && url === "/api/runtime/log?id=1") {
+                getAttempts += 1;
+                if (getAttempts === 1) throw new VmTypeError("NetworkError when attempting to fetch resource.");
+            }
+            if (options.method === "POST") throw new VmTypeError("NetworkError when attempting to fetch resource.");
+            if (url === "/api/fail") throw new VmTypeError("NetworkError when attempting to fetch resource.");
+            return {ok: true, status: 200, json: async () => ({tail: "ok"})};
+        }
+    });
+    vm.runInContext(source.slice(0, source.indexOf('$("dialog-close").addEventListener')), context);
+    VmTypeError = vm.runInContext("TypeError", context);
+    vm.runInContext('clientId = "tab-123";', context);
+
+    const logResult = await vm.runInContext('api("/api/runtime/log?id=1")', context);
+    assert.equal(logResult.tail, "ok");
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].options.headers["X-Workshop-Client"], "tab-123");
+
+    await assert.rejects(
+        () => vm.runInContext('api("/api/cpp", {project: "Zathras", action: "build"})', context),
+        error => error instanceof VmTypeError
+    );
+    assert.equal(calls.length, 3);
+
+    const formatted = await vm.runInContext(
+        'api("/api/fail").catch(error => errorText(error))',
+        context
+    );
+    assert.match(formatted, /^Could not reach the local Studio server \(NetworkError when attempting to fetch resource\.\)\./);
+});

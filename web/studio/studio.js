@@ -115,20 +115,40 @@ function mapSizeComparison({width, height} = {}) {
         `Width. ${across} Height. ${StudioTips.compareDistance(height)}`;
 }
 function notice(text, warning = false) { return element("div", "notice" + (warning ? " warning" : ""), text); }
-function errorText(error) { return error instanceof Error ? error.message : String(error); }
+let clientId = "";
+function errorText(error) {
+    if (error instanceof TypeError && /NetworkError|Failed to fetch|Load failed/i.test(error.message)) {
+        return `Could not reach the local Studio server (${error.message}). Check that BAR AI Studio is still running or that a browser blocker did not intercept the request, then relaunch or reload this page.`;
+    }
+    return error instanceof Error ? error.message : String(error);
+}
 function message(text, error = false) {
     $("message").hidden = !text;
     $("message").className = "message" + (error ? " error" : "");
     $("message").textContent = text;
 }
 async function api(url, data, signal) {
-    const response = await fetch(url, {
+    const options = {
         method: data === undefined ? "GET" : "POST",
-        headers: {"X-Workshop-Token": window.WORKSHOP_TOKEN, ...(data === undefined ? {} : {"Content-Type": "application/json"})},
+        headers: {
+            "X-Workshop-Token": window.WORKSHOP_TOKEN,
+            ...(clientId ? {"X-Workshop-Client": clientId} : {}),
+            ...(data === undefined ? {} : {"Content-Type": "application/json"})
+        },
         ...(data === undefined ? {} : {body: JSON.stringify(data)}),
         ...(url === "/api/preferences" ? {keepalive: true} : {}),
         ...(signal ? {signal} : {})
-    });
+    };
+    let response;
+    try {
+        response = await fetch(url, options);
+    } catch (error) {
+        if (data === undefined && !signal && error instanceof TypeError) {
+            response = await fetch(url, options);
+        } else {
+            throw error;
+        }
+    }
     const result = await response.json();
     if (!response.ok) throw Object.assign(Error(result.error || `Request failed (${response.status})`), {status: response.status});
     return result;
@@ -4499,7 +4519,10 @@ function createProject(project = "", initialTemplate = "bar") {
 }
 async function projectArchiveRequest(url, file) {
     const response = await fetch(url, {
-        headers: {"X-Workshop-Token": window.WORKSHOP_TOKEN},
+        headers: {
+            "X-Workshop-Token": window.WORKSHOP_TOKEN,
+            ...(clientId ? {"X-Workshop-Client": clientId} : {})
+        },
         ...(file ? {method: "POST", body: file} : {})
     });
     if (!response.ok) {
@@ -4523,8 +4546,32 @@ function workspaceFeedback() {
 }
 function nativeRuntimePanel(project) {
     const panel = element("details", "workspace-manager-disclosure native-runtime");
-    const body = element("div", "native-runtime-body"), feedback = workspaceFeedback();
+    const summary = element("summary", "native-runtime-summary");
+    const summaryLabel = element("span", "", "AI runtime");
+    const summaryBadge = element("span", "native-runtime-summary-badge");
+    summaryBadge.hidden = true;
+    summary.append(summaryLabel, summaryBadge);
+    const body = element("div", "native-runtime-body");
+    const statusCard = element("div", "native-build-status");
+    statusCard.hidden = true;
+    const statusHead = element("div", "native-build-status-head");
+    const statusSpinner = element("span", "native-build-indicator");
+    statusSpinner.setAttribute("aria-hidden", "true");
+    const statusBadge = element("span", "native-build-badge");
+    const statusMeta = element("span", "native-build-meta");
+    statusHead.append(statusSpinner, statusBadge, statusMeta);
+    const progressBar = element("progress", "native-build-progress");
+    progressBar.setAttribute("aria-label", "DLL build progress");
+    progressBar.hidden = true;
+    const feedback = workspaceFeedback();
+    feedback.classList.add("native-build-message");
+    const progressDetail = element("p", "native-build-detail path");
+    progressDetail.hidden = true;
+    const buildActions = element("div", "workspace-manager-actions native-build-actions");
+    buildActions.hidden = true;
+    statusCard.append(statusHead, progressBar, feedback, progressDetail, buildActions);
     const info = element("div"), controls = element("div", "workspace-manager-actions");
+    controls.hidden = true;
     const log = element("pre", "native-runtime-log");
     log.hidden = true;
     log.tabIndex = 0;
@@ -4534,17 +4581,20 @@ function nativeRuntimePanel(project) {
     const url = `/api/runtime?${query}`;
     const cppKeys = {project};
     const cppUrl = `/api/cpp?${query}`;
-    const setup = element("div", "native-runtime-body");
-    const cpp = button("Enable C++", () => run(async () => {
-        if (!cppStatus.enabled) return api("/api/cpp", {...cppKeys, action: "enable"});
-        const {build} = await api(cppUrl);
-        const restart = build?.state === "running" ? build.id : "";
-        const sourceLabel = cppStatus?.language === "rust" ? "Rust" : "C++";
-        if (restart && !confirm(`Cancel the current compilation and restart it using the current ${sourceLabel} source files?`)) {
-            return null;
-        }
-        return api("/api/cpp", {...cppKeys, action: "build", ...(restart ? {restart} : {})});
-    }), "button primary");
+    const setup = element("div", "native-runtime-setup");
+    const cpp = button("Enable C++", () => {
+        const enabling = !cppStatus.enabled;
+        return run(async () => {
+            if (enabling) return api("/api/cpp", {...cppKeys, action: "enable"});
+            const {build} = await api(cppUrl);
+            const restart = build?.state === "running" ? build.id : "";
+            const sourceLabel = cppStatus?.language === "rust" ? "Rust" : "C++";
+            if (restart && !confirm(`Cancel the current compilation and restart it using the current ${sourceLabel} source files?`)) {
+                return null;
+            }
+            return api("/api/cpp", {...cppKeys, action: "build", ...(restart ? {restart} : {})});
+        }, false, enabling ? "Enabling C++…" : "Starting DLL build…", !enabling);
+    }, "button primary native-runtime-build-btn");
     cpp.disabled = true;
     const attachment = element("details");
     const [engineLabel, engine] = textInput("Target engine", state.settings?.engine || "recoil_2026.09.03");
@@ -4570,21 +4620,233 @@ function nativeRuntimePanel(project) {
         dll.value = source.value = "";
         attachment.open = false;
         return response.json();
-    }, true), "button primary");
+    }, true, "Saving runtime attachment…"), "button primary");
     attachment.append(element("summary", "", "Attach or replace runtime"), engineLabel, dllLabel, sourceLabel,
         repoLabel, commitLabel, attach);
-    body.append(cpp, setup, info, controls, attachment, feedback, log);
-    panel.append(element("summary", "", "AI runtime"), body);
-    let busy = false, refreshTimer, previousJob = "", completedJob = "", ownsAttachment = false;
+    body.append(cpp, statusCard, log, setup, info, controls, attachment);
+    panel.append(summary, body);
+    let busy = false, refreshTimer, elapsedTimer, previousJob = "", completedJob = "", announcedBuildId = "";
+    let ownsAttachment = false;
     let runtimeStatus, cppStatus, requirements, legacyBuild, prerequisiteError = "";
     let refreshId = 0, prerequisiteId = 0;
+    const jobStarts = new Map();
 
     function visible() { return panel.isConnected && panel.open && $("dialog").open; }
+    function activeBuild() {
+        if (cppStatus?.build?.state === "running") return cppStatus.build;
+        if (runtimeStatus?.build?.state === "running") return runtimeStatus.build;
+        return cppStatus?.build || runtimeStatus?.build;
+    }
+    function stopElapsedTimer() {
+        if (elapsedTimer) {
+            clearInterval(elapsedTimer);
+            elapsedTimer = undefined;
+        }
+    }
+    function pulseStatusCard() {
+        statusCard.classList.remove("is-fresh");
+        void statusCard.offsetWidth;
+        statusCard.classList.add("is-fresh");
+    }
+    function showImmediateStart(pending, isBuildAction) {
+        stopElapsedTimer();
+        statusCard.hidden = false;
+        statusCard.dataset.state = "starting";
+        statusSpinner.hidden = false;
+        statusBadge.textContent = isBuildAction ? "Starting" : "Working";
+        statusMeta.textContent = "";
+        progressBar.hidden = !isBuildAction;
+        progressBar.removeAttribute("value");
+        progressBar.removeAttribute("max");
+        feedback.textContent = pending;
+        progressDetail.textContent = "";
+        progressDetail.hidden = true;
+        buildActions.replaceChildren();
+        buildActions.hidden = true;
+        if (isBuildAction) {
+            cpp.classList.add("is-building");
+            cpp.setAttribute("aria-busy", "true");
+            summaryBadge.dataset.state = "starting";
+            summaryBadge.textContent = "In progress";
+            summaryBadge.hidden = false;
+        }
+        pulseStatusCard();
+        if (visible()) statusCard.scrollIntoView({block: "nearest"});
+    }
+    function showRequestError(error) {
+        stopElapsedTimer();
+        statusCard.hidden = false;
+        statusCard.dataset.state = "failed";
+        statusSpinner.hidden = true;
+        statusBadge.textContent = "Error";
+        statusMeta.textContent = "";
+        progressBar.hidden = true;
+        progressBar.removeAttribute("value");
+        progressBar.removeAttribute("max");
+        progressDetail.textContent = "";
+        progressDetail.hidden = true;
+        feedback.textContent = errorText(error);
+        summaryBadge.dataset.state = "failed";
+        summaryBadge.textContent = "Build failed";
+        summaryBadge.hidden = false;
+        if (visible()) statusCard.scrollIntoView({block: "nearest"});
+    }
+    function updateProgressDisplay(build) {
+        if (!build) return;
+        const stateName = build.state || "running";
+        if (stateName === "running") {
+            if (typeof build.elapsed_seconds === "number") {
+                jobStarts.set(build.id, Date.now() - build.elapsed_seconds * 1000);
+            } else if (build.id && !jobStarts.has(build.id)) {
+                jobStarts.set(build.id, Date.now());
+            }
+            progressBar.hidden = false;
+            const progress = build.progress;
+            let metaPrefix = "";
+            if (progress && Number.isFinite(progress.total) && progress.total > 0 && Number.isFinite(progress.current)) {
+                const max = Math.round(progress.total);
+                const value = Math.min(Math.max(0, Math.round(progress.current)), max);
+                const pct = Math.round((value / max) * 100);
+                progressBar.max = max;
+                progressBar.value = value;
+                metaPrefix = `${value} / ${max} (${pct}%) · `;
+            } else {
+                progressBar.removeAttribute("value");
+                progressBar.removeAttribute("max");
+            }
+            const startedAt = (build.id && jobStarts.get(build.id)) || Date.now();
+            const secs = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+            statusMeta.textContent = `${metaPrefix}${trackerClock(secs)}`;
+            if (progress?.detail) {
+                progressDetail.textContent = progress.detail;
+                progressDetail.hidden = false;
+            } else {
+                progressDetail.textContent = "";
+                progressDetail.hidden = true;
+            }
+        } else {
+            progressBar.hidden = true;
+            progressBar.removeAttribute("value");
+            progressBar.removeAttribute("max");
+            progressDetail.textContent = "";
+            progressDetail.hidden = true;
+            statusMeta.textContent = typeof build.elapsed_seconds === "number"
+                ? `Finished in ${trackerClock(build.elapsed_seconds)}` : "";
+        }
+    }
+    function startElapsedTimer() {
+        if (elapsedTimer) return;
+        elapsedTimer = setInterval(() => {
+            const current = activeBuild();
+            if (!visible() || current?.state !== "running") {
+                stopElapsedTimer();
+                return;
+            }
+            updateProgressDisplay(current);
+        }, 1000);
+    }
+    async function refreshBuildLog(id) {
+        try {
+            const result = await api(`/api/runtime/job?id=${encodeURIComponent(id)}&output=tail`);
+            if (!visible() || log.hidden || previousJob !== id) return;
+            const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 24;
+            log.textContent = result.tail || "Build output will appear here.";
+            if (nearBottom) log.scrollTop = log.scrollHeight;
+        } catch (error) { feedback.textContent = errorText(error); }
+    }
+    function renderBuildStatus(build, {rebuildActions = false} = {}) {
+        if (!build) {
+            stopElapsedTimer();
+            progressBar.hidden = true;
+            progressBar.removeAttribute("value");
+            progressBar.removeAttribute("max");
+            progressDetail.textContent = "";
+            progressDetail.hidden = true;
+            buildActions.replaceChildren();
+            buildActions.hidden = true;
+            summaryBadge.hidden = true;
+            if (cppStatus?.busy) {
+                statusCard.hidden = false;
+                statusCard.dataset.state = "busy";
+                statusSpinner.hidden = true;
+                statusBadge.textContent = "Busy";
+                statusMeta.textContent = "";
+                feedback.textContent = "Another native build is running.";
+            } else {
+                statusCard.hidden = true;
+                delete statusCard.dataset.state;
+                statusMeta.textContent = "";
+                feedback.textContent = "";
+            }
+            return;
+        }
+        const stateName = build.state || "running";
+        statusCard.hidden = false;
+        statusCard.dataset.state = stateName;
+        statusSpinner.hidden = stateName !== "running";
+        if (stateName === "running") {
+            if (build.restarting) statusBadge.textContent = "Restarting";
+            else if (String(build.message || "").startsWith("Cancelling")) statusBadge.textContent = "Cancelling";
+            else statusBadge.textContent = "In progress";
+            summaryBadge.dataset.state = "running";
+            summaryBadge.textContent = "In progress";
+            summaryBadge.hidden = false;
+        } else {
+            statusBadge.textContent = stateName === "completed" ? "Completed"
+                : stateName === "cancelled" ? "Cancelled" : "Failed";
+            if (stateName === "failed") {
+                summaryBadge.dataset.state = "failed";
+                summaryBadge.textContent = "Build failed";
+                summaryBadge.hidden = false;
+            } else {
+                summaryBadge.hidden = true;
+            }
+        }
+        updateProgressDisplay(build);
+        feedback.textContent = build.message || "";
+        if (rebuildActions) {
+            buildActions.replaceChildren();
+            if (stateName === "running") buildActions.append(button("Cancel build", async event => {
+                const control = event.currentTarget;
+                control.disabled = true;
+                try {
+                    const result = await api("/api/runtime/job", {id: build.id});
+                    if (cppStatus?.build?.id === build.id) cppStatus.build = result.build;
+                    if (runtimeStatus?.build?.id === build.id) runtimeStatus.build = result.build;
+                    renderBuildStatus(result.build);
+                } catch (error) {
+                    feedback.textContent = errorText(error);
+                    control.disabled = false;
+                }
+            }));
+            buildActions.append(button("View build log", async () => {
+                try {
+                    const result = await api(`/api/runtime/job?id=${encodeURIComponent(build.id)}&output=tail`);
+                    log.textContent = result.tail || "Build output will appear here.";
+                    log.hidden = false;
+                } catch (error) { feedback.textContent = errorText(error); }
+            }), button("Download full build log", async () => {
+                try { await downloadArchive(`/api/runtime/job?id=${encodeURIComponent(build.id)}&output=download`, "build.log"); }
+                catch (error) { feedback.textContent = errorText(error); }
+            }));
+            buildActions.hidden = !buildActions.childElementCount;
+        }
+        if (stateName === "running") {
+            if (build.id && announcedBuildId !== build.id) {
+                announcedBuildId = build.id;
+                pulseStatusCard();
+                if (visible()) statusCard.scrollIntoView({block: "nearest"});
+            }
+            startElapsedTimer();
+        } else {
+            stopElapsedTimer();
+        }
+    }
 
     async function refresh() {
         const request = ++refreshId;
         const current = () => request === refreshId && visible();
-        const failed = error => { if (current()) feedback.textContent = errorText(error); };
+        const failed = error => { if (current()) showRequestError(error); };
         const runtime = api(url).then(result => {
             if (!current()) return;
             runtimeStatus = result;
@@ -4617,31 +4879,38 @@ function nativeRuntimePanel(project) {
         return () => {
             const changesAttachment = action === "remove";
             if (ownsAttachment && changesAttachment && !confirm("Remove this AI’s saved DLL and source ZIP?")) return;
-            return run(() => api("/api/runtime", {...keys, action}), changesAttachment);
+            const pending = action === "build" ? "Starting DLL build…" : "Removing AI runtime…";
+            return run(() => api("/api/runtime", {...keys, action}), changesAttachment, pending, action === "build");
         };
     }
-    async function run(action, installs = false) {
+    async function run(action, installs = false, pending = "Working…", isBuildAction = false) {
         if (busy) return;
         busy = true;
         attach.disabled = cpp.disabled = true;
         clearTimeout(refreshTimer);
-        feedback.textContent = "Working…";
+        if (activeBuild()?.state !== "running") showImmediateStart(pending, isBuildAction);
         try {
             const result = await action();
             await refresh();
             if (installs && result) void loadInstallStatus();
         } catch (error) {
             await refresh();
-            feedback.textContent = errorText(error);
+            showRequestError(error);
         } finally {
             busy = false;
             attach.disabled = false;
+            cpp.removeAttribute("aria-busy");
             updateCppButton();
             updateLegacyBuild();
         }
     }
     function updateCppButton() {
+        const running = activeBuild()?.state === "running";
         cpp.textContent = cppStatus?.enabled ? "Generate DLL" : "Enable C++";
+        cpp.classList.toggle("is-building", Boolean(cppStatus?.enabled && running));
+        cpp.title = cppStatus?.enabled && running
+            ? "A DLL build is running. Click to cancel and restart with the current source files."
+            : "";
         cpp.disabled = busy || !cppStatus || (cppStatus.enabled &&
             (!cppStatus.valid || !requirements?.ready || cppStatus.busy || cppStatus.build?.restarting));
     }
@@ -4689,7 +4958,7 @@ function nativeRuntimePanel(project) {
         if (!visible()) return;
         renderRequirements();
         const {scope, runtime} = runtimeStatus || {};
-        const build = cppStatus?.build || runtimeStatus?.build;
+        const build = activeBuild();
         clearTimeout(refreshTimer);
         const generated = runtime?.build?.source_kind === "studio-cpp" || runtime?.build?.source_kind === "studio-rust";
         const label = scope === "stock" ? "Stock BARbarian DLL" : generated ? "Generated DLL for all profiles"
@@ -4723,30 +4992,10 @@ function nativeRuntimePanel(project) {
             updateLegacyBuild();
             controls.append(legacyBuild);
         }
-        if (build?.state === "running") controls.append(button("Cancel build", async event => {
-            const control = event.currentTarget;
-            control.disabled = true;
-            try {
-                const result = await api("/api/runtime/job", {id: build.id});
-                feedback.textContent = result.build.message;
-            } catch (error) {
-                feedback.textContent = errorText(error);
-                control.disabled = false;
-            }
-        }));
+        controls.hidden = !controls.childElementCount;
         if (previousJob !== build?.id) log.hidden = true;
         previousJob = build?.id;
-        if (build) controls.append(button("View build log", async () => {
-            try {
-                const result = await api(`/api/runtime/log?id=${encodeURIComponent(build.id)}`);
-                log.textContent = result.tail || "Build output will appear here.";
-                log.hidden = false;
-            } catch (error) { feedback.textContent = errorText(error); }
-        }), button("Download full build log", async () => {
-            try { await downloadArchive(`/api/runtime/log?id=${encodeURIComponent(build.id)}&download=1`, "build.log"); }
-            catch (error) { feedback.textContent = errorText(error); }
-        }));
-        feedback.textContent = build?.message || (cppStatus?.busy ? "Another native build is running." : "");
+        renderBuildStatus(build, {rebuildActions: true});
         if (build?.state === "running") pollBuild(build.id, build.previous ? build.message : "");
         else if (build?.state === "completed" && build.id !== completedJob) {
             completedJob = build.id;
@@ -4754,19 +5003,24 @@ function nativeRuntimePanel(project) {
         }
     }
     function pollBuild(id, previous) {
+        clearTimeout(refreshTimer);
         refreshTimer = setTimeout(async () => {
             if (!visible()) return;
             try {
                 const current = (await api(`/api/runtime/job?id=${encodeURIComponent(id)}`)).build;
                 if (busy || previousJob !== id) return;
                 if (current.state === "running") {
-                    if (current.cpp && cppStatus?.build?.id === id) {
-                        cppStatus.build = current;
-                        updateCppButton();
-                    }
-                    feedback.textContent = current.message.startsWith("Cancelling") ? current.message : previous || current.message;
+                    if (cppStatus?.build?.id === id) cppStatus.build = current;
+                    if (runtimeStatus?.build?.id === id) runtimeStatus.build = current;
+                    updateCppButton();
+                    const text = current.message.startsWith("Cancelling") ? current.message : previous || current.message;
+                    renderBuildStatus({...current, message: text});
+                    if (!log.hidden) void refreshBuildLog(id);
                     pollBuild(id, previous);
-                } else await refresh();
+                } else {
+                    await refresh();
+                    if (!log.hidden) void refreshBuildLog(id);
+                }
             } catch (error) { await refresh(); }
         }, 1200);
     }
@@ -4780,7 +5034,10 @@ function nativeRuntimePanel(project) {
         if (panel.open) {
             void refresh();
             void checkRequirements();
-        } else clearTimeout(refreshTimer);
+        } else {
+            clearTimeout(refreshTimer);
+            stopElapsedTimer();
+        }
     });
     return panel;
 }
@@ -5892,7 +6149,7 @@ $("profile").addEventListener("change", async event => {
 });
 document.querySelectorAll("#navigation button").forEach(b => b.addEventListener("click", () => navigate(b.dataset.page)));
 window.addEventListener("beforeunload", event => { if (dirty().length) { event.preventDefault(); event.returnValue = ""; } });
-const clientId = crypto.randomUUID();
+clientId = crypto.randomUUID();
 let sessionConnectionError = false;
 async function heartbeat() {
     try {
@@ -5907,6 +6164,7 @@ async function heartbeat() {
     }
 }
 window.addEventListener("pageshow", event => { if (event.persisted) heartbeat(); });
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") heartbeat(); });
 window.addEventListener("pagehide", event => {
     if (event.persisted) return;
     fetch("/api/client/close", {

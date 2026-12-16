@@ -225,6 +225,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         if parsed.path.startswith("/api/"):
             if not self._authorized():
                 return self._error(401, "A valid workshop token is required.")
+            self._touch_client()
             if parsed.path == "/api/projects" and not parsed.query:
                 try:
                     issues: list[dict[str, str]] = []
@@ -565,6 +566,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         if not self._authorized():
             return self._error(401, "A valid workshop token is required.")
         parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path != "/api/client/close":
+            self._touch_client()
         if parsed.path == "/api/profile/import":
             try:
                 return self._json(200, self._import_profile(parsed.query))
@@ -920,6 +923,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Pragma", "no-cache")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
 
     def _json(self, status: int, payload: object) -> None:
@@ -965,6 +970,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
     def _authorized(self) -> bool:
         supplied = self.headers.get("X-Workshop-Token", "")
         return bool(supplied) and hmac.compare_digest(supplied, self.server.session_token)
+
+    def _touch_client(self) -> None:
+        client_id = self.headers.get("X-Workshop-Client", "")
+        if client_id and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", client_id):
+            self.server.register_client(client_id)
 
     def _read_json(self, *, allow_empty: bool = False, limit: int = MAX_REQUEST_BYTES) -> dict[str, Any]:
         length = self._body_length(limit, allow_empty=allow_empty)
@@ -1287,24 +1297,36 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("Supply a project.")
         return {key: items[0] for key, items in values.items()}
 
+    def _send_build_log_download(self, job_id: str) -> None:
+        with self.server.write_lock:
+            path = self._build_log_path(job_id)
+            with path.open("rb") as stream:
+                data = stream.read(native_build.MAX_LOG_BYTES)
+        self._send_headers(200, len(data), "text/plain; charset=utf-8", filename="build.log")
+        self.wfile.write(data)
+
     def _runtime_get(self, endpoint: str, query: str) -> None:
         builds = self.server.runtime_builds
         if endpoint in {"/api/runtime/job", "/api/runtime/log"}:
-            if endpoint == "/api/runtime/log" and "download" in urllib.parse.parse_qs(query):
+            params = urllib.parse.parse_qs(query)
+            if endpoint == "/api/runtime/job" and "output" in params:
+                fields = self._query_fields(query, "id", "output")
+                if fields["output"] == "download":
+                    return self._send_build_log_download(fields["id"])
+                if fields["output"] == "tail":
+                    with self.server.write_lock:
+                        result = self._build_log(fields["id"])
+                    return self._json(200, {"tail": result["text"]})
+                raise ValueError("Use output=tail or output=download.")
+            if endpoint == "/api/runtime/log" and "download" in params:
                 fields = self._query_fields(query, "id", "download")
                 if fields["download"] != "1":
                     raise ValueError("Use download=1 to download the full build log.")
-                with self.server.write_lock:
-                    path = self._build_log_path(fields["id"])
-                    with path.open("rb") as stream:
-                        data = stream.read(native_build.MAX_LOG_BYTES)
-                self._send_headers(200, len(data), "text/plain; charset=utf-8", filename="build.log")
-                self.wfile.write(data)
-                return
+                return self._send_build_log_download(fields["id"])
             job_id = self._query_fields(query, "id")["id"]
             with self.server.write_lock:
                 if endpoint == "/api/runtime/job":
-                    return self._json(200, {"build": dict(builds.get_job(job_id))})
+                    return self._json(200, {"build": builds.job_status(job_id)})
                 result = self._build_log(job_id)
             return self._json(200, {"tail": result["text"]})
         fields = self._runtime_query(query, *(("kind",) if endpoint == "/api/runtime/file" else ()))
@@ -1372,7 +1394,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         result = {"project": project.name, "enabled": enabled, "valid": False,
                   "language": language, "directory": workspace.DIRECTORY,
                   "dll_stale": False,
-                  "build": dict(job) if job else None,
+                  "build": builds.describe_job(job) if job else None,
                   "busy": bool(running and running["state"] == "running" and running is not job)}
         if has_cpp and has_rust:
             result["error"] = "An AI project cannot contain both cpp and rust source folders."

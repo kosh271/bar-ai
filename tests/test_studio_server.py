@@ -271,6 +271,79 @@ class StudioServerTests(unittest.TestCase):
         self.assertFalse((imported / "cpp").exists())
         self.assertFalse((imported / "runtime").exists())
 
+    def test_parse_build_progress(self):
+        from app.studio_runtime import parse_build_progress
+
+        self.assertIsNone(parse_build_progress(""))
+        self.assertIsNone(parse_build_progress("   \r\n\n  "))
+
+        ninja = parse_build_progress(
+            "[12/362] Building CXX object foo.cpp.obj\n[142/362] Building CXX object bar.cpp.obj\n"
+        )
+        self.assertEqual(ninja, {
+            "current": 142,
+            "total": 362,
+            "detail": "[142/362] Building CXX object bar.cpp.obj",
+        })
+
+        cargo = parse_build_progress(
+            "\x1b[1;32m   Compiling\x1b[0m recoil_ai_sdk v0.1.0\r"
+            "\x1b[1;32m   Compiling\x1b[0m rust_bot v0.1.0\n"
+        )
+        self.assertEqual(cargo, {"detail": "Compiling rust_bot v0.1.0"})
+
+    def test_native_build_status_reports_live_progress_and_elapsed_time(self):
+        from app import native_build
+
+        project = self.projects / "ExampleAI"
+        self.assertEqual(self._request("/api/cpp", method="POST", body={"project": "ExampleAI", "action": "enable"})[0], 200)
+        entered, finish = threading.Event(), threading.Event()
+        dll = bytearray(512)
+        dll[:2] = b"MZ"
+        struct.pack_into("<I", dll, 0x3c, 0x80)
+        dll[0x80:0x84] = b"PE\0\0"
+        struct.pack_into("<HHIIIHH", dll, 0x84, 0x8664, 1, 0, 0, 0, 0xf0, 0x2022)
+        struct.pack_into("<H", dll, 0x98, 0x20b)
+
+        def fake_build(runtime, output, log, *, stop, managed=False, image_cache=None):
+            log.write_text("[1/362] Building A\n[142/362] Building CXX object foo.cpp.obj\n", encoding="utf-8")
+            entered.set()
+            finish.wait(10)
+            output.write_bytes(dll)
+            return {
+                "recipe": runtime.recipe, "engine": runtime.engine, "engine_revision": "fixture",
+                "compiler_image": "fixture", "build_type": "Release",
+                "source_sha256": runtime.source_sha256, "dll_sha256": hashlib.sha256(dll).hexdigest(),
+            }
+
+        requirements = {"ready": True, "engine": native_build.ENGINE}
+        with (patch("app.studio_server.native_build.prerequisites", return_value=requirements),
+              patch("app.studio_runtime.native_build.build", side_effect=fake_build)):
+            try:
+                status, response, _ = self._request("/api/cpp", method="POST", body={"project": "ExampleAI", "action": "build"})
+                self.assertEqual(status, 200)
+                job_id = response["build"]["id"]
+                self.assertTrue(entered.wait(15))
+                job_state = self._request(f"/api/runtime/job?id={job_id}")[1]["build"]
+                self.assertEqual(job_state["state"], "running")
+                self.assertIsInstance(job_state.get("elapsed_seconds"), (int, float))
+                self.assertGreaterEqual(job_state["elapsed_seconds"], 0)
+                self.assertEqual(job_state["progress"], {
+                    "current": 142,
+                    "total": 362,
+                    "detail": "[142/362] Building CXX object foo.cpp.obj",
+                })
+                cpp_state = self._request("/api/cpp?project=ExampleAI")[1]["build"]
+                self.assertEqual(cpp_state["progress"], job_state["progress"])
+                self.assertIsInstance(cpp_state.get("elapsed_seconds"), (int, float))
+            finally:
+                finish.set()
+            self.server.runtime_builds.worker.join(10)
+        done = self._request(f"/api/runtime/job?id={job_id}")[1]["build"]
+        self.assertEqual(done["state"], "completed")
+        self.assertIsInstance(done.get("elapsed_seconds"), (int, float))
+        self.assertNotIn("progress", done)
+
     def test_native_runtime_upload_and_remove_at_project_level(self):
         target = "/api/runtime?project=ExampleAI"
         upload = "/api/runtime/attach?project=ExampleAI"
@@ -296,14 +369,14 @@ class StudioServerTests(unittest.TestCase):
 
         def fake_build(runtime, output, log, *, stop):
             entered.set()
-            finish.wait(5)
+            finish.wait(10)
             return {"source_sha256": runtime.source_sha256}
 
         with patch("app.studio_runtime.native_build.build", side_effect=fake_build):
             try:
                 status, job, _ = self._request("/api/runtime", method="POST", body={"project": "ExampleAI", "action": "build"})
                 self.assertEqual(status, 200)
-                self.assertTrue(entered.wait(5))
+                self.assertTrue(entered.wait(15))
                 self.assertEqual(self._request(upload, method="POST", body=self._native_source_upload("second"))[0], 200)
             finally:
                 finish.set()
@@ -352,6 +425,12 @@ class StudioServerTests(unittest.TestCase):
         self.assertEqual(current["dll_sha256"], digest)
         self.assertEqual(current["build"]["dll_sha256"], digest)
         self.assertEqual(self._request(f"/api/runtime/log?id={job_id}")[1]["tail"], "built")
+        self.assertEqual(self._request(f"/api/runtime/job?id={job_id}&output=tail")[1]["tail"], "built")
+        dl_status, dl_body, dl_headers = self._request(f"/api/runtime/job?id={job_id}&output=download")
+        self.assertEqual(dl_status, 200)
+        self.assertEqual(dl_body, "built")
+        self.assertIn('filename="build.log"', dl_headers.get("Content-Disposition", ""))
+        self.assertEqual(self._request(f"/api/runtime/job?id={job_id}&output=invalid")[0], 400)
 
     def test_native_build_cancel_uses_job_id_even_if_the_attachment_is_unreadable(self):
         from app.native_build import BuildCancelled
@@ -1112,6 +1191,87 @@ class StudioServerTests(unittest.TestCase):
         ):
             self.server.handle_error(None, None)
         self.assertEqual(output.getvalue(), "")
+
+    def test_authenticated_api_request_with_client_header_refreshes_liveness(self):
+        with (
+            patch.object(self.server, "_schedule_client_expiry_locked"),
+            patch("app.studio_server.CLIENT_SHUTDOWN_DELAY", 60),
+        ):
+            self.server.register_client("tab-one")
+            self.server.close_client("tab-one")
+            self.assertIsNotNone(self.server._shutdown_timer)
+            self.assertEqual(self.server._clients, {})
+
+            # Invalid format or unauthenticated request must not register the client.
+            self.assertEqual(self._request("/api/settings", headers={"X-Workshop-Client": "bad client!"})[0], 200)
+            self.assertEqual(self.server._clients, {})
+            self.assertEqual(
+                self._request("/api/settings", token=False, headers={"X-Workshop-Client": "tab-one"})[0],
+                401,
+            )
+            self.assertEqual(self.server._clients, {})
+
+            # Valid authenticated GET refreshes client liveness and cancels pending shutdown.
+            status, _, _ = self._request("/api/settings", headers={"X-Workshop-Client": "tab-one"})
+            self.assertEqual(status, 200)
+            self.assertIn("tab-one", self.server._clients)
+            self.assertIsNone(self.server._shutdown_timer)
+
+            # /api/client/close with X-Workshop-Client still closes the client instead of re-registering it.
+            status, _, _ = self._request(
+                "/api/client/close",
+                method="POST",
+                body={"client_id": "tab-one"},
+                headers={"X-Workshop-Client": "tab-one"},
+            )
+            self.assertEqual(status, 200)
+            self.assertNotIn("tab-one", self.server._clients)
+
+    def test_connection_close_header_emitted_when_handler_closes_socket(self):
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        try:
+            conn.request(
+                "POST",
+                "/api/save",
+                body=b"{}",
+                headers={
+                    "Host": f"127.0.0.1:{self.server.server_port}",
+                    "X-Workshop-Token": self.server.session_token,
+                    "Content-Type": "application/json",
+                    "Transfer-Encoding": "chunked",
+                },
+            )
+            response = conn.getresponse()
+            response.read()
+            self.assertEqual(response.status, 400)
+            self.assertEqual(response.getheader("Connection"), "close")
+        finally:
+            conn.close()
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        try:
+            with self.server._client_lock:
+                self.server._shutdown_started = True
+            try:
+                conn.request(
+                    "GET",
+                    "/api/settings",
+                    headers={
+                        "Host": f"127.0.0.1:{self.server.server_port}",
+                        "X-Workshop-Token": self.server.session_token,
+                    },
+                )
+                response = conn.getresponse()
+                response.read()
+                self.assertEqual(response.status, 503)
+                self.assertEqual(response.getheader("Connection"), "close")
+            finally:
+                with self.server._client_lock:
+                    self.server._shutdown_started = False
+        finally:
+            conn.close()
 
     def test_state_includes_default_installation_guess(self):
         guessed = Path("C:/Users/example/AppData/Local/Programs/Beyond-All-Reason")

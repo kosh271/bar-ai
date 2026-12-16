@@ -2,12 +2,38 @@
 
 from __future__ import annotations
 
+import os
+import re
 import tempfile
 import threading
+import time
 from pathlib import Path
 from uuid import uuid4
 
 from . import cpp_workspace, native_build, native_runtime, projects, rust_build, rust_workspace
+
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_NINJA_PROGRESS_RE = re.compile(r"^\[(\d+)/(\d+)\]\s*(.+)$")
+_PROGRESS_TAIL_BYTES = 8192
+
+
+def parse_build_progress(tail: str) -> dict | None:
+    """Extract the latest output line and optional [current/total] progress from a build log tail."""
+    cleaned = _ANSI_CSI_RE.sub("", tail)
+    lines = [line.strip() for line in re.split(r"\r\n|\n|\r", cleaned)]
+    lines = [line for line in lines if line]
+    if not lines:
+        return None
+    detail = lines[-1][:160]
+    for line in reversed(lines):
+        match = _NINJA_PROGRESS_RE.match(line)
+        if not match:
+            continue
+        current = int(match.group(1))
+        total = int(match.group(2))
+        if total > 0 and 0 <= current <= total:
+            return {"current": current, "total": total, "detail": detail}
+    return {"detail": detail}
 
 
 def describe(project: Path) -> tuple[str, native_runtime.Runtime | None]:
@@ -28,6 +54,42 @@ class RuntimeBuilds:
         self.output_fingerprint = ""
         self.stop = threading.Event()
         self.worker: threading.Thread | None = None
+        self.timings: dict[str, tuple[float, float | None]] = {}
+
+    def _read_progress(self, job_id: str) -> dict | None:
+        if not job_id or projects._is_link(self.directory):
+            return None
+        run_dir = self.directory / job_id
+        if run_dir.parent != self.directory or projects._is_link(run_dir):
+            return None
+        log_path = run_dir / "build.log"
+        if projects._is_link(log_path) or not log_path.is_file():
+            return None
+        try:
+            with log_path.open("rb") as stream:
+                size = stream.seek(0, os.SEEK_END)
+                stream.seek(max(0, size - _PROGRESS_TAIL_BYTES))
+                data = stream.read(_PROGRESS_TAIL_BYTES)
+        except OSError:
+            return None
+        return parse_build_progress(data.decode("utf-8", errors="replace"))
+
+    def describe_job(self, job: dict, *, include_progress: bool = True) -> dict:
+        snapshot = dict(job)
+        job_id = snapshot.get("id")
+        timing = self.timings.get(job_id) if isinstance(job_id, str) else None
+        if timing is not None:
+            started, finished = timing
+            elapsed = max(0.0, (finished if finished is not None else time.monotonic()) - started)
+            snapshot["elapsed_seconds"] = round(elapsed, 1)
+        if include_progress and snapshot.get("state") == "running" and isinstance(job_id, str):
+            progress = self._read_progress(job_id)
+            if progress:
+                snapshot["progress"] = progress
+        return snapshot
+
+    def job_status(self, job_id: str) -> dict:
+        return self.describe_job(self.get_job(job_id))
 
     def status(self, project: Path) -> dict:
         scope, runtime = describe(project)
@@ -36,10 +98,13 @@ class RuntimeBuilds:
         if relevant:
             fingerprint = runtime.fingerprint if runtime is not None else None
             if fingerprint in {self.input_fingerprint, self.output_fingerprint}:
-                job = dict(self.job)
+                job = self.describe_job(self.job)
             elif self.job["state"] == "running":
-                job = {**self.job, "previous": True,
-                       "message": "Building the previous attachment. Its DLL will not replace the current runtime."}
+                job = self.describe_job({
+                    **self.job,
+                    "previous": True,
+                    "message": "Building the previous attachment. Its DLL will not replace the current runtime.",
+                })
         return {"scope": scope, "runtime": runtime.summary() if runtime is not None else None,
                 "build": job}
 
@@ -122,6 +187,9 @@ class RuntimeBuilds:
             on_finish()
             raise
         self.worker, self.stop, self.job = worker, stop, job
+        self.timings[job_id] = (time.monotonic(), None)
+        if len(self.timings) > 64:
+            del self.timings[next(iter(self.timings))]
         if cpp:
             self.cpp_jobs[job_id] = job
             if len(self.cpp_jobs) > 32:
@@ -136,7 +204,7 @@ class RuntimeBuilds:
             raise projects.ProjectError("That native build is no longer running.")
         self.stop.set()
         self.job["message"] = "Cancelling the native build."
-        return dict(self.job)
+        return self.describe_job(self.job)
 
     def cancel_for(self, project_key: str) -> None:
         if self.job and self.job["state"] == "running" and self.job["project"] == project_key:
@@ -230,6 +298,9 @@ class RuntimeBuilds:
         finally:
             with self.lock:
                 job.update(state=state, message=message[:1000])
+                timing = self.timings.get(job["id"])
+                if timing is not None:
+                    self.timings[job["id"]] = (timing[0], time.monotonic())
             on_finish()
 
     @staticmethod
