@@ -34,7 +34,8 @@ const pages = {
     advanced: ["All files", "Inspect every profile file, including custom scripts.", "⚙"],
     match: ["Test match", "Run a smoke test and a headless match with installed AIs.", "▶"],
     experiments: ["Tournaments & sweeps", "Compare installed AIs or test a range of values in an isolated copy of a profile.", "▥"],
-    replays: ["Played games", "Review damage and resource use from local BAR replays.", "↻"]
+    replays: ["Played games", "Review damage and resource use from local BAR replays.", "↻"],
+    vein: ["Vein inspector", "Inspect Vein maps, squads, economy, and traceable perceptron decisions.", "◎"]
 };
 const groups = {
     production: ["factory.json", "factory_leg.json"],
@@ -149,6 +150,7 @@ function status() {
             state.installStatus?.message || "";
     }
     $("save").disabled = !count || state.saving;
+    window.StudioDefenseTemplates?.refreshSaveStatus();
     if ($("save-install")) $("save-install").disabled = state.saving || !state.project;
     $("undo").disabled = !state.history.length;
     $("project").disabled = state.saving;
@@ -3863,6 +3865,9 @@ async function pollMatch(restart = false) {
     } finally { if (matchPoll === poll) matchPoll = null; }
 }
 function navigate(page) {
+    if (state.page === "vein" && page !== "vein" && typeof window.stopVeinLivePolling === "function") {
+        window.stopVeinLivePolling();
+    }
     state.page = page;
     render();
     if (page === "match") {
@@ -3891,6 +3896,14 @@ function render() {
         playedGamesView(target);
         return;
     }
+    if (state.page === "vein") {
+        if (typeof window.veinInspectorView === "function") {
+            window.veinInspectorView(target);
+        } else {
+            target.append(notice("Vein inspector module is unavailable.", true));
+        }
+        return;
+    }
     if (!state.profile && state.page !== "match") {
         const empty = element("div", "panel");
         empty.append(element("h2", "", "Create your first AI"),
@@ -3904,8 +3917,12 @@ function render() {
         else if (state.page === "advanced") advanced(target);
         else if (state.page === "match") matchView(target);
         else {
+            const hasTemplates = state.page === "defense" && find("config/defense_templates.json");
+            if (hasTemplates) defenseTemplatesView(target);
             const selected = chooseFile(state.page);
-            if (!selected) target.append(notice("No corresponding configuration file exists in this profile.", true));
+            if (!selected) {
+                if (!hasTemplates) target.append(notice("No corresponding configuration file exists in this profile.", true));
+            }
             else if (state.page === "production") production(target, selected);
             else configPage(target, state.page, selected);
         }

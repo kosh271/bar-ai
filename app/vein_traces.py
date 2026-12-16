@@ -1,0 +1,853 @@
+"""Structured trace loader, match/series diagnostics, and live TCP bridge for Vein."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import secrets
+import socket
+import sys
+import tempfile
+import threading
+import time
+from collections import Counter, deque
+from pathlib import Path
+from typing import Any
+
+SKIP_DIR_PARTS = {"x86_64-pc-windows-msvc", "debug", "release", "doc", ".git", "__pycache__"}
+MAX_RING_LINES = 25000
+
+
+class TracePathError(ValueError):
+    """Raised when a trace identifier or path fails safety validation."""
+
+
+class LiveSessionError(ValueError):
+    """Raised when a live trace session or port request is invalid."""
+
+
+def default_live_dir() -> Path:
+    override = os.environ.get("VEIN_TRACE_LIVE_DIR", "").strip()
+    if override:
+        return Path(override)
+    local = os.environ.get("LOCALAPPDATA", "").strip()
+    if local:
+        return Path(local) / "Vein" / "live"
+    return Path(tempfile.gettempdir()) / "vein-live"
+
+
+def parse_ndjson_lines(lines: list[str] | Any) -> dict[str, Any]:
+    """Parse Vein NDJSON lines into structured buckets, tolerating a truncated tail."""
+    init: dict[str, Any] = {}
+    map_survey: dict[str, Any] = {}
+    snapshots: list[dict[str, Any]] = []
+    decisions: list[dict[str, Any]] = []
+    orders: list[dict[str, Any]] = []
+    work_events: list[dict[str, Any]] = []
+    logs: list[dict[str, Any]] = []
+
+    for raw in lines:
+        text = raw.strip()
+        if not text:
+            continue
+        try:
+            event = json.loads(text)
+        except json.JSONDecodeError:
+            # Tolerate an in-flight partial final line when tailing a live file.
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("kind")
+        if kind == "init" and not init:
+            init = event
+        elif kind == "map_survey" and not map_survey:
+            map_survey = event
+        elif kind == "snapshot":
+            snapshots.append(event)
+        elif kind == "decision":
+            decisions.append(event)
+        elif kind == "order":
+            orders.append(event)
+        elif kind == "work_event":
+            work_events.append(event)
+        elif kind == "log":
+            logs.append(event)
+
+    snapshots.sort(key=lambda item: (int(item.get("frame", 0)), int(item.get("seq", 0))))
+    parsed = {
+        "init": init,
+        "map_survey": map_survey,
+        "snapshots": snapshots,
+        "decisions": decisions,
+        "orders": orders,
+        "work_events": work_events,
+        "logs": logs,
+    }
+    parsed["diagnostics"] = analyze_trace(parsed)
+    return parsed
+
+
+def load_trace(path: Path) -> dict[str, Any]:
+    """Load and analyze a Vein NDJSON trace file from disk."""
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        return parse_ndjson_lines(handle)
+
+
+def _builder_metrics(snapshots: list[dict[str, Any]], work_events: list[dict[str, Any]]) -> dict[str, Any]:
+    builder_seconds = 0
+    busy_seconds = 0
+    idle_seconds = 0
+    resting_seconds = 0
+    for snap in snapshots:
+        active_builders = {
+            item.get("builder_id")
+            for item in snap.get("work", [])
+            if not item.get("queued", False)
+        }
+        resting_ids = {
+            item.get("unit_id")
+            for item in snap.get("cooldowns", {}).get("resting", [])
+        }
+        for unit in snap.get("units", []):
+            if unit.get("ready") and unit.get("role") in {"constructor", "advanced_constructor"}:
+                uid = unit.get("id")
+                builder_seconds += 1
+                if uid in active_builders:
+                    busy_seconds += 1
+                else:
+                    idle_seconds += 1
+                if uid in resting_ids:
+                    resting_seconds += 1
+
+    started = sum(1 for ev in work_events if ev.get("event") == "started")
+    completed = sum(1 for ev in work_events if ev.get("event") == "completed")
+    interrupted = [ev for ev in work_events if ev.get("event") == "interrupted"]
+    by_reason = Counter(str(ev.get("reason") or "unknown") for ev in interrupted)
+    by_task = Counter(str(ev.get("task") or "unknown") for ev in interrupted)
+    uptime_pct = round(100.0 * busy_seconds / builder_seconds, 1) if builder_seconds else 0.0
+    return {
+        "builder_seconds": builder_seconds,
+        "busy_seconds": busy_seconds,
+        "idle_seconds": idle_seconds,
+        "resting_seconds": resting_seconds,
+        "uptime_pct": uptime_pct,
+        "started": started,
+        "completed": completed,
+        "interrupted": len(interrupted),
+        "interruptions_by_reason": dict(by_reason),
+        "interruptions_by_task": dict(by_task),
+    }
+
+
+def _defense_metrics(decisions: list[dict[str, Any]], work_events: list[dict[str, Any]]) -> dict[str, Any]:
+    evaluations = 0
+    sites_evaluated = 0
+    sites_eligible = 0
+    worth_rejected = 0
+    budget_vetoes = 0
+    placement_vetoes = 0
+    plans_ordered = 0
+    for dec in decisions:
+        perceptrons = dec.get("perceptrons") or []
+        worth_eval = next((p for p in perceptrons if p.get("model") == "defense.worth"), None)
+        tmpl_eval = next((p for p in perceptrons if p.get("model") == "defense.template"), None)
+        if dec.get("category") != "defense" and worth_eval is None:
+            continue
+        evaluations += 1
+        if worth_eval:
+            cands = worth_eval.get("candidates") or []
+            sites_evaluated += len(cands)
+            eligible = sum(1 for c in cands if c.get("accepted"))
+            sites_eligible += eligible
+            if cands and eligible == 0:
+                worth_rejected += 1
+        if tmpl_eval:
+            for cand in tmpl_eval.get("candidates") or []:
+                note = str(cand.get("note") or "")
+                if "over resource budget" in note or "over spend cap" in note:
+                    budget_vetoes += 1
+                elif "placement failed" in note:
+                    placement_vetoes += 1
+        if dec.get("category") == "defense" and dec.get("outcome") == "accepted":
+            plans_ordered += 1
+
+    defense_work = [ev for ev in work_events if ev.get("task") == "Defense"]
+    return {
+        "evaluations": evaluations,
+        "sites_evaluated": sites_evaluated,
+        "sites_eligible": sites_eligible,
+        "worth_rejected": worth_rejected,
+        "budget_vetoes": budget_vetoes,
+        "placement_vetoes": placement_vetoes,
+        "plans_ordered": plans_ordered,
+        "slots_started": sum(1 for ev in defense_work if ev.get("event") == "started"),
+        "slots_completed": sum(1 for ev in defense_work if ev.get("event") == "completed"),
+        "slots_interrupted": sum(1 for ev in defense_work if ev.get("event") == "interrupted"),
+    }
+
+
+def _economy_metrics(snapshots: list[dict[str, Any]]) -> dict[str, Any]:
+    low_power_seconds = 0
+    metal_low_seconds = 0
+    energy_spill_seconds = 0
+    metal_incomes: list[float] = []
+    energy_incomes: list[float] = []
+    first_t2_frame: int | None = None
+    air_started_frame: int | None = None
+
+    for snap in snapshots:
+        frame = int(snap.get("frame", 0))
+        econ = snap.get("economy") or {}
+        strat = snap.get("strategy") or {}
+        if econ.get("low_power"):
+            low_power_seconds += 1
+        if float(econ.get("metal", 0.0)) < 55.0:
+            metal_low_seconds += 1
+        e_cap = float(econ.get("energy_capacity", 0.0))
+        if e_cap > 0.0 and float(econ.get("energy", 0.0)) > 0.85 * e_cap:
+            energy_spill_seconds += 1
+        metal_incomes.append(float(econ.get("metal_income", 0.0)))
+        energy_incomes.append(float(econ.get("energy_income", 0.0)))
+
+        if first_t2_frame is None:
+            has_t2_unit = any(u.get("role") == "tech_factory" for u in snap.get("units", []))
+            has_t2_work = any(w.get("task") == "Tech" for w in snap.get("work", []))
+            if has_t2_unit or has_t2_work:
+                first_t2_frame = frame
+        if air_started_frame is None and strat.get("air_started"):
+            air_started_frame = frame
+
+    return {
+        "snapshot_count": len(snapshots),
+        "low_power_seconds": low_power_seconds,
+        "metal_low_seconds": metal_low_seconds,
+        "energy_spill_seconds": energy_spill_seconds,
+        "peak_metal_income": round(max(metal_incomes, default=0.0), 2),
+        "mean_metal_income": round(sum(metal_incomes) / len(metal_incomes), 2) if metal_incomes else 0.0,
+        "peak_energy_income": round(max(energy_incomes, default=0.0), 1),
+        "first_t2_frame": first_t2_frame,
+        "air_started_frame": air_started_frame,
+    }
+
+
+def _squad_metrics(snapshots: list[dict[str, Any]], decisions: list[dict[str, Any]]) -> dict[str, Any]:
+    squad_seconds = 0
+    mode_counts: Counter[str] = Counter()
+    peak_enemy_eco = 0
+    for snap in snapshots:
+        squads = snap.get("squads") or []
+        squad_seconds += len(squads)
+        for squad in squads:
+            mode_counts[str(squad.get("mode") or "idle")] += 1
+        peak_enemy_eco = max(peak_enemy_eco, len(snap.get("enemy_economy") or []))
+    missions = sum(1 for dec in decisions if dec.get("category") == "squad_target")
+    return {
+        "squad_seconds": squad_seconds,
+        "mode_counts": dict(mode_counts),
+        "missions_assigned": missions,
+        "peak_enemy_economy": peak_enemy_eco,
+    }
+
+
+def _detect_anomalies(
+    snapshots: list[dict[str, Any]],
+    decisions: list[dict[str, Any]],
+    work_events: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    anomalies: list[dict[str, Any]] = []
+
+    for ev in work_events:
+        if ev.get("event") == "interrupted":
+            reason = str(ev.get("reason") or "interrupted")
+            severity = "error" if reason in {"construction lost", "builder lost"} else "warn"
+            anomalies.append({
+                "frame": int(ev.get("frame", 0)),
+                "severity": severity,
+                "kind": "work_interrupted",
+                "title": f"{ev.get('task')} interrupted ({reason})",
+                "detail": f"builder {ev.get('builder_id')} ({ev.get('def_name')}) after {ev.get('elapsed_frames', 0)}f",
+                "decision_id": ev.get("decision_id"),
+                "pos": ev.get("pos"),
+            })
+
+    for dec in decisions:
+        cat = dec.get("category")
+        if cat in {"tech", "air"} and dec.get("outcome") == "accepted":
+            anomalies.append({
+                "frame": int(dec.get("frame", 0)),
+                "severity": "info",
+                "kind": "milestone",
+                "title": str(dec.get("summary") or cat),
+                "detail": f"decision #{dec.get('decision_id')}",
+                "decision_id": dec.get("decision_id"),
+                "pos": dec.get("pos"),
+            })
+        elif dec.get("outcome") == "rejected":
+            perceptrons = dec.get("perceptrons") or []
+            worth = next((p for p in perceptrons if p.get("model") == "defense.worth"), None)
+            if worth and any(c.get("accepted") for c in (worth.get("candidates") or [])):
+                vetoes = dec.get("vetoes") or []
+                anomalies.append({
+                    "frame": int(dec.get("frame", 0)),
+                    "severity": "warn",
+                    "kind": "defense_blocked",
+                    "title": "Defense worth passed but placement/budget failed",
+                    "detail": "; ".join(str(v) for v in vetoes[:3]) or str(dec.get("summary") or ""),
+                    "decision_id": dec.get("decision_id"),
+                    "pos": dec.get("pos"),
+                })
+
+    # Detect sustained low-power spans (>= 15s) and metal-float spans with no expansion/production.
+    low_start: int | None = None
+    low_len = 0
+    float_start: int | None = None
+    float_len = 0
+    for snap in snapshots:
+        frame = int(snap.get("frame", 0))
+        econ = snap.get("economy") or {}
+        if econ.get("low_power"):
+            if low_start is None:
+                low_start = frame
+            low_len += 1
+        else:
+            if low_start is not None and low_len >= 15:
+                anomalies.append({
+                    "frame": low_start,
+                    "severity": "warn",
+                    "kind": "low_power_stall",
+                    "title": f"Sustained low power ({low_len}s)",
+                    "detail": f"frames {low_start}–{frame}",
+                    "decision_id": None,
+                    "pos": None,
+                })
+            low_start = None
+            low_len = 0
+
+        if float(econ.get("metal", 0.0)) > 500.0 and not econ.get("low_power") and len(snap.get("work", [])) == 0:
+            if float_start is None:
+                float_start = frame
+            float_len += 1
+        else:
+            if float_start is not None and float_len >= 15:
+                anomalies.append({
+                    "frame": float_start,
+                    "severity": "info",
+                    "kind": "metal_float_idle",
+                    "title": f"Metal > 500 with no active construction ({float_len}s)",
+                    "detail": f"frames {float_start}–{frame}",
+                    "decision_id": None,
+                    "pos": None,
+                })
+            float_start = None
+            float_len = 0
+
+    if low_start is not None and low_len >= 15:
+        anomalies.append({
+            "frame": low_start,
+            "severity": "warn",
+            "kind": "low_power_stall",
+            "title": f"Sustained low power ({low_len}s)",
+            "detail": f"from frame {low_start}",
+            "decision_id": None,
+            "pos": None,
+        })
+    if float_start is not None and float_len >= 15:
+        anomalies.append({
+            "frame": float_start,
+            "severity": "info",
+            "kind": "metal_float_idle",
+            "title": f"Metal > 500 with no active construction ({float_len}s)",
+            "detail": f"from frame {float_start}",
+            "decision_id": None,
+            "pos": None,
+        })
+
+    anomalies.sort(key=lambda item: item["frame"])
+    return anomalies
+
+
+def analyze_trace(parsed: dict[str, Any]) -> dict[str, Any]:
+    """Compute aggregate match diagnostics and anomaly jump points from a parsed trace."""
+    snapshots = parsed.get("snapshots") or []
+    decisions = parsed.get("decisions") or []
+    orders = parsed.get("orders") or []
+    work_events = parsed.get("work_events") or []
+    logs = parsed.get("logs") or []
+
+    last_frame = 0
+    for bucket in (snapshots, decisions, orders, work_events, logs):
+        if bucket:
+            last_frame = max(last_frame, int(bucket[-1].get("frame", 0)))
+
+    return {
+        "last_frame": last_frame,
+        "counts": {
+            "snapshots": len(snapshots),
+            "decisions": len(decisions),
+            "orders": len(orders),
+            "work_events": len(work_events),
+            "logs": len(logs),
+        },
+        "builder": _builder_metrics(snapshots, work_events),
+        "defense": _defense_metrics(decisions, work_events),
+        "economy": _economy_metrics(snapshots),
+        "squads": _squad_metrics(snapshots, decisions),
+        "anomalies": _detect_anomalies(snapshots, decisions, work_events),
+    }
+
+
+def _quick_metadata(path: Path) -> dict[str, Any]:
+    """Extract lightweight metadata for trace listing without full parsing."""
+    init: dict[str, Any] = {}
+    selected_factory = None
+    last_frame = 0
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for idx, line in enumerate(handle):
+                if idx >= 12:
+                    break
+                text = line.strip()
+                if not text:
+                    continue
+                try:
+                    ev = json.loads(text)
+                except json.JSONDecodeError:
+                    continue
+                kind = ev.get("kind")
+                if kind == "init" and not init:
+                    init = ev
+                elif kind == "map_survey" and selected_factory is None:
+                    selected_factory = (ev.get("access") or {}).get("selected")
+        size = path.stat().st_size
+        with path.open("rb") as handle:
+            if size > 16384:
+                handle.seek(size - 16384)
+            tail = handle.read().decode("utf-8", errors="replace").splitlines()
+        for line in reversed(tail):
+            text = line.strip()
+            if not text:
+                continue
+            try:
+                ev = json.loads(text)
+                if "frame" in ev:
+                    last_frame = int(ev["frame"])
+                    break
+            except json.JSONDecodeError:
+                continue
+    except OSError:
+        size = 0
+
+    result_meta: dict[str, Any] = {}
+    result_file = path.parent / "result.json"
+    if result_file.is_file():
+        try:
+            loaded = json.loads(result_file.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(loaded, dict):
+                result_meta = {
+                    "scenario": loaded.get("scenario"),
+                    "result": loaded.get("result"),
+                    "side": loaded.get("side"),
+                    "map": loaded.get("map"),
+                }
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    return {
+        "size_bytes": size,
+        "mtime": path.stat().st_mtime if path.exists() else 0.0,
+        "ai": init.get("ai"),
+        "faction": init.get("faction"),
+        "profile": init.get("profile"),
+        "map_size": init.get("map_size"),
+        "selected_factory": selected_factory,
+        "last_frame": last_frame,
+        "match": result_meta,
+    }
+
+
+class TraceCatalog:
+    """Discover and safely resolve recorded Vein NDJSON traces under allowed roots."""
+
+    def __init__(self, app_root: Path, roots: dict[str, Path] | None = None) -> None:
+        self.app_root = app_root.resolve()
+        default_roots = {
+            "vein-target": self.app_root / "ai" / "Vein" / "target",
+            "matches": self.app_root / "data" / "matches",
+            "vein-traces": self.app_root / "data" / "vein-traces",
+        }
+        self.roots: dict[str, Path] = {
+            key: path.resolve() for key, path in (roots or default_roots).items()
+        }
+
+    def list_traces(self) -> list[dict[str, Any]]:
+        entries: list[dict[str, Any]] = []
+        for root_key, root_path in self.roots.items():
+            if not root_path.is_dir():
+                continue
+            for path in root_path.rglob("vein-ai*.jsonl"):
+                if any(part in SKIP_DIR_PARTS for part in path.parts):
+                    continue
+                if not path.is_file():
+                    continue
+                try:
+                    resolved = path.resolve()
+                    rel = resolved.relative_to(root_path)
+                except (OSError, ValueError):
+                    continue
+                trace_id = f"{root_key}/{rel.as_posix()}"
+                meta = _quick_metadata(resolved)
+                entries.append({
+                    "id": trace_id,
+                    "root": root_key,
+                    "relpath": rel.as_posix(),
+                    "filename": resolved.name,
+                    "group": rel.parent.as_posix() if rel.parent.as_posix() != "." else root_key,
+                    **meta,
+                })
+        entries.sort(key=lambda item: (-float(item.get("mtime", 0.0)), item["id"]))
+        return entries
+
+    def resolve(self, trace_id: str) -> Path:
+        cleaned = (trace_id or "").strip().replace("\\", "/")
+        if not cleaned or cleaned.startswith("/") or ".." in cleaned.split("/"):
+            raise TracePathError("Invalid trace identifier.")
+        parts = cleaned.split("/", 1)
+        if len(parts) != 2 or not parts[1]:
+            raise TracePathError("Trace identifier must include root and relative path.")
+        root_key, rel = parts
+        root = self.roots.get(root_key)
+        if root is None:
+            raise TracePathError(f"Unknown trace root: {root_key}")
+        if not rel.endswith(".jsonl"):
+            raise TracePathError("Trace file must end with .jsonl.")
+        candidate = (root / rel).resolve()
+        if not candidate.is_relative_to(root):
+            raise TracePathError("Trace path escapes allowed directory.")
+        if not candidate.is_file():
+            raise FileNotFoundError(f"Trace not found: {trace_id}")
+        return candidate
+
+
+class _LiveSession:
+    def __init__(self, session_id: str, port: int, sock: socket.socket) -> None:
+        self.session_id = session_id
+        self.port = port
+        self.sock = sock
+        self.lock = threading.Lock()
+        self.lines: deque[str] = deque(maxlen=MAX_RING_LINES)
+        self.base_seq = 0
+        self.connected = True
+        self.error: str | None = None
+        self.stop_event = threading.Event()
+        self.thread = threading.Thread(
+            target=self._reader_loop,
+            name=f"vein-live-client-{port}",
+            daemon=True,
+        )
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def _reader_loop(self) -> None:
+        buf = b""
+        self.sock.settimeout(0.25)
+        try:
+            while not self.stop_event.is_set():
+                try:
+                    chunk = self.sock.recv(65536)
+                except socket.timeout:
+                    continue
+                except OSError as exc:
+                    with self.lock:
+                        self.error = str(exc)
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    raw_line, buf = buf.split(b"\n", 1)
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if line:
+                        with self.lock:
+                            if len(self.lines) == self.lines.maxlen:
+                                self.base_seq += 1
+                            self.lines.append(line)
+        finally:
+            with self.lock:
+                self.connected = False
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+
+    def poll(self, since: int) -> dict[str, Any]:
+        with self.lock:
+            total = self.base_seq + len(self.lines)
+            start_idx = max(0, since - self.base_seq)
+            raw_slice = list(self.lines)[start_idx:]
+            all_lines = list(self.lines)
+            connected = self.connected
+            error = self.error
+
+        events: list[dict[str, Any]] = []
+        for raw in raw_slice:
+            try:
+                obj = json.loads(raw)
+                if isinstance(obj, dict):
+                    events.append(obj)
+            except json.JSONDecodeError:
+                continue
+
+        diagnostics = parse_ndjson_lines(all_lines)["diagnostics"] if all_lines else analyze_trace({})
+        return {
+            "session_id": self.session_id,
+            "port": self.port,
+            "connected": connected,
+            "error": error,
+            "next_seq": total,
+            "dropped_prefix": self.base_seq,
+            "events": events,
+            "diagnostics": diagnostics,
+        }
+
+    def raw_lines(self) -> list[str]:
+        with self.lock:
+            return list(self.lines)
+
+    def close(self) -> None:
+        self.stop_event.set()
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class LiveTraceManager:
+    """Manage loopback-only TCP connections to running Vein AI instances."""
+
+    def __init__(self, live_dir: Path | None = None) -> None:
+        self._live_dir = live_dir
+        self._lock = threading.Lock()
+        self._sessions: dict[str, _LiveSession] = {}
+
+    def live_dir(self) -> Path:
+        return self._live_dir or default_live_dir()
+
+    def list_instances(self) -> list[dict[str, Any]]:
+        directory = self.live_dir()
+        if not directory.is_dir():
+            return []
+        instances: list[dict[str, Any]] = []
+        for path in sorted(directory.glob("ai-*.json")):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                port = int(data.get("port", 0))
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                continue
+            if not 1 <= port <= 65535:
+                continue
+            reachable = _probe_loopback(port)
+            instances.append({
+                "file": path.name,
+                "pid": data.get("pid"),
+                "ai_id": data.get("ai_id"),
+                "port": port,
+                "profile": data.get("profile", "survey"),
+                "started_unix_ms": data.get("started_unix_ms", 0),
+                "reachable": reachable,
+            })
+        instances.sort(key=lambda item: (not item["reachable"], -int(item.get("started_unix_ms", 0))))
+        return instances
+
+    def connect(self, port: int) -> dict[str, Any]:
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise LiveSessionError("Port must be an integer between 1 and 65535.")
+        try:
+            sock = socket.create_connection(("127.0.0.1", port), timeout=1.5)
+        except OSError as exc:
+            raise LiveSessionError(f"Could not connect to 127.0.0.1:{port}: {exc}") from exc
+        session_id = secrets.token_urlsafe(12)
+        session = _LiveSession(session_id, port, sock)
+        with self._lock:
+            self._sessions[session_id] = session
+        session.start()
+        return {"session_id": session_id, "port": port}
+
+    def poll(self, session_id: str, since: int = 0) -> dict[str, Any]:
+        with self._lock:
+            session = self._sessions.get(session_id)
+        if session is None:
+            raise LiveSessionError("Unknown live trace session.")
+        return session.poll(max(0, since))
+
+    def save_session(self, session_id: str, target_dir: Path) -> dict[str, Any]:
+        with self._lock:
+            session = self._sessions.get(session_id)
+        if session is None:
+            raise LiveSessionError("Unknown live trace session.")
+        lines = session.raw_lines()
+        if not lines:
+            raise LiveSessionError("No trace events buffered yet to save.")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        filename = f"vein-ai-live-{stamp}-p{session.port}.jsonl"
+        dest = (target_dir / filename).resolve()
+        if not dest.is_relative_to(target_dir.resolve()):
+            raise TracePathError("Invalid save destination.")
+        dest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return {"filename": filename, "id": f"vein-traces/{filename}", "lines": len(lines)}
+
+    def disconnect(self, session_id: str) -> None:
+        with self._lock:
+            session = self._sessions.pop(session_id, None)
+        if session is not None:
+            session.close()
+
+
+def _probe_loopback(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.15):
+            return True
+    except OSError:
+        return False
+
+
+def analyze_series(directory: Path) -> dict[str, Any]:
+    """Aggregate Vein trace diagnostics across all trace files in a duel/series directory."""
+    traces = sorted(
+        p for p in directory.rglob("vein-ai*.jsonl")
+        if p.is_file() and not any(part in SKIP_DIR_PARTS for part in p.parts)
+    )
+    games: list[dict[str, Any]] = []
+    outcomes: Counter[str] = Counter()
+    total_builder_s = 0
+    total_busy_s = 0
+    total_low_power_s = 0
+    total_def_evals = 0
+    total_def_worth_rej = 0
+    total_def_place_veto = 0
+    total_interruptions = 0
+    interruption_reasons: Counter[str] = Counter()
+
+    for trace_path in traces:
+        parsed = load_trace(trace_path)
+        diag = parsed["diagnostics"]
+        builder = diag["builder"]
+        defense = diag["defense"]
+        econ = diag["economy"]
+
+        result_info: dict[str, Any] = {}
+        result_file = trace_path.parent / "result.json"
+        if result_file.is_file():
+            try:
+                result_info = json.loads(result_file.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, json.JSONDecodeError):
+                pass
+        outcome = str(result_info.get("result") or "unknown")
+        outcomes[outcome] += 1
+
+        total_builder_s += builder["builder_seconds"]
+        total_busy_s += builder["busy_seconds"]
+        total_low_power_s += econ["low_power_seconds"]
+        total_def_evals += defense["evaluations"]
+        total_def_worth_rej += defense["worth_rejected"]
+        total_def_place_veto += defense["placement_vetoes"]
+        total_interruptions += builder["interrupted"]
+        interruption_reasons.update(builder["interruptions_by_reason"])
+
+        games.append({
+            "path": str(trace_path.relative_to(directory)),
+            "scenario": result_info.get("scenario"),
+            "side": result_info.get("side"),
+            "result": outcome,
+            "frame": diag["last_frame"],
+            "selected_factory": (parsed["map_survey"].get("access") or {}).get("selected"),
+            "diagnostics": diag,
+        })
+
+    return {
+        "directory": str(directory),
+        "games_count": len(games),
+        "outcomes": dict(outcomes),
+        "aggregate": {
+            "builder_uptime_pct": round(100.0 * total_busy_s / total_builder_s, 1) if total_builder_s else 0.0,
+            "low_power_seconds": total_low_power_s,
+            "defense_evaluations": total_def_evals,
+            "defense_worth_rejected": total_def_worth_rej,
+            "defense_placement_vetoes": total_def_place_veto,
+            "work_interruptions": total_interruptions,
+            "interruptions_by_reason": dict(interruption_reasons),
+        },
+        "games": games,
+    }
+
+
+def _format_single_report(path: Path, parsed: dict[str, Any]) -> str:
+    diag = parsed["diagnostics"]
+    b = diag["builder"]
+    d = diag["defense"]
+    e = diag["economy"]
+    s = diag["squads"]
+    lines = [
+        f"Trace: {path}",
+        f"Frames: 0..{diag['last_frame']}  Snapshots: {diag['counts']['snapshots']}  Decisions: {diag['counts']['decisions']}  Orders: {diag['counts']['orders']}",
+        f"Builder: uptime={b['uptime_pct']}% ({b['busy_seconds']}s/{b['builder_seconds']}s) completed={b['completed']} interrupted={b['interrupted']} reasons={b['interruptions_by_reason']}",
+        f"Defense: evals={d['evaluations']} sites={d['sites_evaluated']} eligible={d['sites_eligible']} worth_rej={d['worth_rejected']} budget_vetoes={d['budget_vetoes']} place_vetoes={d['placement_vetoes']} ordered={d['plans_ordered']}",
+        f"Economy: low_power={e['low_power_seconds']}s metal_low={e['metal_low_seconds']}s peak_m={e['peak_metal_income']} mean_m={e['mean_metal_income']} t2_frame={e['first_t2_frame']} air_frame={e['air_started_frame']}",
+        f"Squads: squad_s={s['squad_seconds']} missions={s['missions_assigned']} modes={s['mode_counts']}",
+        f"Top anomalies ({len(diag['anomalies'])}):",
+    ]
+    for item in diag["anomalies"][:12]:
+        lines.append(f"  [f={item['frame']}] ({item['severity']}) {item['title']} -- {item['detail']}")
+    return "\n".join(lines)
+
+
+def _format_series_report(report: dict[str, Any]) -> str:
+    agg = report["aggregate"]
+    lines = [
+        f"Series: {report['directory']} ({report['games_count']} traces)",
+        f"Outcomes: {report['outcomes']}",
+        f"Aggregate: builder_uptime={agg['builder_uptime_pct']}% low_power={agg['low_power_seconds']}s def_evals={agg['defense_evaluations']} worth_rej={agg['defense_worth_rejected']} place_vetoes={agg['defense_placement_vetoes']} interruptions={agg['work_interruptions']} {agg['interruptions_by_reason']}",
+        "Games:",
+    ]
+    for game in report["games"]:
+        diag = game["diagnostics"]
+        lines.append(
+            f"  {game['path']}: {game['result']} f={game['frame']} factory={game['selected_factory']} "
+            f"uptime={diag['builder']['uptime_pct']}% intr={diag['builder']['interrupted']} "
+            f"low_pow={diag['economy']['low_power_seconds']}s anomalies={len(diag['anomalies'])}"
+        )
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("target", type=Path, help="Path to a vein-ai*.jsonl trace or series directory.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args = parser.parse_args(argv)
+    target = args.target.resolve()
+    if target.is_file():
+        parsed = load_trace(target)
+        if args.json:
+            print(json.dumps(parsed["diagnostics"], indent=2))
+        else:
+            print(_format_single_report(target, parsed))
+        return 0
+    if target.is_dir():
+        report = analyze_series(target)
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(_format_series_report(report))
+        return 0
+    print(f"Trace target not found: {target}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

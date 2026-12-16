@@ -182,6 +182,7 @@ async function workshop(t, options = {}) {
         if (pathname === "/api/match/logs") return json({offset: 0, next_offset: null, ends_with_newline: true,
             lines: lines.map(text => ({text: "[t=00:00:01.000] [f=1] " + text, category: "other"}))});
         if (pathname === "/api/save") {
+            await fixture.saveGate;
             fixture.files = data.files.map(file => ({...file, sha256: "fixture-saved"}));
             return json({files: fixture.files});
         }
@@ -199,6 +200,11 @@ async function workshop(t, options = {}) {
                     scheduled_games: 2, completed_games: 0, start_options: data.start_options},
                 active_games: 1, parallel_games: 1};
             return json(fixture.snapshot);
+        }
+        if (pathname === "/api/unit-icons") return json({available: !!options.unitIcons});
+        if (options.unitIcons && pathname.startsWith("/api/unit-icon/")) {
+            res.writeHead(200, {"Content-Type": "image/svg+xml"});
+            return res.end('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="orange"/></svg>');
         }
         if (pathname.startsWith("/api/")) return json({});
         if (pathname === "/data/units.json") return json({units: {names: options.unitNames ?? {}}});
@@ -277,6 +283,236 @@ test("played games discovers new replays automatically and compares damage and r
     await page.getByRole("searchbox", {name: "Map, player, or AI"}).fill("missing map");
     await page.clock.fastForward(300);
     await page.getByText("No replays match these filters.").waitFor();
+});
+
+test("defense template editor draws a wall row, moves a slot, and saves the native format", async t => {
+    const templatePath = "config/defense_templates.json";
+    const original = `{
+      "defense_templates": {
+        "enabled": true,
+        "trace": true,
+        "armada": [],
+        "cortex": [{"id":"keep-cortex","slots":[{"unit":"corhllt","kind":"gun","right":96,"forward":0}]}],
+        "legion": []
+      }
+    }`;
+    const {page, requests} = await workshop(t, {files: [{path: templatePath, text: original, sha256: "template-original"}]});
+    await page.setViewportSize({width: 1440, height: 1050});
+    await nav(page, "Defense").click();
+    await page.getByRole("button", {name: "New template", exact: true}).click();
+    const templateId = page.getByRole("textbox", {name: "Template ID", exact: true});
+    await templateId.fill("ramp-fort");
+    await templateId.press("Tab");
+    await page.getByRole("button", {name: "Draw row", exact: true}).click();
+    await page.getByLabel("Building to place", {exact: true}).selectOption("armfort");
+    const board = page.getByRole("group", {name: "Template grid"});
+    const point = async (right, forward) => {
+        const box = await board.boundingBox();
+        return {x: box.x + box.width * (0.5 + right / 704), y: box.y + box.height * (0.5 - forward / 704)};
+    };
+    const start = await point(96, 144), end = await point(192, 144);
+    await page.mouse.move(start.x, start.y);
+    await page.mouse.down();
+    await page.mouse.move(end.x, end.y, {steps: 10});
+    await page.mouse.up();
+    assert.equal(await board.getByRole("button").count(), 5);
+    await page.getByRole("button", {name: "Select / move", exact: true}).click();
+    await board.getByRole("button", {name: /armfort.*right 192/}).click();
+    const right = page.getByRole("spinbutton", {name: "Right offset", exact: true});
+    await right.fill("208");
+    await right.press("Tab");
+    await board.getByRole("button", {name: /armfort.*right 128/}).scrollIntoViewIfNeeded();
+    const wall = await point(128, 144), movedWall = await point(128, 192);
+    await page.mouse.move(wall.x, wall.y);
+    await page.mouse.down();
+    await page.mouse.move(movedWall.x, movedWall.y, {steps: 5});
+    await page.mouse.up();
+    await board.getByRole("button", {name: /armfort.*right 128.*forward 192/}).waitFor();
+    await page.getByRole("button", {name: "Save changes", exact: true}).click();
+    await page.getByText("Profile changes saved.", {exact: false}).waitFor();
+    const saved = requests.find(request => request.pathname === "/api/save").data.files[0];
+    assert.equal(saved.path, templatePath);
+    assert.equal(saved.sha256, "template-original");
+    const config = JSON.parse(saved.text).defense_templates;
+    assert.equal(config.trace, true);
+    assert.equal(config.cortex[0].id, "keep-cortex");
+    assert.equal(config.armada[0].id, "ramp-fort");
+    assert.deepEqual(config.armada[0].slots.map(slot => [slot.unit, slot.stage ?? 0, slot.right]), [
+        ["armbeamer", 0, 96], ["armfort", 1, 96], ["armfort", 1, 128], ["armfort", 1, 160], ["armfort", 1, 208]
+    ]);
+    assert.equal(config.armada[0].slots[2].forward, 192);
+});
+
+test("a defense template with no required opening gun cannot be saved", async t => {
+    const text = '{"defense_templates":{"enabled":true,"armada":[{"id":"ramp","slots":[{"unit":"armbeamer","kind":"gun","right":96,"forward":24}]}]}}';
+    const {page, requests} = await workshop(t, {files: [{path: "config/defense_templates.json", text}]});
+    await nav(page, "Defense").click();
+    await page.getByRole("checkbox", {name: "Optional building"}).check();
+    await page.getByRole("button", {name: "Save changes", exact: true}).click();
+    await page.getByRole("dialog", {name: "Fix errors before saving"}).getByText("Stage 0 needs a required gun.").waitFor();
+    assert.equal(requests.some(request => request.pathname === "/api/save"), false);
+    await page.getByRole("button", {name: "Close", exact: true}).click();
+    await page.getByRole("button", {name: "Undo", exact: true}).click();
+    assert.equal(await page.getByRole("checkbox", {name: "Optional building"}).isChecked(), false);
+});
+
+test("defense template editor copies and pastes a group and shows when it is saved", async t => {
+    const templatePath = "config/defense_templates.json";
+    const slots = [
+        {unit: "armbeamer", kind: "gun", right: 96, forward: 0},
+        {unit: "armdrag", kind: "teeth", right: 128, forward: 0, optional: true, stage: 1},
+        {unit: "armfort", kind: "wall", right: 160, forward: 0, stage: 1}
+    ];
+    const note = "/* Teeth guard the ramp. */";
+    const text = JSON.stringify({defense_templates: {enabled: true, armada: [{id: "ramp", slots}]}})
+        .replace('{"unit":"armdrag"', `${note}{"unit":"armdrag"`);
+    const {page, requests, fixture} = await workshop(t, {files: [{path: templatePath, text}]});
+    await page.setViewportSize({width: 1440, height: 1050});
+    await nav(page, "Defense").click();
+    const editor = page.locator(".template-editor");
+    const board = page.getByRole("group", {name: "Template grid"});
+    const tower = board.getByRole("button", {name: /armbeamer/});
+    const teeth = board.getByRole("button", {name: /armdrag/});
+    const wall = board.getByRole("button", {name: /armfort/});
+    const selected = () => board.locator("button[aria-pressed=true]").count();
+    const save = editor.getByRole("button", {name: "Save profile changes"});
+    await editor.getByText("Template changes saved", {exact: true}).waitFor();
+    assert.equal(await save.isEnabled(), false);
+
+    await tower.click();
+    await teeth.click({modifiers: ["Control"]});
+    await wall.click({modifiers: ["Shift"]});
+    assert.equal(await selected(), 3);
+    await teeth.click({modifiers: ["Control"]});
+    assert.equal(await selected(), 2);
+    await page.keyboard.press("Control+c");
+    await editor.getByText("Copied 2 buildings", {exact: true}).waitFor();
+    assert.equal(await save.isEnabled(), false);
+    await page.keyboard.press("Control+v");
+    async function placeGroup() {
+        await board.scrollIntoViewIfNeeded();
+        const box = await board.boundingBox();
+        const x = box.x + box.width * (0.5 - 160 / 704), y = box.y + box.height * (0.5 - 96 / 704);
+        await page.mouse.move(x, y);
+        await page.mouse.click(x, y);
+    }
+    await placeGroup();
+    await editor.getByText("Unsaved template changes", {exact: true}).waitFor();
+    assert.equal(await selected(), 2);
+    assert.equal(requests.filter(request => request.pathname === "/api/save").length, 0);
+
+    await page.getByRole("button", {name: "Undo", exact: true}).click();
+    assert.equal(await board.getByRole("button").count(), 3);
+    await editor.getByText("Template changes saved", {exact: true}).waitFor();
+    await editor.getByRole("button", {name: "Paste buildings"}).click();
+    await placeGroup();
+    const gate = Promise.withResolvers();
+    fixture.saveGate = gate.promise;
+    try {
+        await save.click();
+        await editor.getByText("Saving template changes…", {exact: true}).waitFor();
+        assert.equal(await save.isEnabled(), false);
+    } finally { gate.resolve(); }
+    await editor.getByText("Template changes saved", {exact: true}).waitFor();
+    const saves = requests.filter(request => request.pathname === "/api/save");
+    assert.equal(saves.length, 1);
+    const saved = saves[0].data.files[0].text;
+    assert.ok(saved.includes(`${note}{"unit":"armdrag"`));
+    assert.deepEqual(JSON.parse(saved.replace(note, "")).defense_templates.armada[0].slots, [
+        slots[0], {...slots[0], right: -160, forward: 96}, slots[1], slots[2],
+        {...slots[2], right: -96, forward: 96}
+    ]);
+});
+
+test("defense template editor pastes one building with keyboard placement and lets Escape cancel", async t => {
+    const text = '{"defense_templates":{"enabled":true,"armada":[{"id":"ramp","slots":[{"unit":"armbeamer","kind":"gun","right":96,"forward":24}]}]}}';
+    const {page} = await workshop(t, {files: [{path: "config/defense_templates.json", text}]});
+    await nav(page, "Defense").click();
+    const board = page.getByRole("group", {name: "Template grid"});
+    await page.getByRole("button", {name: "Copy buildings", exact: true}).click();
+    await page.keyboard.press("Control+v");
+    await page.keyboard.press("Escape");
+    assert.equal(await board.getByRole("button").count(), 1);
+    await page.getByText("Template changes saved", {exact: true}).waitFor();
+    await page.keyboard.press("Control+v");
+    await page.keyboard.press("ArrowLeft");
+    await page.keyboard.press("Enter");
+    await board.getByRole("button", {name: /armbeamer.*right 112.*forward 64/}).waitFor();
+    assert.equal(await board.getByRole("button").count(), 2);
+    await page.getByText("Unsaved template changes", {exact: true}).waitFor();
+});
+
+for (const tool of ["Select / move", "Draw row", "Place building"]) {
+    test(`a defense template building with a unit icon can be dragged with ${tool} active`, async t => {
+        const text = '{"defense_templates":{"enabled":true,"armada":[{"id":"ramp","slots":[{"unit":"armbeamer","kind":"gun","right":96,"forward":24}]}]}}';
+        const {page, requests} = await workshop(t, {unitIcons: true, files: [{path: "config/defense_templates.json", text}]});
+        await page.setViewportSize({width: 1440, height: 1050});
+        await nav(page, "Defense").click();
+        await page.getByRole("button", {name: tool, exact: true}).click();
+        const board = page.getByRole("group", {name: "Template grid"});
+        const image = board.locator("button img");
+        await image.waitFor({state: "visible"});
+        await image.evaluate(img => img.decode());
+        const icon = await image.boundingBox(), grid = await board.boundingBox();
+        const x = icon.x + icon.width * 0.75, y = icon.y + icon.height * 0.75;
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        await page.mouse.move(x + grid.width * 48 / 704, y - grid.height * 64 / 704, {steps: 8});
+        await page.mouse.up();
+        await board.getByRole("button", {name: /armbeamer.*right 144.*forward 96/}).waitFor({timeout: 1500});
+        assert.equal(await board.getByRole("button").count(), 1);
+        await page.getByRole("button", {name: "Save changes", exact: true}).click();
+        await page.getByText("Profile changes saved.", {exact: false}).waitFor();
+        const saved = requests.find(request => request.pathname === "/api/save").data.files[0];
+        assert.deepEqual(JSON.parse(saved.text).defense_templates.armada[0].slots,
+            [{unit: "armbeamer", kind: "gun", right: 144, forward: 96}]);
+    });
+}
+
+test("defense template editor aligns legacy positions and chooses named barriers without typing IDs", async t => {
+    const text = JSON.stringify({defense_templates: {enabled: true, armada: [{id: "ramp", slots: [
+        {unit: "armbeamer", kind: "gun", right: 96, forward: 24},
+        {unit: "armdrag", kind: "teeth", right: -114, forward: 59, stage: 1, optional: false}
+    ]}]}});
+    const {page, requests} = await workshop(t, {
+        files: [{path: "config/defense_templates.json", text}],
+        unitNames: {armbeamer: "Beamer", armdrag: "Dragon’s Teeth", armfort: "Fortification Wall", armrad: "Radar Tower"}
+    });
+    await page.setViewportSize({width: 1440, height: 1050});
+    await nav(page, "Defense").click();
+    const board = page.getByRole("group", {name: "Template grid"});
+    await page.getByLabel("Grid snap").selectOption({label: "32 elmos"});
+    const type = page.getByLabel("Building type");
+    await type.selectOption("support");
+    const building = page.getByLabel("Building", {exact: true});
+    assert.equal(await building.inputValue(), "");
+    assert.ok((await building.locator("option").allTextContents()).includes("Radar Tower"));
+    assert.ok(!(await building.locator("option").allTextContents()).includes("Fortification Wall"));
+    await page.getByText("Template changes saved", {exact: true}).waitFor();
+    await board.getByRole("button", {name: /Dragon’s Teeth/}).click();
+    assert.equal(await type.inputValue(), "barrier");
+    assert.deepEqual(await building.locator("option").allTextContents(), ["Dragon’s Teeth", "Fortification Wall"]);
+    await building.selectOption({label: "Fortification Wall"});
+    await page.getByRole("button", {name: "Align to grid"}).click();
+    await board.getByRole("button", {name: /Fortification Wall.*right -128.*forward 64/}).waitFor();
+    await page.getByRole("button", {name: "Draw row", exact: true}).click();
+    assert.deepEqual(await page.getByLabel("Building to place").locator("option").allTextContents(), ["Dragon’s Teeth", "Fortification Wall"]);
+    const box = await board.boundingBox();
+    const point = (right, forward) => ({x: box.x + box.width * (0.5 + right / 704), y: box.y + box.height * (0.5 - forward / 704)});
+    const start = point(82, 114), end = point(159, 114);
+    await page.mouse.move(start.x, start.y);
+    assert.equal(await board.locator(".template-preview-slots .template-marker").count(), 1);
+    await page.mouse.down();
+    await page.mouse.move(end.x, end.y, {steps: 5});
+    await page.mouse.up();
+    await page.getByRole("button", {name: "Save profile changes"}).click();
+    await page.getByText("Template changes saved", {exact: true}).waitFor();
+    const saved = requests.find(request => request.pathname === "/api/save");
+    assert.deepEqual(JSON.parse(saved.data.files[0].text).defense_templates.armada[0].slots, [
+        {unit: "armbeamer", kind: "gun", right: 96, forward: 24},
+        {unit: "armfort", kind: "wall", right: -128, forward: 64, stage: 1, optional: false, height: 52},
+        ...[96, 128, 160].map(right => ({unit: "armdrag", kind: "teeth", right, forward: 128, stage: 1, height: 22, optional: true}))
+    ]);
 });
 
 test("AI runtime accepts source-only packages and displays a completed build", async t => {

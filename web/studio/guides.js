@@ -95,12 +95,16 @@ window.StudioGuides = {
     defense: {
         intro: "Defense gives the AI several ways to request protective buildings. It can defend groups of metal spots, attempt a base defense at a certain game time, or react when construction finishes. Pick the control that matches the event you care about, then check which settings file the match loads. Requested defenses still need enough resources, a suitable site, and a constructor capable of building them.",
         brief: [
+            "When the profile supplies defense templates, open Defense template editor. Pick named guns, barriers, and support buildings for your faction. Use Draw row with either Dragon’s Teeth or Fortification Walls.",
+            "Use the 32-elmo grid to line up barrier rows, or the 16-elmo grid for finer spacing. Align to grid snaps the selected buildings to the visible grid.",
+            "Ctrl-click to toggle individual buildings or Shift-click to add them. Copy buildings, choose Paste buildings, then click the grid to place the group. Use Save profile changes to write edits to the profile.",
             "Use Cluster defense order to change candidates near metal spots. Choose Land or Water, add or move a slot, and check which building your faction uses for that slot.",
             "Use Scheduled base defenses for a timed attempt. For a shield after each reactor built as an energy task, use On building completed and choose the energy category and reactor ID.",
             "For a shield after two nearby towers, use Construction completion rules. Choose the tower and shield, select Within nearby groups, enter a count of 2 and a radius of 400 elmos, then add the rule. Once counted, those towers stay on the map and cannot count again for this rule.",
             "For file-based rules, use Preview combined layers to find the Source file, then select it under Configuration layer. Use Save & install and enable Record replay in Test match. Compare construction requests in the logs with structures that finished."
         ],
         detail: [
+            ["Drawing templates", "Start with a required gun in stage 0. Use higher stages for walls, reinforcement and support. The shaded strip shows the intended friendly passage. The grid previews approximate footprints, while the AI checks fit and rotates the layout for terrain in the match. The editor saves defense_templates.json with your profile."],
             ["Defending metal clusters", "Under porcupine in the build-chain file, the land and water arrays list slot numbers in the order the AI tries them. Each faction maps the same slot number to its own building using the unit lists. Repeating a slot gives the AI another candidate. Preventive defenses limits the portion considered away from the front. Threat, budget, terrain, and eligible constructors can cause entries to be skipped. The budget uses an income multiplier that can vary by map size, so a position in the list alone seldom explains what finished."],
             ["Scheduling a base build", "Scheduled base defenses stores pairs of a defense slot and a time in game seconds. For example, 300 is five simulated minutes. At the scheduled time the AI needs an eligible constructor and site. A later layer that supplies a base array can replace the whole schedule. The same slot can resolve to different buildings by faction."],
             ["Chaining follow-up tasks", "On building completed uses the building ID and the category of the task that built it. For example, a reactor normally built as an energy task can request a nearby shield. Existing chains run eligible actions in order, and a new chain may start independently. Chance is tested for each eligible completion. The offset uses the completed building's facing and suggests a starting location for the site search. Follow-up rules that point back at each other can repeatedly trigger further work."],
@@ -294,6 +298,24 @@ window.StudioGuides = {
             ["Starting side", "Which team position on the map a profile starts in. Each profile keeps its assigned faction when it changes starting side. In a sweep, the candidate plays Armada and the baseline plays Cortex."],
             ["Decided pair", "A sweep matchup on one map with a result on both starting sides, counting draws."],
             ["Promotion", "Creating an editable profile from the recorded variant Studio offers."]
+        ]
+    },
+    vein: {
+        intro: "Inspect Vein’s internal map beliefs, squad missions, economy targets, and exact decision traces—either from a recorded NDJSON trace or live over a local loopback tap.",
+        brief: [
+            "Select Recorded trace to scrub through any duel or match recorded with --trace or trace=record, or switch to Live AI tap to attach to a running Vein instance on 127.0.0.1.",
+            "Click any anomaly chip, map unit, or order to inspect the priority cascade (\"Why NOT?\"), perceptron inputs/contributions, and geometric vetoes.",
+            "Use Interactive What-If Weight Sliders to see which defense, air, or factory rankings flip before re-running a match."
+        ],
+        detail: [
+            ["Recorded vs. Live", "Recorded mode reads vein-ai*.jsonl files from ai/Vein/target/, data/matches/, and data/vein-traces/. Live mode connects over localhost TCP to any Vein DLL launched with trace=live or VEIN_TRACE_LIVE=auto and replays its recent ring buffer immediately."],
+            ["Priority cascades & vetoes", "Every constructor tick checks branches in priority order. Clicking a decision shows which higher-priority branches rejected or skipped, plus exact placement, budget, or cooldown vetoes."],
+            ["What-If & Rust test export", "Weight sliders re-evaluate recorded candidate inputs in the browser using the same layer math as Vein's Rust Perceptron. Export Rust test generates a ready-to-paste #[test] case for cargo test."]
+        ],
+        glossary: [
+            ["Worth threshold", "Minimum defense worth perceptron score required before Vein considers spending on a site."],
+            ["Decision ID", "Monotonic identifier linking an issued order or work item to the exact decision trace that produced it."],
+            ["Ring buffer", "In-memory rolling history replayed automatically when a live inspector attaches."]
         ]
     }
 };

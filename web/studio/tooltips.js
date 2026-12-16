@@ -127,7 +127,8 @@ window.StudioTips = (() => {
         placement: "Control space around buildings and how the AI reads the map. Extra clearance can reduce congestion and leave fewer build sites.",
         advanced: "Open profile files and custom scripts directly. Edits here affect the same files as the visual editors.",
         match: "Run installed AIs without opening the game window. Compare results, inspect logs, or record a replay.",
-        experiments: "Compare AI profiles over multiple games or vary one number to test its effect. Results depend on the chosen maps, opponents, and limits."
+        experiments: "Compare AI profiles over multiple games or vary one number to test its effect. Results depend on the chosen maps, opponents, and limits.",
+        vein: "Inspect Vein's map beliefs, squads, economy, and traceable perceptron decisions from recorded traces or a live local tap."
     };
 
     const fields = {

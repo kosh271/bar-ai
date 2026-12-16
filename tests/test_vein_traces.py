@@ -1,0 +1,267 @@
+import io
+import json
+import socket
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from app.studio_server import StudioServer
+from app.vein_traces import (
+    LiveSessionError,
+    LiveTraceManager,
+    TraceCatalog,
+    TracePathError,
+    analyze_series,
+    load_trace,
+    main as cli_main,
+    parse_ndjson_lines,
+)
+
+
+def _sample_events() -> list[dict]:
+    events = [
+        {
+            "v": 1, "seq": 1, "frame": 30, "ai": 0, "kind": "init",
+            "profile": "survey", "faction": "arm", "map_size": [4096, 4096],
+            "base": [500, 500], "expected_hostiles": [[3500, 3500]],
+            "enemy_start_boxes": [[3000, 3000, 4000, 4000]],
+            "models": {"factory": {}, "defense": {}, "air": {}},
+        },
+        {
+            "v": 1, "seq": 2, "frame": 30, "ai": 0, "kind": "map_survey",
+            "source": "BAR deposits", "deposits": [{"id": 0, "x": 600, "z": 600, "income": 2.0}],
+            "clusters": [], "passages": [],
+            "access": {"selected": "Bot", "preferred": "Bot"},
+        },
+        {
+            "v": 1, "seq": 3, "frame": 120, "ai": 0, "kind": "decision",
+            "decision_id": 1, "category": "defense", "actor_id": 12, "actor_key": "12@60",
+            "pos": [500, 500], "outcome": "rejected", "summary": "defense rejected",
+            "cascade": [{"name": "defend", "status": "rejected", "reason": "placement failed"}],
+            "perceptrons": [
+                {
+                    "model": "defense.worth",
+                    "feature_names": ["value", "exposure", "pressure", "coverage", "economy", "span"],
+                    "candidates": [{"label": "site (500, 500)", "threshold": 0.4, "accepted": True, "trace": {"inputs": [0.5, 0.5, 0.2, 0.0, 0.5, 0.4], "layers": [], "score": 0.72}}],
+                },
+                {
+                    "model": "defense.template",
+                    "feature_names": ["ground", "air", "terrain", "economy", "coverage", "cost"],
+                    "candidates": [{"label": "watchpost", "threshold": None, "accepted": False, "note": "placement failed", "trace": {"inputs": [0.8, 0.2, 0.7, 0.5, 0.5, 0.4], "layers": [], "score": 0.85}}],
+                },
+            ],
+            "vetoes": ["watchpost: placement failed"],
+        },
+        {
+            "v": 1, "seq": 4, "frame": 150, "ai": 0, "kind": "work_event",
+            "event": "interrupted", "task": "Expansion(0)", "builder_id": 12, "builder_key": "12@60",
+            "target_unit": None, "def_name": "armmex", "pos": [600, 600],
+            "reason": "travel stalled", "elapsed_frames": 900, "decision_id": 1,
+        },
+        {
+            "v": 1, "seq": 5, "frame": 180, "ai": 0, "kind": "decision",
+            "decision_id": 2, "category": "tech", "actor_id": 12, "actor_key": "12@60",
+            "pos": [520, 520], "outcome": "accepted", "summary": "builder 12: start_primary_t2",
+            "cascade": [], "perceptrons": [], "vetoes": [],
+        },
+    ]
+    # Add 16 seconds of snapshots with low_power=True and 1 constructor
+    for i in range(16):
+        frame = 210 + i * 30
+        events.append({
+            "v": 1, "seq": 10 + i, "frame": frame, "ai": 0, "kind": "snapshot",
+            "economy": {
+                "metal": 120.0, "energy": 10.0, "metal_income": 8.0, "energy_income": 40.0,
+                "energy_usage": 80.0, "energy_capacity": 500.0, "metal_capacity": 500.0,
+                "low_power": True, "needs_power": True, "workers_target": 2,
+                "tower_limit": 0, "converter_limit": 0, "force_limit": 6,
+            },
+            "strategy": {"opening": "Done", "air_started": False},
+            "units": [{"id": 12, "key": "12@60", "def": "armck", "x": 500, "z": 500, "ready": True, "role": "constructor"}],
+            "work": ([{"builder_id": 12, "task": "Energy", "queued": False}] if i < 8 else []),
+            "defense_pending": [], "defense_sites": [], "factory_exits": [],
+            "cooldowns": {"retry_sites": [], "retry_spots": [], "resting": []},
+            "threats": [], "sightings": [], "enemy_economy": [],
+            "squads": [{"id": 1, "def": "armpw", "members": [], "mode": "kite"}],
+        })
+    return events
+
+
+class VeinTraceTests(unittest.TestCase):
+    def test_parse_diagnostics_anomalies_and_series_cli(self):
+        lines = [json.dumps(ev) for ev in _sample_events()]
+        lines.append('{"v":1,"broken_partial_line":')  # truncated tail should be ignored
+        parsed = parse_ndjson_lines(lines)
+        diag = parsed["diagnostics"]
+        self.assertEqual(diag["builder"]["builder_seconds"], 16)
+        self.assertEqual(diag["builder"]["busy_seconds"], 8)
+        self.assertEqual(diag["builder"]["uptime_pct"], 50.0)
+        self.assertEqual(diag["builder"]["interrupted"], 1)
+        self.assertEqual(diag["defense"]["placement_vetoes"], 1)
+        self.assertEqual(diag["economy"]["low_power_seconds"], 16)
+        self.assertEqual(diag["squads"]["mode_counts"], {"kite": 16})
+        kinds = {item["kind"] for item in diag["anomalies"]}
+        self.assertIn("work_interrupted", kinds)
+        self.assertIn("defense_blocked", kinds)
+        self.assertIn("low_power_stall", kinds)
+        self.assertIn("milestone", kinds)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game_dir = root / "titan-0"
+            game_dir.mkdir()
+            (game_dir / "vein-ai0.jsonl").write_text("\n".join(json.dumps(e) for e in _sample_events()), encoding="utf-8")
+            (game_dir / "result.json").write_text(json.dumps({"scenario": "titan", "side": 0, "result": "win"}), encoding="utf-8")
+            series = analyze_series(root)
+            self.assertEqual(series["games_count"], 1)
+            self.assertEqual(series["outcomes"], {"win": 1})
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = cli_main([str(root)])
+            self.assertEqual(code, 0)
+            self.assertIn("Series:", buf.getvalue())
+            self.assertIn("builder_uptime=50.0%", buf.getvalue())
+
+    def test_catalog_discovery_and_path_traversal_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            traces = root / "traces"
+            traces.mkdir()
+            outside = root / "secret.jsonl"
+            outside.write_text("{}\n", encoding="utf-8")
+            good = traces / "sub" / "vein-ai0.jsonl"
+            good.parent.mkdir()
+            good.write_text(json.dumps(_sample_events()[0]) + "\n", encoding="utf-8")
+
+            catalog = TraceCatalog(root, roots={"vein-traces": traces})
+            listed = catalog.list_traces()
+            self.assertEqual(len(listed), 1)
+            self.assertEqual(listed[0]["id"], "vein-traces/sub/vein-ai0.jsonl")
+            self.assertEqual(catalog.resolve(listed[0]["id"]), good.resolve())
+
+            for bad in ("", "vein-traces/../secret.jsonl", "other/vein-ai0.jsonl", "vein-traces/sub/not_jsonl.txt"):
+                with self.assertRaises(TracePathError):
+                    catalog.resolve(bad)
+
+    def test_live_trace_manager_connect_poll_save_and_server_endpoints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trace_root = root / "vein-traces"
+            trace_root.mkdir()
+            live_dir = root / "live"
+            live_dir.mkdir()
+            (trace_root / "vein-ai0.jsonl").write_text(
+                "\n".join(json.dumps(e) for e in _sample_events()) + "\n",
+                encoding="utf-8",
+            )
+
+            # Start a loopback mock Vein live server
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(2)
+            port = listener.getsockname()[1]
+            self.addCleanup(listener.close)
+
+            def serve_mock():
+                while True:
+                    try:
+                        conn, _ = listener.accept()
+                    except OSError:
+                        break
+                    with conn:
+                        try:
+                            for ev in _sample_events()[:3]:
+                                conn.sendall((json.dumps(ev) + "\n").encode("utf-8"))
+                            time.sleep(0.2)
+                        except OSError:
+                            pass
+
+            threading.Thread(target=serve_mock, daemon=True).start()
+            (live_dir / f"ai-1234-0.json").write_text(
+                json.dumps({"pid": 1234, "ai_id": 0, "port": port, "profile": "survey", "started_unix_ms": 1}),
+                encoding="utf-8",
+            )
+
+            # Direct LiveTraceManager checks
+            mgr = LiveTraceManager(live_dir=live_dir)
+            with self.assertRaises(LiveSessionError):
+                mgr.connect(0)
+            with self.assertRaises(LiveSessionError):
+                mgr.connect("1234")  # type: ignore[arg-type]
+
+            # Server HTTP checks
+            projects = root / "projects"
+            projects.mkdir()
+            studio = root / "studio"
+            studio.mkdir()
+            (studio / "index.html").write_text("ok", encoding="utf-8")
+            server = StudioServer(
+                ("127.0.0.1", 0),
+                projects_root=projects,
+                settings_path=root / "settings.json",
+                studio_root=studio,
+                vein_trace_roots={"vein-traces": trace_root},
+                vein_live_dir=live_dir,
+            )
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            self.addCleanup(lambda: (server.shutdown(), server.server_close(), t.join(timeout=2)))
+            base = f"http://127.0.0.1:{server.server_port}"
+
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+            def req(path, *, method="GET", body=None, token=True):
+                headers = {"X-Workshop-Token": server.session_token} if token else {}
+                data = None if body is None else json.dumps(body).encode("utf-8")
+                r = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+                try:
+                    resp = opener.open(r)
+                except urllib.error.HTTPError as err:
+                    resp = err
+                body_text = resp.read().decode("utf-8")
+                parsed = json.loads(body_text) if resp.headers.get_content_type() == "application/json" else body_text
+                return resp.status, parsed
+
+            self.assertEqual(req("/api/vein/traces", token=False)[0], 401)
+            status, listed = req("/api/vein/traces")
+            self.assertEqual(status, 200)
+            self.assertEqual(len(listed["traces"]), 1)
+
+            self.assertEqual(req("/api/vein/trace/load?id=vein-traces/../secret.jsonl")[0], 400)
+            status, loaded = req("/api/vein/trace/load?id=" + urllib.parse.quote(listed["traces"][0]["id"]))
+            self.assertEqual(status, 200)
+            self.assertEqual(loaded["trace"]["init"]["faction"], "arm")
+
+            status, inst = req("/api/vein/live/instances")
+            self.assertEqual(status, 200)
+            self.assertEqual(inst["instances"][0]["port"], port)
+
+            self.assertEqual(req("/api/vein/live/connect", method="POST", body={"port": 99999})[0], 400)
+            status, conn_res = req("/api/vein/live/connect", method="POST", body={"port": port})
+            self.assertEqual(status, 200)
+            sid = conn_res["session_id"]
+
+            events = []
+            for _ in range(15):
+                status, polled = req(f"/api/vein/live/poll?session={urllib.parse.quote(sid)}&since={len(events)}")
+                self.assertEqual(status, 200)
+                events.extend(polled["events"])
+                if len(events) >= 3:
+                    break
+                time.sleep(0.05)
+            self.assertGreaterEqual(len(events), 3)
+
+            status, saved = req("/api/vein/live/save", method="POST", body={"session_id": sid})
+            self.assertEqual(status, 200)
+            self.assertTrue((trace_root / saved["filename"]).is_file())
+
+            status, disc = req("/api/vein/live/disconnect", method="POST", body={"session_id": sid})
+            self.assertEqual(status, 200)
+            self.assertTrue(disc["ok"])

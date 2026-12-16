@@ -149,6 +149,27 @@ window.StudioConfig = (() => {
         if (!list || list.kind !== "array") throw Error("This list is unavailable");
         return appendEntry(text, list, JSON.stringify(value));
     }
+
+    function insertArray(text, path, index, value) {
+        const list = at(parse(text), path);
+        if (list?.kind !== "array" || index < 0 || index > list.children.length) throw Error("This list position is unavailable");
+        const encoded = JSON.stringify(value);
+        if (index === list.children.length) return appendEntry(text, list, encoded);
+        const next = list.children[index].node;
+        const previous = list.children[index - 1]?.node;
+        const lineStart = text.lastIndexOf("\n", next.start - 1) + 1;
+        const indent = text.slice(lineStart, next.start);
+        const newline = text.includes("\r\n") ? "\r\n" : "\n";
+        const gap = /^[\t ]*$/.test(indent) ? newline + indent : " ";
+        const start = previous?.end ?? list.start + 1;
+        return patch(text, [{start, end: start, text: previous ? `,${gap}${encoded}` : `${gap}${encoded},`}]);
+    }
+
+    function addProperty(text, path, key, value) {
+        const object = at(parse(text), path);
+        if (object?.kind !== "object" || at(object, [key])) throw Error("This setting already exists or its section is unavailable.");
+        return appendEntry(text, object, `${JSON.stringify(key)}: ${JSON.stringify(value)}`);
+    }
     function editDefenseSequence(text, terrain, index, action) {
         if (!["land", "water"].includes(terrain)) throw Error("Choose a defense terrain");
         const list = at(parse(text), ["porcupine", terrain]);
@@ -398,6 +419,11 @@ window.StudioConfig = (() => {
                 const root = parse(file.text);
                 if (path.startsWith("config/")) field(file, root, "object");
                 configs.push({file, root, path});
+                if (path === "config/defense_templates.json" && window.StudioDefenseTemplates) {
+                    for (const issue of window.StudioDefenseTemplates.validate(root)) {
+                        finding(errors, "defense-template", file, issue.node, issue.message);
+                    }
+                }
             } catch (error) {
                 const offset = error.offset ?? Number(error.message.match(/\bposition (\d+)/)?.[1] ?? 0);
                 finding(errors, "json-syntax", file, {start: offset}, error.message);
@@ -544,6 +570,6 @@ window.StudioConfig = (() => {
         warnings.sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
         return {errors, warnings};
     }
-    return {parse, at, patch, scalar, editArrays, appendArray, editBaseDefense, editDefenseSequence,
+    return {parse, at, patch, scalar, editArrays, appendArray, insertArray, addProperty, editBaseDefense, editDefenseSequence,
         completionBuildCategories, addDefenseAction, changeFactoryUnit, previewLayers, validateProfile};
 })();

@@ -32,6 +32,7 @@ from .settings import (Settings, SettingsError, load_settings, load_studio_prefe
 from .studio_matches import MatchService
 from .studio_replays import ReplayHistory
 from .studio_runtime import RuntimeBuilds, describe
+from .vein_traces import LiveTraceManager, TraceCatalog, load_trace
 
 APP_ROOT = Path(__file__).resolve().parent.parent
 PROJECTS_ROOT = APP_ROOT / "projects"
@@ -62,6 +63,8 @@ class StudioServer(ThreadingHTTPServer):
         projects_root: Path = PROJECTS_ROOT,
         settings_path: Path = SETTINGS_PATH,
         studio_root: Path = STUDIO_ROOT,
+        vein_trace_roots: dict[str, Path] | None = None,
+        vein_live_dir: Path | None = None,
     ) -> None:
         if address[0] != "127.0.0.1":
             raise ValueError("The studio server must bind to 127.0.0.1.")
@@ -70,6 +73,8 @@ class StudioServer(ThreadingHTTPServer):
         self.studio_root = studio_root
         self.match_service = MatchService(APP_ROOT, projects_root=projects_root)
         self.replay_history = ReplayHistory()
+        self.vein_traces = TraceCatalog(APP_ROOT, roots=vein_trace_roots)
+        self.vein_live = LiveTraceManager(live_dir=vein_live_dir)
         self.write_lock = threading.RLock()
         self.runtime_builds = RuntimeBuilds(
             settings_path.parent / "native-builds", projects_root.resolve(), self.write_lock,
@@ -290,6 +295,43 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     return self._json(200, self.server.match_service.storage(offset=offset, limit=limit))
                 except Exception as error:
                     return self._handle_error(error)
+            if parsed.path == "/api/vein/traces" and not parsed.query:
+                try:
+                    return self._json(200, {"traces": self.server.vein_traces.list_traces()})
+                except Exception as error:
+                    return self._handle_error(error)
+            if parsed.path == "/api/vein/trace/load":
+                try:
+                    fields = self._query_fields(parsed.query, "id")
+                    path = self.server.vein_traces.resolve(fields["id"])
+                    return self._json(200, {"id": fields["id"], "trace": load_trace(path)})
+                except FileNotFoundError as error:
+                    return self._error(404, str(error))
+                except Exception as error:
+                    return self._handle_error(error)
+            if parsed.path == "/api/vein/live/instances" and not parsed.query:
+                try:
+                    return self._json(200, {"instances": self.server.vein_live.list_instances()})
+                except Exception as error:
+                    return self._handle_error(error)
+            if parsed.path == "/api/vein/live/poll":
+                try:
+                    query = (
+                        urllib.parse.parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+                        if parsed.query else {}
+                    )
+                    if set(query) - {"session", "since"} or "session" not in query or any(len(v) != 1 for v in query.values()):
+                        raise ValueError("Supply session and optional integer since.")
+                    session_id = query["session"][0]
+                    since = 0
+                    if "since" in query:
+                        raw_since = query["since"][0]
+                        if not raw_since.isdecimal():
+                            raise ValueError("since must be a non-negative integer.")
+                        since = int(raw_since)
+                    return self._json(200, self.server.vein_live.poll(session_id, since))
+                except Exception as error:
+                    return self._handle_error(error)
             if parsed.path in {"/api/replays", "/api/replays/details"}:
                 try:
                     configured = load_settings(self.server.settings_path)
@@ -501,6 +543,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             "/api/experiment/literal",
             "/api/experiment/start", "/api/experiment/pause", "/api/experiment/promote", "/api/storage",
             "/api/experiment/delete",
+            "/api/vein/live/connect", "/api/vein/live/disconnect", "/api/vein/live/save",
         }:
             return self._error(404, "Unknown API endpoint.")
         try:
@@ -532,6 +575,26 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         job = self.server.runtime_builds.cancel(self._string(payload["id"], "id"))
                         return self._json(200, {"build": job})
                     return self._json(200, self._runtime_action(payload))
+            if parsed.path == "/api/vein/live/connect":
+                self._require_fields(payload, ("port",))
+                if set(payload) != {"port"}:
+                    raise ValueError("Supply only the loopback port.")
+                return self._json(200, self.server.vein_live.connect(payload["port"]))
+            if parsed.path == "/api/vein/live/disconnect":
+                self._require_fields(payload, ("session_id",))
+                if set(payload) != {"session_id"}:
+                    raise ValueError("Supply only session_id.")
+                self.server.vein_live.disconnect(self._string(payload["session_id"], "session_id"))
+                return self._json(200, {"ok": True})
+            if parsed.path == "/api/vein/live/save":
+                self._require_fields(payload, ("session_id",))
+                if set(payload) != {"session_id"}:
+                    raise ValueError("Supply only session_id.")
+                target_dir = (
+                    self.server.vein_traces.roots.get("vein-traces")
+                    or next(iter(self.server.vein_traces.roots.values()))
+                )
+                return self._json(200, self.server.vein_live.save_session(self._string(payload["session_id"], "session_id"), target_dir))
             if parsed.path == "/api/storage":
                 if payload.get("action") == "pin" and set(payload) == {"action", "id", "pinned"}:
                     return self._json(200, self.server.match_service.pin_run(payload["id"], payload["pinned"]))
