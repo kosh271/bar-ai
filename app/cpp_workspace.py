@@ -48,6 +48,10 @@ def _rename_directory(source: Path, destination: Path) -> None:
 
 
 def enable(project: Path, *, template: str = "barbarian") -> None:
+    from . import rust_workspace
+
+    if rust_workspace.enabled(project):
+        raise projects.ProjectError("This AI project already uses a Rust source workspace.")
     if template not in TEMPLATES:
         raise projects.ProjectError(f"Unsupported C++ template: {template}")
     destination = projects._unique_child(project, DIRECTORY)
@@ -80,20 +84,38 @@ def source_files(root: Path) -> dict[str, Path]:
     return _inventory(root)[0]
 
 
-def _file_size(path: Path, relative: str) -> int:
+def _file_size(
+    path: Path,
+    relative: str,
+    *,
+    label: str = "C++",
+    directory_name: str = DIRECTORY,
+    extensions: frozenset[str] = _SOURCE_EXTENSIONS,
+    build_files: set[str] = _BUILD_FILES,
+) -> int:
     name = path.name
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise projects.ProjectError(f"C++ sources must be regular files: {relative}")
-    if (name.casefold() in _BUILD_FILES or
-            (path.suffix.lower() not in _SOURCE_EXTENSIONS and name not in {"LICENSE", "VERSION"})):
-        raise projects.ProjectError(f"Move this non-source file outside cpp: {relative}")
+        raise projects.ProjectError(f"{label} sources must be regular files: {relative}")
+    if (name.casefold() in build_files or
+            (path.suffix.lower() not in extensions and name not in {"LICENSE", "VERSION"})):
+        raise projects.ProjectError(f"Move this non-source file outside {directory_name}: {relative}")
     return info.st_size
 
 
-def _inventory(root: Path) -> tuple[dict[str, Path], int]:
+def _inventory_tree(
+    root: Path,
+    *,
+    label: str = "C++",
+    directory_name: str = DIRECTORY,
+    extensions: frozenset[str] = _SOURCE_EXTENSIONS,
+    build_directories: set[str] = _BUILD_DIRECTORIES,
+    build_files: set[str] = _BUILD_FILES,
+    missing_message: str = f"Enable C++ to create a regular AI project {DIRECTORY} folder.",
+    validate_layout=None,
+) -> tuple[dict[str, Path], int]:
     if projects._is_link(root) or not root.is_dir():
-        raise projects.ProjectError("Enable C++ to create a regular AI project cpp folder.")
+        raise projects.ProjectError(missing_message)
     files = {}
     seen = set()
     total = 0
@@ -107,22 +129,36 @@ def _inventory(root: Path) -> tuple[dict[str, Path], int]:
             relative = path.relative_to(root).as_posix()
             parts = projects.workspace_path_parts(relative)
             if relative.casefold() in seen or projects._is_link(path):
-                raise projects.ProjectError(f"C++ sources cannot contain links or case collisions: {relative}")
+                raise projects.ProjectError(f"{label} sources cannot contain links or case collisions: {relative}")
             seen.add(relative.casefold())
             if name in dirs:
-                if any(part.casefold() in _BUILD_DIRECTORIES or part.startswith(".") for part in parts):
-                    raise projects.ProjectError(f"Move the build or hidden directory outside cpp: {relative}")
+                if any(part.casefold() in build_directories or part.startswith(".") for part in parts):
+                    raise projects.ProjectError(
+                        f"Move the build or hidden directory outside {directory_name}: {relative}"
+                    )
                 projects.check_workspace_size(0, total, len(seen))
                 continue
-            size = _file_size(path, relative)
+            size = _file_size(
+                path, relative, label=label, directory_name=directory_name,
+                extensions=extensions, build_files=build_files,
+            )
             total += size
             projects.check_workspace_size(size, total, len(seen))
             files[relative] = path
+    if validate_layout is not None:
+        validate_layout(files)
+    return dict(sorted(files.items())), total
+
+
+def _validate_cpp_layout(files: dict[str, Path]) -> None:
     if ("CMakeLists.txt" not in files or not any(key.startswith("data/") for key in files)
             or not any(key.startswith("src/") and path.suffix.lower() in {".cc", ".cpp", ".cxx"}
                        for key, path in files.items())):
         raise projects.ProjectError("The cpp folder needs CMakeLists.txt, C++ sources in src/, and data/ build metadata.")
-    return dict(sorted(files.items())), total
+
+
+def _inventory(root: Path) -> tuple[dict[str, Path], int]:
+    return _inventory_tree(root, validate_layout=_validate_cpp_layout)
 
 
 def _read(path: Path) -> bytes:
@@ -132,8 +168,7 @@ def _read(path: Path) -> bytes:
     return data
 
 
-def capture(project: Path) -> dict[str, bytes]:
-    files = source_files(project / DIRECTORY)
+def capture_files(files: dict[str, Path]) -> dict[str, bytes]:
     contents = {}
     total = 0
     for relative, path in files.items():
@@ -144,6 +179,10 @@ def capture(project: Path) -> dict[str, bytes]:
     return contents
 
 
+def capture(project: Path) -> dict[str, bytes]:
+    return capture_files(source_files(project / DIRECTORY))
+
+
 def write_snapshot(contents: dict[str, bytes], archive: Path) -> None:
     with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED) as output:
         for relative, data in contents.items():
@@ -151,9 +190,8 @@ def write_snapshot(contents: dict[str, bytes], archive: Path) -> None:
             output.writestr(zipfile.ZipInfo(relative), data, compress_type=zipfile.ZIP_DEFLATED)
 
 
-def matches_source_archive(project: Path, archive: Path, *, files: dict[str, Path] | None = None) -> bool:
-    """Return whether an AI project's C++ files match a built runtime's source ZIP byte-for-byte."""
-    current = source_files(project / DIRECTORY) if files is None else files
+def matches_files_archive(current: dict[str, Path], archive: Path) -> bool:
+    """Return whether a source file mapping matches a built runtime's source ZIP byte-for-byte."""
     try:
         with zipfile.ZipFile(archive) as source:
             entries = {info.filename: info for info in source.infolist() if not info.is_dir()}
@@ -171,15 +209,33 @@ def matches_source_archive(project: Path, archive: Path, *, files: dict[str, Pat
     return True
 
 
-def _source_path(project: Path, relative: str) -> Path:
+def matches_source_archive(project: Path, archive: Path, *, files: dict[str, Path] | None = None) -> bool:
+    """Return whether an AI project's C++ files match a built runtime's source ZIP byte-for-byte."""
+    current = source_files(project / DIRECTORY) if files is None else files
+    return matches_files_archive(current, archive)
+
+
+def _source_path(
+    project: Path,
+    relative: str,
+    *,
+    label: str = "C++",
+    directory_name: str = DIRECTORY,
+    extensions: frozenset[str] = _SOURCE_EXTENSIONS,
+    build_directories: set[str] = _BUILD_DIRECTORIES,
+    build_files: set[str] = _BUILD_FILES,
+) -> Path:
     parts = projects.workspace_path_parts(relative)
-    root = project / DIRECTORY
+    root = project / directory_name
     path = root.joinpath(*parts)
     if (relative != "/".join(parts) or not path.is_file()
             or any(projects._is_link(root.joinpath(*parts[:length])) for length in range(len(parts) + 1))
-            or any(dir_.casefold() in _BUILD_DIRECTORIES or dir_.startswith(".") for dir_ in parts[:-1])):
-        raise projects.ProjectError("Choose an existing source file in the selected AI's cpp folder.")
-    _file_size(path, relative)
+            or any(dir_.casefold() in build_directories or dir_.startswith(".") for dir_ in parts[:-1])):
+        raise projects.ProjectError(f"Choose an existing source file in the selected AI's {directory_name} folder.")
+    _file_size(
+        path, relative, label=label, directory_name=directory_name,
+        extensions=extensions, build_files=build_files,
+    )
     return path
 
 
@@ -196,9 +252,8 @@ def read_file(project: Path, relative: str) -> dict[str, str]:
     return {"path": relative, "sha256": hashlib.sha256(data).hexdigest(), "text": text, "encoding": encoding}
 
 
-def save_file(project: Path, relative: str, sha256: str, text: str) -> dict[str, str]:
-    path = _source_path(project, relative)
-    files, total = _inventory(project / DIRECTORY)
+def save_tree_file(project: Path, path: Path, files: dict[str, Path], total: int,
+                   relative: str, sha256: str, text: str) -> dict[str, str]:
     original = _read(path)
     stale = "The source file changed. Read it again before saving."
     if hashlib.sha256(original).hexdigest() != sha256:
@@ -216,3 +271,9 @@ def save_file(project: Path, relative: str, sha256: str, text: str) -> dict[str,
             raise projects.ProjectError(stale)
         os.replace(staged, path)
     return {"path": relative, "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def save_file(project: Path, relative: str, sha256: str, text: str) -> dict[str, str]:
+    path = _source_path(project, relative)
+    files, total = _inventory(project / DIRECTORY)
+    return save_tree_file(project, path, files, total, relative, sha256, text)

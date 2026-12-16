@@ -136,6 +136,32 @@ class StudioMcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.call("save_ai_cpp_file", **edit))["isError"])
         self.assertFalse((self.profile / "cpp").exists())
 
+    async def test_stdio_native_tools_read_and_save_open_rust_project(self):
+        from app import projects
+
+        rust_project = projects.create_rust_project(self.server.projects_root, "Rust Bot")
+        target = {"project": rust_project.name}
+        save_studio_preferences(self.server.settings_path.with_name("studio-preferences.json"), {
+            "workspace": {**target, "profile": "default"},
+        })
+        status = self.structured(await self.call("get_ai_cpp_status"))
+        self.assertEqual(status["project"], "RustBot")
+        self.assertTrue(status["enabled"])
+        self.assertTrue(status["valid"])
+        self.assertEqual(status["language"], "rust")
+        self.assertEqual(status["directory"], "rust")
+        files = self.structured(await self.call("list_ai_cpp_files", **target))
+        self.assertIn("src/lib.rs", files["files"])
+        keys = {**target, "path": "src/lib.rs"}
+        source = self.structured(await self.call("read_ai_cpp_file", **keys, line_count=5))
+        original = (rust_project / "rust" / "src" / "lib.rs").read_text(encoding="utf-8")
+        updated = original + "\n// MCP Rust edit\n"
+        result = self.structured(await self.call(
+            "save_ai_cpp_file", **keys, sha256=source["sha256"], text=updated,
+        ))
+        self.assertEqual(result["sha256"], hashlib.sha256(updated.encode("utf-8")).hexdigest())
+        self.assertTrue((await self.call("enable_ai_cpp", **target))["isError"])
+
     async def test_stdio_lists_tools_and_edits_through_studio_revision_checks(self):
         tools = {tool["name"]: tool for tool in (await self.request("tools/list", {}))["tools"]}
         self.assertTrue(tools["list_projects"]["annotations"]["readOnlyHint"])

@@ -24,7 +24,8 @@ from typing import Any, Callable
 
 from . import (
     cpp_workspace, discovery, game_sources, installation, legacy_native, native_build, native_runtime,
-    profile_exchange, profile_text, project_archive, project_history, projects, replay_analysis, unit_icons,
+    profile_exchange, profile_text, project_archive, project_history, projects, replay_analysis,
+    rust_build, rust_workspace, unit_icons,
 )
 from .headless import MatchError
 from .settings import (Settings, SettingsError, load_settings, load_studio_preferences, save_settings,
@@ -609,7 +610,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             )
             if parsed.path in {"/api/cpp", "/api/cpp/selected"}:
                 if payload.get("action") == "build":
-                    requirements = native_build.prerequisites()
+                    with self.server.write_lock:
+                        self._require_fields(payload, ("project", "action"))
+                        project = self._cpp_target(payload, selected=parsed.path.endswith("/selected"))
+                        language, _ = self._native_workspace(project)
+                    requirements = (
+                        rust_build.prerequisites() if language == "rust" else native_build.prerequisites()
+                    )
                     if not requirements["ready"]:
                         raise ValueError(requirements["message"])
                 with self.server.write_lock:
@@ -1135,12 +1142,16 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
     def _create_project(self, payload: dict[str, Any]) -> dict[str, str]:
         template = self._string(payload["template"], "template") if "template" in payload else "bar"
-        if template == "scratch":
+        if template in ("scratch", "rust"):
             if set(payload) - {"template", "name"}:
                 raise ValueError("Invalid fields for the from-scratch AI template.")
             self._require_fields(payload, ("name",))
             name = self._string(payload["name"], "name")
-            created = projects.create_scratch_project(self.server.projects_root, name)
+            created = (
+                projects.create_rust_project(self.server.projects_root, name)
+                if template == "rust"
+                else projects.create_scratch_project(self.server.projects_root, name)
+            )
             default_profile = "default"
         elif template == "bar":
             if set(payload) - {"bar_root", "source", "name", "template"}:
@@ -1339,18 +1350,36 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             fields = workspace
         return self._project(self._string(fields["project"], "project"))
 
+    @staticmethod
+    def _native_workspace(project: Path):
+        has_cpp = cpp_workspace.enabled(project)
+        has_rust = rust_workspace.enabled(project)
+        if has_cpp and has_rust:
+            raise projects.ProjectError("An AI project cannot contain both cpp and rust source folders.")
+        if has_rust:
+            return "rust", rust_workspace
+        return "cpp", cpp_workspace
+
     def _cpp_status(self, project: Path) -> dict:
-        enabled = cpp_workspace.enabled(project)
+        has_cpp = cpp_workspace.enabled(project)
+        has_rust = rust_workspace.enabled(project)
+        enabled = has_cpp or has_rust
+        language = "rust" if has_rust and not has_cpp else "cpp"
+        workspace = rust_workspace if language == "rust" else cpp_workspace
         builds = self.server.runtime_builds
         job = builds.cpp_job(project.name)
         running = builds.job
         result = {"project": project.name, "enabled": enabled, "valid": False,
+                  "language": language, "directory": workspace.DIRECTORY,
                   "dll_stale": False,
                   "build": dict(job) if job else None,
                   "busy": bool(running and running["state"] == "running" and running is not job)}
+        if has_cpp and has_rust:
+            result["error"] = "An AI project cannot contain both cpp and rust source folders."
+            return result
         if enabled:
             try:
-                files = cpp_workspace.source_files(project / cpp_workspace.DIRECTORY)
+                files = workspace.source_files(project / workspace.DIRECTORY)
             except (ValueError, OSError, projects.ProjectError) as error:
                 result["error"] = str(error)
             else:
@@ -1359,8 +1388,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     runtime = native_runtime.attached(project)
                 except (OSError, projects.ProjectError):
                     runtime = None
-                if runtime is not None and runtime.from_cpp and runtime.dll is not None and runtime.source is not None:
-                    result["dll_stale"] = not cpp_workspace.matches_source_archive(project, runtime.source, files=files)
+                matches_kind = (runtime.from_rust if language == "rust" else runtime.from_cpp) if runtime else False
+                if runtime is not None and matches_kind and runtime.dll is not None and runtime.source is not None:
+                    result["dll_stale"] = not workspace.matches_source_archive(project, runtime.source, files=files)
         return result
 
     def _cpp_get(self, query: str, *, selected: bool) -> dict:
@@ -1378,19 +1408,21 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("Supply a valid C++ query for the selected AI project.")
         with self.server.write_lock:
             project = self._cpp_target(fields, selected=selected)
-            if action == "list":
-                return {"files": list(cpp_workspace.source_files(project / cpp_workspace.DIRECTORY))}
-            if action == "read":
-                return cpp_workspace.read_file(project, fields["path"])
+            if action == "status":
+                return self._cpp_status(project)
             if action == "log":
                 job = self.server.runtime_builds.get_job(fields["id"])
                 offset = int(fields["offset"])
                 if offset < 0 or not job.get("cpp") or job["project"] != project.name:
                     raise ValueError("Supply a C++ build ID for the open AI project and a nonnegative offset.")
                 return self._build_log(fields["id"], offset)
-            if action == "status":
-                return self._cpp_status(project)
-        return {"project": project.name, "prerequisites": native_build.prerequisites()}
+            language, workspace = self._native_workspace(project)
+            if action == "list":
+                return {"files": list(workspace.source_files(project / workspace.DIRECTORY))}
+            if action == "read":
+                return workspace.read_file(project, fields["path"])
+        prereqs = rust_build.prerequisites() if language == "rust" else native_build.prerequisites()
+        return {"project": project.name, "prerequisites": prereqs}
 
     def _cpp_post(self, payload: dict, *, selected: bool) -> dict:
         fields = {"project", "action"}
@@ -1408,7 +1440,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             revision = self._string(payload["sha256"], "sha256")
             if not re_full_sha256(revision) or not isinstance(payload["text"], str):
                 raise ValueError("Supply the source's SHA-256 revision and its full replacement text.")
-            return cpp_workspace.save_file(project, relative, revision.lower(), payload["text"])
+            _, workspace = self._native_workspace(project)
+            return workspace.save_file(project, relative, revision.lower(), payload["text"])
         else:
             raise ValueError("Choose a valid C++ action.")
         return self._cpp_status(project)

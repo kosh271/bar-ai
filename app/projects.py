@@ -306,9 +306,19 @@ def create_project(root: Path, name: str, stock: Path, *, source_label: str = ""
     return target
 
 
-def create_scratch_project(root: Path, name: str) -> Path:
-    """Create a minimal from-scratch native C++ AI project using Recoil's OOAICallback template."""
-    from . import cpp_workspace, native_build, native_runtime
+def _create_native_template_project(
+    root: Path,
+    name: str,
+    *,
+    source_label: str,
+    script_stub: str,
+    enable_workspace,
+    capture_workspace,
+    write_snapshot,
+    engine: str,
+    source_revision: str,
+) -> Path:
+    from . import native_runtime
 
     key = _key(name, project=True)
     validate_deploy_name(key)
@@ -324,24 +334,57 @@ def create_scratch_project(root: Path, name: str) -> Path:
             encoding="utf-8",
             newline="",
         )
-        script_stub = "// From-scratch native C++ AI: AngelScript is not loaded by the default C++ template.\n"
         (profile / "script" / "init.as").write_text(script_stub, encoding="utf-8", newline="")
         (profile / "script" / "main.as").write_text(script_stub, encoding="utf-8", newline="")
-        _write_metadata(profile / "profile.json", {"name": "Default", "source": cpp_workspace.SCRATCH_SOURCE_LABEL})
-        cpp_workspace.enable(staged, template="scratch")
+        _write_metadata(profile / "profile.json", {"name": "Default", "source": source_label})
+        enable_workspace(staged, template="scratch")
         _write_metadata(staged / "project.json", {"name": name.strip(), "short_name": key, "default_profile": "default"})
         archive = Path(temporary) / "source.zip"
-        cpp_workspace.write_snapshot(cpp_workspace.capture(staged), archive)
+        write_snapshot(capture_workspace(staged), archive)
         native_runtime.create_bundle(
             staged / native_runtime.RUNTIME_DIR,
-            engine=native_build.ENGINE,
+            engine=engine,
             recipe="",
             source=archive,
             source_url="",
-            source_revision=cpp_workspace.SCRATCH_TEMPLATE_REVISION,
+            source_revision=source_revision,
         )
         staged.rename(target)
     return target
+
+
+def create_scratch_project(root: Path, name: str) -> Path:
+    """Create a minimal from-scratch native C++ AI project using Recoil's OOAICallback template."""
+    from . import cpp_workspace, native_build
+
+    return _create_native_template_project(
+        root,
+        name,
+        source_label=cpp_workspace.SCRATCH_SOURCE_LABEL,
+        script_stub="// From-scratch native C++ AI: AngelScript is not loaded by the default C++ template.\n",
+        enable_workspace=cpp_workspace.enable,
+        capture_workspace=cpp_workspace.capture,
+        write_snapshot=cpp_workspace.write_snapshot,
+        engine=native_build.ENGINE,
+        source_revision=cpp_workspace.SCRATCH_TEMPLATE_REVISION,
+    )
+
+
+def create_rust_project(root: Path, name: str) -> Path:
+    """Create a minimal from-scratch native Rust AI project using Recoil's C AI interface."""
+    from . import rust_build, rust_workspace
+
+    return _create_native_template_project(
+        root,
+        name,
+        source_label=rust_workspace.SCRATCH_SOURCE_LABEL,
+        script_stub="// From-scratch native Rust AI: AngelScript is not loaded by the default Rust template.\n",
+        enable_workspace=rust_workspace.enable,
+        capture_workspace=rust_workspace.capture,
+        write_snapshot=rust_workspace.write_snapshot,
+        engine=rust_build.ENGINE,
+        source_revision=rust_workspace.SCRATCH_TEMPLATE_REVISION,
+    )
 
 
 def create_profile_from_hard(project: Path, name: str, stock: Path, *, source_label: str = "") -> Path:

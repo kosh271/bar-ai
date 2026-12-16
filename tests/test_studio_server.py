@@ -1526,6 +1526,100 @@ class StudioServerTests(unittest.TestCase):
             self.assertEqual(bad_status, 400)
             self.assertIn("valid AI template", bad_error["error"])
 
+    def test_create_project_with_rust_template_initializes_minimal_rust_project_and_builds(self):
+        from app import native_runtime, rust_build
+
+        with patch("app.studio_server.StudioRequestHandler._initialize_history", return_value=None):
+            status, response, _ = self._request(
+                "/api/create-project", method="POST",
+                body={"template": "rust", "name": "Rust Bot"},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(response, {
+                "project": "RustBot",
+                "profile": "default",
+                "name": "Rust Bot",
+            })
+            cpp_status_code, cpp_info, _ = self._request("/api/cpp?project=RustBot")
+            self.assertEqual(cpp_status_code, 200)
+            self.assertTrue(cpp_info["enabled"])
+            self.assertTrue(cpp_info["valid"])
+            self.assertEqual(cpp_info["language"], "rust")
+            self.assertEqual(cpp_info["directory"], "rust")
+            self.assertEqual(self._request("/api/cpp?project=RustBot&profile=default")[0], 400)
+
+            self.assertEqual(self._request("/api/preferences", method="POST", body={
+                "workspace": {"project": "RustBot", "profile": "default"},
+            })[0], 200)
+            listed = self._request("/api/cpp/selected?project=RustBot&action=list")[1]["files"]
+            self.assertIn("src/lib.rs", listed)
+            lib_file = self._request("/api/cpp/selected?project=RustBot&action=read&path=src%2Flib.rs")[1]
+            self.assertIn("handleEvent", lib_file["text"])
+            saved_status, saved, _ = self._request("/api/cpp/selected", method="POST", body={
+                "project": "RustBot", "action": "save",
+                "path": "src/lib.rs", "sha256": lib_file["sha256"],
+                "text": lib_file["text"] + "\n// edited\n",
+            })
+            self.assertEqual(saved_status, 200)
+            self.assertNotEqual(saved["sha256"], lib_file["sha256"])
+
+            prereqs = {
+                "ready": True, "legacy_ready": True, "engine": rust_build.ENGINE,
+                "toolchain": "rust", "message": "Rust ready",
+            }
+            with patch("app.rust_build.prerequisites", return_value=prereqs) as rust_prereqs:
+                p_status, p_body, _ = self._request("/api/cpp?project=RustBot&action=prerequisites")
+                self.assertEqual(p_status, 200)
+                self.assertEqual(p_body["prerequisites"]["toolchain"], "rust")
+                rust_prereqs.assert_called_once()
+
+                def fake_rust_build(runtime, output, log_path, *, stop, target_cache=None):
+                    self.assertEqual(runtime.recipe, native_runtime.RUST_WINDOWS_X64)
+                    self.assertIsNotNone(target_cache)
+                    log_path.parent.mkdir(parents=True, exist_ok=True)
+                    log_path.write_text("Compiled Rust fixture", encoding="utf-8")
+                    dll_bytes = bytearray(512)
+                    dll_bytes[:2] = b"MZ"
+                    struct.pack_into("<I", dll_bytes, 0x3c, 0x80)
+                    dll_bytes[0x80:0x84] = b"PE\0\0"
+                    struct.pack_into("<HHIIIHH", dll_bytes, 0x84, 0x8664, 1, 0, 0, 0, 0xf0, 0x2022)
+                    struct.pack_into("<H", dll_bytes, 0x98, 0x20b)
+                    output.write_bytes(dll_bytes)
+                    return {
+                        "recipe": rust_build.RECIPE,
+                        "engine": rust_build.ENGINE,
+                        "engine_revision": rust_build.ENGINE_REVISION,
+                        "compiler_image": "local:rustc-test",
+                        "build_type": "Release",
+                        "source_sha256": runtime.source_sha256,
+                        "dll_sha256": hashlib.sha256(dll_bytes).hexdigest(),
+                    }
+
+                with patch("app.rust_build.build", side_effect=fake_rust_build):
+                    b_status, b_body, _ = self._request("/api/cpp", method="POST", body={
+                        "project": "RustBot", "action": "build",
+                    })
+                    self.assertEqual(b_status, 200)
+                    self.assertEqual(b_body["build"]["language"], "rust")
+                    self.server.runtime_builds.worker.join(10)
+
+            after_build = self._request("/api/cpp?project=RustBot")[1]
+            self.assertFalse(after_build["dll_stale"])
+            attached = native_runtime.attached(self.projects / "RustBot")
+            self.assertTrue(attached.from_rust)
+
+            # Editing a Rust source marks the built DLL stale until rebuilt
+            cargo = self.projects / "RustBot" / "rust" / "Cargo.toml"
+            cargo.write_bytes(cargo.read_bytes() + b"\n# stale check\n")
+            self.assertTrue(self._request("/api/cpp?project=RustBot")[1]["dll_stale"])
+
+            # Having both cpp/ and rust/ reports an explicit status error
+            (self.projects / "RustBot" / "cpp").mkdir()
+            both_status, both_body, _ = self._request("/api/cpp?project=RustBot")
+            self.assertEqual(both_status, 200)
+            self.assertFalse(both_body["valid"])
+            self.assertIn("both cpp and rust", both_body["error"])
+
     def test_state_and_migrate_native_endpoints_detect_and_upgrade_legacy_projects(self):
         # Modern project omits legacy_native
         status, state, _ = self._request("/api/state")

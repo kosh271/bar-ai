@@ -38,7 +38,7 @@ Call `list_projects` to confirm the connection. If the tools appear but calls re
 | --- | --- |
 | Find a project and inspect the profile it contains | `list_projects`, `list_profile_files`, `read_profile_file` |
 | Edit a workspace file or update its installed copy | `save_profile_file`, `get_project_install_status`, `install_project` |
-| Edit C++ for the open AI and build its AI DLL | `get_ai_cpp_status`, `enable_ai_cpp`, `list_ai_cpp_files`, `read_ai_cpp_file`, `save_ai_cpp_file`, `check_ai_cpp_prerequisites`, `generate_ai_dll`, `read_ai_cpp_build_log` |
+| Edit native C++ or Rust sources for the open AI and build its AI DLL | `get_ai_cpp_status`, `enable_ai_cpp`, `list_ai_cpp_files`, `read_ai_cpp_file`, `save_ai_cpp_file`, `check_ai_cpp_prerequisites`, `generate_ai_dll`, `read_ai_cpp_build_log` |
 | Find installed game names, map names, and AI identities | `get_installed_content`, `scan_installed_content` |
 | Look up a unit by name or ID | `build_unit_catalog`, `find_units` |
 | Submit a test match, track queued games, or read match logs | `start_test_match`, `get_run_status`, `list_queue_games`, `list_matches`, `read_match_log` |
@@ -53,13 +53,13 @@ Call `list_projects` to confirm the connection. If the tools appear but calls re
 
 Pass the entire edited text and the last-read revision to `save_profile_file`. Studio rejects a stale revision and returns the committed revision on success. Call `get_project_install_status` before using `install_project` to deploy the saved workspace to the configured BAR engine. If installation returns a `confirmation`, ask the user to decide and retry only if they approve. Pass the exact accepted prompt in `confirmations` alongside any prompts they already approved for this installation.
 
-### Edit and build C++ for the open AI
+### Edit and build native C++ or Rust for the open AI
 
-Open an AI project in the Studio editor and call `get_ai_cpp_status`. The response identifies the project, validates its `cpp/` tree, and reports its most recent build. Pass `project` to the other C++ tools. Studio rejects the call if the open AI project has changed by the time it handles it.
+Open an AI project in the Studio editor and call `get_ai_cpp_status`. The response identifies the project, reports its native `language` (`"cpp"` or `"rust"`) and `directory`, validates its source tree, and reports its most recent build. Pass `project` to the other native source tools. Studio rejects the call if the open AI project has changed by the time it handles it.
 
-Call `enable_ai_cpp` to copy the bundled BARbarIAn sources. Paths from `list_ai_cpp_files` are relative to the AI project's `cpp/` folder. Read text, encoding, and revision with `read_ai_cpp_file`. Use `save_ai_cpp_file` with the full edited text and last-read `sha256`. Source reads use the same line and column pagination as profile reads.
+For C++ projects without native sources yet, call `enable_ai_cpp` to copy the bundled BARbarIAn sources into `cpp/`. Paths from `list_ai_cpp_files` are relative to the AI project's `cpp/` or `rust/` folder. Read text, encoding, and revision with `read_ai_cpp_file`. Use `save_ai_cpp_file` with the full edited text and last-read `sha256`. Source reads use the same line and column pagination as profile reads.
 
-Check Docker with `check_ai_cpp_prerequisites` and start a background build with `generate_ai_dll`. Poll `get_ai_cpp_status` and use `read_ai_cpp_build_log` with the build ID and `next_offset` to read compiler output for the open AI project. Recent build IDs are available during the Studio session. Ask the user before restarting the build. If approved, pass that build ID as `restart` to `generate_ai_dll`. A successful build activates the new DLL for every profile of the AI. Use `install_project` to deploy it to BAR.
+Check build prerequisites (Docker for C++, local `cargo`/`rustc` for Rust) with `check_ai_cpp_prerequisites` and start a background build with `generate_ai_dll`. Poll `get_ai_cpp_status` and use `read_ai_cpp_build_log` with the build ID and `next_offset` to read compiler output for the open AI project. Recent build IDs are available during the Studio session. Ask the user before restarting the build. If approved, pass that build ID as `restart` to `generate_ai_dll`. A successful build activates the new DLL for every profile of the AI. Use `install_project` to deploy it to BAR.
 
 ### Start and track games
 

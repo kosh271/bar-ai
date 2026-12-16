@@ -23,7 +23,9 @@ MANIFEST = "runtime.json"
 DLL = "SkirmishAI.dll"
 SOURCE = "source.zip"
 RECOIL_WINDOWS_X64 = "recoil-windows-x64"
+RUST_WINDOWS_X64 = "rust-windows-x64"
 CPP_SOURCE_KIND = "studio-cpp"
+RUST_SOURCE_KIND = "studio-rust"
 MAX_DLL_BYTES = 128 * 1024 * 1024
 MAX_SOURCE_BYTES = 128 * 1024 * 1024
 MAX_MANIFEST_BYTES = 16 * 1024
@@ -60,6 +62,10 @@ class Runtime:
     @property
     def from_cpp(self) -> bool:
         return self.build is not None and self.build.get("source_kind") == CPP_SOURCE_KIND
+
+    @property
+    def from_rust(self) -> bool:
+        return self.build is not None and self.build.get("source_kind") == RUST_SOURCE_KIND
 
     def metadata(self) -> dict:
         return {key: getattr(self, key) for key in sorted(_FIELDS)}
@@ -185,7 +191,7 @@ def _manifest_value(data: object, directory: Path) -> Runtime:
     for field, value in fields.items():
         if not isinstance(value, str) or len(value) > 2048 or re.search(r"[\x00-\x1f\x7f\ud800-\udfff]", value):
             raise projects.ProjectError(f"Invalid native runtime {field}.")
-    if fields["recipe"] not in ("", RECOIL_WINDOWS_X64):
+    if fields["recipe"] not in ("", RECOIL_WINDOWS_X64, RUST_WINDOWS_X64):
         raise projects.ProjectError("The native runtime specifies an unsupported build recipe.")
     if fields["source_url"]:
         try:
@@ -209,7 +215,7 @@ def _manifest_value(data: object, directory: Path) -> Runtime:
             )
         if (not isinstance(build, dict)
                 or not _BUILD_FIELDS <= build.keys() <= _BUILD_FIELDS | {"source_kind"}
-                or build.get("source_kind", CPP_SOURCE_KIND) != CPP_SOURCE_KIND
+                or build.get("source_kind", CPP_SOURCE_KIND) not in (CPP_SOURCE_KIND, RUST_SOURCE_KIND)
                 or ("source_kind" in build and (not fields["dll_sha256"] or not fields["source_sha256"]))
                 or any(not isinstance(value, str) or not value or len(value) > 2048
                        or re.search(r"[\x00-\x1f\x7f\ud800-\udfff]", value) for value in build.values())

@@ -3974,10 +3974,11 @@ function render() {
         const actions = element("div", "row");
         actions.append(
             button("New AI from BAR", () => createProject("", "bar"), "button primary"),
-            button("New AI from scratch", () => createProject("", "scratch"))
+            button("New AI from scratch", () => createProject("", "scratch")),
+            button("New Rust AI from scratch", () => createProject("", "rust"))
         );
         empty.append(element("h2", "", "Create your first AI"),
-            element("p", "muted", "Start with a copy of the BARbarIAn hard profile from an installed game, or create a minimal from-scratch native C++ AI. The original game files stay unchanged."),
+            element("p", "muted", "Start with a copy of the BARbarIAn hard profile from an installed game, or create a minimal from-scratch native C++ or Rust AI. The original game files stay unchanged."),
             actions);
         target.append(empty); return;
     }
@@ -4438,18 +4439,21 @@ function createProject(project = "", initialTemplate = "bar") {
     }), sourceBox);
     const barCopy = "Select an installed game version to copy its working hard profile. The source and your existing AIs are not changed.";
     const scratchCopy = "Create a minimal native C++ SkirmishAI using Recoil's OOAICallback wrapper (no BARbarIAn code). Open Manage projects & profiles → AI runtime afterward to generate its DLL.";
+    const rustCopy = "Create a minimal native Rust SkirmishAI using Recoil's C AI interface (no BARbarIAn code). Open Manage projects & profiles → AI runtime afterward to generate its DLL with Cargo.";
     if (!project) {
         templateSelect = element("select");
         selectOptions(templateSelect, [
             ["bar", "BARbarIAn hard profile (from installed BAR)"],
-            ["scratch", "From-scratch native C++ AI (minimal Recoil template)"]
-        ], initialTemplate === "scratch" ? "scratch" : "bar");
+            ["scratch", "From-scratch native C++ AI (minimal Recoil template)"],
+            ["rust", "From-scratch native Rust AI (minimal Recoil template)"]
+        ], initialTemplate === "scratch" || initialTemplate === "rust" ? initialTemplate : "bar");
         const templateLabel = element("label", "field", "Starting point");
         templateLabel.append(templateSelect);
         const updateMode = () => {
-            const isScratch = templateSelect.value === "scratch";
-            description.textContent = isScratch ? scratchCopy : barCopy;
-            barSection.hidden = isScratch;
+            const mode = templateSelect.value;
+            const isNative = mode === "scratch" || mode === "rust";
+            description.textContent = mode === "rust" ? rustCopy : mode === "scratch" ? scratchCopy : barCopy;
+            barSection.hidden = isNative;
             feedback.textContent = "";
         };
         templateSelect.addEventListener("change", updateMode);
@@ -4464,24 +4468,27 @@ function createProject(project = "", initialTemplate = "bar") {
         const submit = event.currentTarget;
         let started = false;
         try {
-            const isScratch = !project && templateSelect?.value === "scratch";
-            if (!isScratch && (!source || !source.value)) throw Error("Find and choose an installed game version first.");
+            const selectedTemplate = !project ? templateSelect?.value : "bar";
+            const isNative = selectedTemplate === "scratch" || selectedTemplate === "rust";
+            if (!isNative && (!source || !source.value)) throw Error("Find and choose an installed game version first.");
             if (!confirmDiscard()) return;
             state.saving = started = true; status(); submit.disabled = true;
             let result;
-            if (isScratch) {
-                result = await api("/api/create-project", {template: "scratch", name: name.value});
+            if (isNative) {
+                result = await api("/api/create-project", {template: selectedTemplate, name: name.value});
             } else {
                 const input = {bar_root: root.value, source: source.value, name: name.value};
                 result = project
                     ? await api("/api/project/manage", {...input, project, action: "create_profile"})
                     : await api("/api/create-project", input);
             }
-            await refreshState(result.project, result.profile || (isScratch ? "default" : "hard")); await loadProfile(); $("dialog").close();
+            await refreshState(result.project, result.profile || (isNative ? "default" : "hard")); await loadProfile(); $("dialog").close();
             const history = result.history_error ? "\nProject history unavailable: " + result.history_error : "";
-            const note = isScratch
-                ? "From-scratch C++ AI created. Open Manage projects & profiles → AI runtime to generate its DLL."
-                : `${project ? "Profile" : "AI"} created from the selected game version.`;
+            const note = selectedTemplate === "rust"
+                ? "From-scratch Rust AI created. Open Manage projects & profiles → AI runtime to generate its DLL."
+                : selectedTemplate === "scratch"
+                    ? "From-scratch C++ AI created. Open Manage projects & profiles → AI runtime to generate its DLL."
+                    : `${project ? "Profile" : "AI"} created from the selected game version.`;
             message(note + history, !!history);
         } catch (error) { feedback.textContent = errorText(error); }
         finally {
@@ -4532,7 +4539,8 @@ function nativeRuntimePanel(project) {
         if (!cppStatus.enabled) return api("/api/cpp", {...cppKeys, action: "enable"});
         const {build} = await api(cppUrl);
         const restart = build?.state === "running" ? build.id : "";
-        if (restart && !confirm("Cancel the current compilation and restart it using the current C++ source files?")) {
+        const sourceLabel = cppStatus?.language === "rust" ? "Rust" : "C++";
+        if (restart && !confirm(`Cancel the current compilation and restart it using the current ${sourceLabel} source files?`)) {
             return null;
         }
         return api("/api/cpp", {...cppKeys, action: "build", ...(restart ? {restart} : {})});
@@ -4639,15 +4647,17 @@ function nativeRuntimePanel(project) {
     }
     function renderRequirements() {
         updateCppButton();
+        const isRust = cppStatus?.language === "rust";
+        const directory = cppStatus?.directory || "cpp";
         setup.replaceChildren();
-        setup.append(element("p", "", "C++ sources for this AI"));
+        setup.append(element("p", "", isRust ? "Rust sources for this AI" : "C++ sources for this AI"));
         if (cppStatus?.enabled) {
-            setup.append(element("p", "path", `projects/${project}/cpp`),
+            setup.append(element("p", "path", `projects/${project}/${directory}`),
                 element("p", "muted", "A successful build replaces the DLL used by all profiles of this AI."));
         }
         if (cppStatus?.dll_stale) {
             setup.append(element("p", "notice warning",
-                "The built DLL is out of sync with the current C++ sources. Generate the DLL again to apply these files."));
+                `The built DLL is out of sync with the current ${isRust ? "Rust" : "C++"} sources. Generate the DLL again to apply these files.`));
         }
         if (cppStatus?.error) setup.append(element("p", "", cppStatus.error));
         if (requirements?.engine) {
@@ -4658,9 +4668,9 @@ function nativeRuntimePanel(project) {
             setup.append(element("p", "", detail));
         }
         if (prerequisiteError) setup.append(element("p", "", prerequisiteError));
-        else if (!requirements) setup.append(element("p", "muted", "Checking Docker…"));
+        else if (!requirements) setup.append(element("p", "muted", isRust ? "Checking Rust (cargo/rustc)…" : "Checking Docker…"));
         else if (!requirements.ready) {
-            const link = element("a", "", "Docker installation instructions");
+            const link = element("a", "", isRust ? "Rust installation instructions" : "Docker installation instructions");
             link.href = requirements.install_url;
             link.target = "_blank";
             link.rel = "noopener noreferrer";
@@ -4681,7 +4691,7 @@ function nativeRuntimePanel(project) {
         const {scope, runtime} = runtimeStatus || {};
         const build = cppStatus?.build || runtimeStatus?.build;
         clearTimeout(refreshTimer);
-        const generated = runtime?.build?.source_kind === "studio-cpp";
+        const generated = runtime?.build?.source_kind === "studio-cpp" || runtime?.build?.source_kind === "studio-rust";
         const label = scope === "stock" ? "Stock BARbarian DLL" : generated ? "Generated DLL for all profiles"
             : "Custom AI runtime";
         ownsAttachment = scope === "project";
@@ -4691,7 +4701,7 @@ function nativeRuntimePanel(project) {
             if (runtime.dll_sha256) info.append(element("p", "path", `DLL SHA-256 ${runtime.dll_sha256}`));
             if (runtime.source_url || runtime.source_revision) {
                 const provenance = [runtime.source_url, runtime.source_revision].filter(Boolean).join(" · ");
-                info.append(element("p", "path", runtime.build?.source_kind === "studio-cpp" ? `Template ${provenance}` : provenance));
+                info.append(element("p", "path", generated ? `Template ${provenance}` : provenance));
             }
             if (runtime.build) {
                 const inputs = element("details");

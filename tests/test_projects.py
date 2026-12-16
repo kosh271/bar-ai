@@ -7,13 +7,14 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from app import cpp_workspace, native_runtime, project_archive, projects
+from app import cpp_workspace, native_runtime, project_archive, projects, rust_workspace
 
 from app.projects import (
     ProjectError,
     clone_profile,
     create_profile_from_hard,
     create_project,
+    create_rust_project,
     create_scratch_project,
     list_profiles,
     list_projects,
@@ -229,6 +230,63 @@ class ProjectTests(unittest.TestCase):
         with self.assertRaisesRegex(ProjectError, "reserved Windows"):
             create_scratch_project(self.projects, "CON")
         self.assertEqual([entry.name for entry in self.projects.iterdir()], ["ScratchBot"])
+
+    def test_create_rust_project_populates_minimal_rust_and_roundtrips_zip(self):
+        project = create_rust_project(self.projects, "Rust Bot")
+        self.assertEqual(project.name, "RustBot")
+        metadata = projects.project_metadata(project)
+        self.assertEqual(metadata, {
+            "name": "Rust Bot",
+            "short_name": "RustBot",
+            "default_profile": "default",
+        })
+        profile = project / "profiles" / "default"
+        self.assertEqual(list_profiles(project), [("default", "Default")])
+        self.assertEqual(
+            {path.as_posix() for path in profile_files(profile)},
+            {"config/ai.json", "script/init.as", "script/main.as"},
+        )
+        self.assertTrue(rust_workspace.enabled(project))
+        self.assertFalse(cpp_workspace.enabled(project))
+        self.assertFalse(rust_workspace.enabled(profile))
+        files = rust_workspace.source_files(project / "rust")
+        self.assertEqual(set(files), {
+            "Cargo.toml",
+            "VERSION",
+            "data/AIInfo.lua",
+            "data/AIOptions.lua",
+            "src/lib.rs",
+            "src/sys.rs",
+        })
+        self.assertEqual(rust_workspace.source_provenance(project), ("", rust_workspace.SCRATCH_TEMPLATE_REVISION))
+
+        with self.assertRaisesRegex(ProjectError, "already uses a Rust"):
+            cpp_workspace.enable(project)
+
+        cloned = clone_profile(project, "Variant", "default")
+        self.assertFalse((cloned / "rust").exists())
+
+        runtime = native_runtime.attached(project)
+        self.assertIsNotNone(runtime)
+        self.assertIsNone(runtime.dll)
+        self.assertIsNotNone(runtime.source)
+        self.assertEqual(runtime.recipe, "")
+
+        archive = io.BytesIO()
+        project_archive.write(project, archive)
+        archive.seek(0)
+        reimported_root = self.root / "reimported-rust"
+        reimported_root.mkdir()
+        reimported = project_archive.load(reimported_root, archive)
+        self.assertTrue(rust_workspace.enabled(reimported))
+        self.assertFalse(rust_workspace.enabled(reimported / "profiles" / "default"))
+        self.assertIsNotNone(native_runtime.attached(reimported))
+
+        with self.assertRaisesRegex(ProjectError, "already exists"):
+            create_rust_project(self.projects, "rust bot")
+        with self.assertRaisesRegex(ProjectError, "reserved Windows"):
+            create_rust_project(self.projects, "CON")
+        self.assertEqual([entry.name for entry in self.projects.iterdir()], ["RustBot"])
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 from uuid import uuid4
 
-from . import cpp_workspace, native_build, native_runtime, projects
+from . import cpp_workspace, native_build, native_runtime, projects, rust_build, rust_workspace
 
 
 def describe(project: Path) -> tuple[str, native_runtime.Runtime | None]:
@@ -78,10 +78,18 @@ class RuntimeBuilds:
             raise projects.ProjectError("The running build changed. Refresh its status before restarting.")
         if previous and previous["state"] == "running" and not restart:
             raise projects.ProjectError("A native build is already running.")
-        cpp_workspace.source_files(project / cpp_workspace.DIRECTORY)
-        self._launch(project, native_runtime.attached(project), on_start, on_finish, cpp=True)
+        has_cpp = cpp_workspace.enabled(project)
+        has_rust = rust_workspace.enabled(project)
+        if has_cpp and has_rust:
+            raise projects.ProjectError("An AI project cannot contain both cpp and rust source folders.")
+        language = "rust" if has_rust else "cpp"
+        if language == "rust":
+            rust_workspace.source_files(project / rust_workspace.DIRECTORY)
+        else:
+            cpp_workspace.source_files(project / cpp_workspace.DIRECTORY)
+        self._launch(project, native_runtime.attached(project), on_start, on_finish, cpp=True, language=language)
 
-    def _launch(self, project, runtime, on_start, on_finish, *, cpp=False) -> None:
+    def _launch(self, project, runtime, on_start, on_finish, *, cpp=False, language="cpp") -> None:
         job_id = uuid4().hex
         self.directory.mkdir(parents=True, exist_ok=True)
         if projects._is_link(self.directory):
@@ -95,12 +103,15 @@ class RuntimeBuilds:
             raise projects.ProjectError("Studio is shutting down.")
         previous, previous_stop = self.worker, self.stop
         restarting = bool(self.job and self.job["state"] == "running")
-        message = "Cancelling the previous compilation before restarting." if restarting else (
-            "Building with the managed Recoil Docker recipe."
-        )
+        if restarting:
+            message = "Cancelling the previous compilation before restarting."
+        elif cpp and language == "rust":
+            message = "Building Rust AI with local Cargo toolchain."
+        else:
+            message = "Building with the managed Recoil Docker recipe."
         job = {"id": job_id, "project": project.name, "state": "running", "message": message}
         if cpp:
-            job.update(cpp=True, restarting=restarting)
+            job.update(cpp=True, restarting=restarting, language=language)
         worker = threading.Thread(
             target=self._run, args=(job, runtime, run, stop, on_finish, previous),
             name=f"studio-native-build-{job_id[:8]}", daemon=True,
@@ -142,6 +153,7 @@ class RuntimeBuilds:
     def _run(self, job, original, run, stop, on_finish, previous) -> None:
         project_key = job["project"]
         cpp = job.get("cpp", False)
+        language = job.get("language", "cpp")
         state, message = "failed", "Native build failed."
         try:
             if previous is not None:
@@ -152,31 +164,51 @@ class RuntimeBuilds:
                     if stop.is_set():
                         raise native_build.BuildCancelled("Native build cancelled.")
                     if cpp:
-                        job.update(restarting=False, message="Building with the managed Recoil Docker recipe.")
+                        build_msg = ("Building Rust AI with local Cargo toolchain." if language == "rust"
+                                     else "Building with the managed Recoil Docker recipe.")
+                        job.update(restarting=False, message=build_msg)
                     project = projects.project_path(self.projects_root, project_key)
                     runtime = self._current_attachment(project, original)
                     snapshot = scratch / "runtime"
                     if cpp:
                         archive = scratch / "source.zip"
-                        contents = cpp_workspace.capture(project)
-                        source_url, source_revision = cpp_workspace.source_provenance(project)
+                        if language == "rust":
+                            contents = rust_workspace.capture(project)
+                            source_url, source_revision = rust_workspace.source_provenance(project)
+                        else:
+                            contents = cpp_workspace.capture(project)
+                            source_url, source_revision = cpp_workspace.source_provenance(project)
                     else:
                         native_runtime.copy_bundle(runtime, snapshot)
                         runtime = native_runtime.read(snapshot)
                         if runtime.fingerprint != original.fingerprint:
                             raise projects.ProjectError("The native runtime changed before the build started.")
                 if cpp:
-                    cpp_workspace.write_snapshot(contents, archive)
+                    if language == "rust":
+                        rust_workspace.write_snapshot(contents, archive)
+                        recipe = rust_build.RECIPE
+                        engine = rust_build.ENGINE
+                    else:
+                        cpp_workspace.write_snapshot(contents, archive)
+                        recipe = native_build.RECIPE
+                        engine = native_build.ENGINE
                     del contents
                     runtime = native_runtime.create_bundle(
-                        snapshot, engine=native_build.ENGINE, recipe=native_build.RECIPE, source=archive,
+                        snapshot, engine=engine, recipe=recipe, source=archive,
                         source_url=source_url, source_revision=source_revision,
                     )
                 output = scratch / "built.dll"
-                options = {"managed": True, "image_cache": self.directory / "images"} if cpp else {}
-                receipt = native_build.build(runtime, output, run / "build.log", stop=stop, **options)
+                if (cpp and language == "rust") or runtime.recipe == native_runtime.RUST_WINDOWS_X64:
+                    receipt = rust_build.build(
+                        runtime, output, run / "build.log", stop=stop,
+                        target_cache=(self.directory / "rust-target" / project_key) if cpp else None,
+                    )
+                else:
+                    options = {"managed": True, "image_cache": self.directory / "images"} if cpp else {}
+                    receipt = native_build.build(runtime, output, run / "build.log", stop=stop, **options)
                 if cpp:
-                    receipt.update(source_kind=native_runtime.CPP_SOURCE_KIND)
+                    source_kind = native_runtime.RUST_SOURCE_KIND if language == "rust" else native_runtime.CPP_SOURCE_KIND
+                    receipt.update(source_kind=source_kind)
                 with self.lock:
                     if stop.is_set():
                         raise native_build.BuildCancelled("Native build cancelled.")

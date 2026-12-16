@@ -291,12 +291,12 @@ def create_server(studio: StudioClient):
 
     @register_tool(annotations=read_only)
     def get_ai_cpp_status() -> dict[str, Any]:
-        """Identify the open Studio AI project, validate its C++ tree, and report its most recent build."""
+        """Identify the open Studio AI project, validate its native source tree (cpp/ or rust/), and report its most recent build."""
         return studio.request(_SELECTED_CPP)
 
     @register_tool(annotations=read_only)
     def check_ai_cpp_prerequisites(project: str) -> dict[str, Any]:
-        """Check Docker and get the target engine and installation help for the open AI project."""
+        """Check native build prerequisites (Docker for C++, local Cargo/rustc for Rust) for the open AI project."""
         return studio.request(_SELECTED_CPP, project=project, action="prerequisites")
 
     @register_tool(annotations=changes_state)
@@ -306,7 +306,7 @@ def create_server(studio: StudioClient):
 
     @register_tool(annotations=read_only)
     def list_ai_cpp_files(project: str, offset: int = 0, limit: int = 100) -> dict[str, Any]:
-        """List paths relative to the open AI project's cpp folder."""
+        """List paths relative to the open AI project's native source folder (cpp/ or rust/)."""
         if offset < 0 or not 1 <= limit <= 200:
             raise StudioError("Use a nonnegative offset and a limit from 1 to 200.")
         files = studio.request(_SELECTED_CPP, project=project, action="list")["files"]
@@ -316,20 +316,20 @@ def create_server(studio: StudioClient):
     @register_tool(annotations=read_only)
     def read_ai_cpp_file(project: str, path: str, start_line: int = 1, line_count: int = 100,
                          max_chars: int = 12000, start_column: int = 1) -> dict[str, Any]:
-        """Read text and the full revision of a source file in the open AI project's cpp folder."""
+        """Read text and the full revision of a source file in the open AI project's native source folder (cpp/ or rust/)."""
         _validate_text_page(start_line, line_count, max_chars, start_column)
         file = studio.request(_SELECTED_CPP, project=project, action="read", path=path)
         return {**_text_page(file, start_line, line_count, max_chars, start_column), "encoding": file["encoding"]}
 
     @register_tool(annotations=changes_state)
     def save_ai_cpp_file(project: str, path: str, sha256: str, text: str) -> dict[str, Any]:
-        """Replace an existing source file using its last-read SHA-256 and complete text."""
+        """Replace an existing native source file using its last-read SHA-256 and complete text."""
         return studio.request(_SELECTED_CPP, {"project": project, "action": "save",
                                               "path": path, "sha256": sha256, "text": text})
 
     @register_tool(annotations=changes_state)
     def generate_ai_dll(project: str, restart: str | None = None) -> dict[str, Any]:
-        """Build from the open AI project's C++ folder and activate its DLL for the AI. Restart only with confirmation."""
+        """Build from the open AI project's native source folder (cpp/ or rust/) and activate its DLL. Restart only with confirmation."""
         payload = {"project": project, "action": "build"}
         if restart is not None:
             payload["restart"] = restart

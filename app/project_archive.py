@@ -11,7 +11,7 @@ import zlib
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterable, Iterator
 
-from . import cpp_workspace, native_runtime, project_history, projects
+from . import cpp_workspace, native_runtime, project_history, projects, rust_workspace
 
 MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
 MAX_ARCHIVE_EXPANDED_BYTES = 768 * 1024 * 1024
@@ -27,7 +27,7 @@ def _workspace_limits() -> Callable[[tuple[str, ...], int, int], None]:
         total += size
         if total > MAX_ARCHIVE_EXPANDED_BYTES or count > MAX_ARCHIVE_ENTRIES:
             raise projects.ProjectError("Expanded project archive exceeds its count or size limit.")
-        if parts[0] == cpp_workspace.DIRECTORY:
+        if parts[0] in (cpp_workspace.DIRECTORY, rust_workspace.DIRECTORY):
             owner = parts[:1]
         else:
             owner = ()
@@ -54,12 +54,16 @@ def _workspace_limits() -> Callable[[tuple[str, ...], int, int], None]:
 
 def _validate_native_files(project: Path, profiles: Iterable[str], *, verify_source_crc: bool = False) -> None:
     native_runtime.attached(project, verify_source_crc=verify_source_crc)
+    if cpp_workspace.enabled(project) and rust_workspace.enabled(project):
+        raise projects.ProjectError("An AI project cannot contain both cpp and rust source folders.")
     if cpp_workspace.enabled(project):
         cpp_workspace.source_files(project / cpp_workspace.DIRECTORY)
+    if rust_workspace.enabled(project):
+        rust_workspace.source_files(project / rust_workspace.DIRECTORY)
     for key in profiles:
         profile = projects._profile_path(project, key)
-        if cpp_workspace.enabled(profile) or native_runtime._runtime_slots(profile):
-            raise projects.ProjectError("C++ sources and native runtimes belong at the AI project level, not inside profiles.")
+        if cpp_workspace.enabled(profile) or rust_workspace.enabled(profile) or native_runtime._runtime_slots(profile):
+            raise projects.ProjectError("Native sources and native runtimes belong at the AI project level, not inside profiles.")
 
 
 def write(project: Path, output: BinaryIO) -> None:

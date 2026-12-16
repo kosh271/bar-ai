@@ -186,13 +186,15 @@ class _WindowsJob:
 
 
 def _run(args: list[str], log: _BuildLog, stop: threading.Event, deadline: float, *,
-         capture: Path | None = None, capture_limit: int = 0) -> int:
-    """Drain output while allowing cancellation and bounding files received from Docker."""
+         capture: Path | None = None, capture_limit: int = 0,
+         env: dict[str, str] | None = None, cwd: Path | None = None) -> int:
+    """Drain output while allowing cancellation and bounding files received from subprocesses."""
     _check_stop(stop, deadline)
     try:
         process = subprocess.Popen(
             args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT if capture is None else subprocess.PIPE,
+            env=env, cwd=cwd,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             start_new_session=os.name != "nt",
         )

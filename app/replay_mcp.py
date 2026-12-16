@@ -1,7 +1,5 @@
 """Standalone offline read-only MCP server for BAR replay and match analysis."""
 
-from __future__ import annotations
-
 import argparse
 import asyncio
 from functools import wraps
