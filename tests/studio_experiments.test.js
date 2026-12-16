@@ -137,3 +137,30 @@ test("older results use fixed faction labels and leave unknown factions out of f
     assert.equal(faction.records.get('["Cortex","Armada"]').wins, 1);
     assert.deepEqual([...pairing.headings.values()].map(headingLabel), ["Fixture AI · hard · Armada", "Other AI · easy · Cortex"]);
 });
+
+test("tournament budget breakdown scales full coverage with maps and describes every mode", () => {
+    const context = vm.createContext({});
+    vm.runInContext(source, context);
+    const full1 = vm.runInContext('tournamentBudgetBreakdown(2, 1, "full_coverage")', context);
+    const full3 = vm.runInContext('tournamentBudgetBreakdown(2, 3, "full_coverage")', context);
+    assert.equal(full1.total, "18 games scheduled");
+    assert.equal(full3.total, "54 games scheduled");
+    assert.match(full3.description, /all 9 Armada, Cortex, and Legion/i);
+    assert.match(full3.steps.join("\n"), /3 selected maps × 2 starting sides = 6 games per faction pairing/);
+    assert.match(full3.steps.join("\n"), /1 matchup × 9 faction pairings × 3 maps × 2 starting sides = 54 games/);
+
+    const tooMany = vm.runInContext('tournamentBudgetBreakdown(16, 6, "full_coverage")', context);
+    assert.equal(tooMany.total, "12960 games requested");
+    assert.match(tooMany.error, /12,000 games/);
+
+    const spread = vm.runInContext('tournamentBudgetBreakdown(2, 3, "faction_pairings", 2)', context);
+    assert.equal(spread.total, "18 games scheduled");
+    assert.match(spread.description, /Full coverage/);
+    assert.match(spread.steps.join("\n"), /distributed across 3 selected maps/);
+
+    for (const [kind, limit] of [["coverage", undefined], ["full_coverage", undefined],
+        ["faction_pairings", 2], ["resolution", 5], ["max_games", 10]]) {
+        const result = vm.runInContext(`tournamentBudgetBreakdown(3, 2, ${JSON.stringify(kind)}, ${limit})`, context);
+        assert.ok(result.description.length > 20, `${kind} should include a descriptive summary`);
+    }
+});

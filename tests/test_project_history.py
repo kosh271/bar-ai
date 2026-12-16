@@ -58,14 +58,103 @@ class ProjectHistoryTests(unittest.TestCase):
         with self.assertRaisesRegex(history.HistoryError, "uncheckpointed"):
             history.restore(self.project, baseline)
 
-    def test_ignored_untracked_files_block_restore(self):
+    def test_gitignore_respected_and_colliding_ignored_files_block_restore(self):
+        (self.project / ".gitignore").write_text("/runtime/\nprivate.txt\n", encoding="utf-8")
         history.ensure(self.project)
         baseline = history.list_checkpoints(self.project)[0]["id"]
-        (self.project / ".git" / "info" / "exclude").write_text("private.txt\n", encoding="utf-8")
-        (self.project / "private.txt").write_text("do not overwrite", encoding="utf-8")
+
+        # Ignored files are excluded from status, diff, and checkpoints, and survive non-colliding restores.
+        runtime = self.project / "runtime"
+        runtime.mkdir()
+        dll = runtime / "SkirmishAI.dll"
+        dll.write_bytes(b"binary-dll")
+        private = self.project / "private.txt"
+        private.write_text("do not overwrite", encoding="utf-8")
+
+        self.assertFalse(history.status_summary(self.project)["dirty"])
+        self.assertEqual(history.diff(self.project, names_only=True)["paths"], [])
+        with self.assertRaisesRegex(history.HistoryError, "no saved project changes"):
+            history.checkpoint(self.project, "Nothing tracked changed")
+
+        self.file.write_text("updated", encoding="utf-8")
+        commit = history.checkpoint(self.project, "Update metadata")
+        tracked = subprocess.run(["git", "-C", str(self.project), "ls-files"], check=True,
+                                 capture_output=True, text=True).stdout.splitlines()
+        self.assertNotIn("runtime/SkirmishAI.dll", tracked)
+        self.assertNotIn("private.txt", tracked)
+
+        history.restore(self.project, baseline)
+        self.assertEqual(self.file.read_bytes(), b"original\r\n")
+        self.assertEqual(dll.read_bytes(), b"binary-dll")
+        self.assertEqual(private.read_text(encoding="utf-8"), "do not overwrite")
+        history.checkpoint(self.project, "Restore baseline")
+
+        # An ignored file colliding with a file tracked in the target checkpoint blocks restore safely.
+        (self.project / ".gitignore").write_text("/runtime/\n", encoding="utf-8")
+        commit_with_private = history.checkpoint(self.project, "Track private.txt")
+        private.unlink()
+        (self.project / ".gitignore").write_text("/runtime/\nprivate.txt\n", encoding="utf-8")
+        history.checkpoint(self.project, "Remove and ignore private.txt")
+        private.write_text("local ignored copy", encoding="utf-8")
+
+        self.assertFalse(history.status_summary(self.project)["dirty"])
         with self.assertRaisesRegex(history.HistoryError, "ignored"):
-            history.restore(self.project, baseline)
-        self.assertEqual((self.project / "private.txt").read_text(encoding="utf-8"), "do not overwrite")
+            history.restore(self.project, commit_with_private)
+        self.assertEqual(private.read_text(encoding="utf-8"), "local ignored copy")
+
+        # A directory ignored via /runtime/ also blocks restore if the target commit tracks files under runtime/.
+        private.unlink()
+        (self.project / ".gitignore").write_text("", encoding="utf-8")
+        commit_with_runtime = history.checkpoint(self.project, "Track runtime")
+        dll.unlink()
+        runtime.rmdir()
+        (self.project / ".gitignore").write_text("/runtime/\n", encoding="utf-8")
+        history.checkpoint(self.project, "Ignore runtime again")
+        runtime.mkdir()
+        dll.write_bytes(b"newer-dll")
+        with self.assertRaisesRegex(history.HistoryError, "ignored"):
+            history.restore(self.project, commit_with_runtime)
+        self.assertEqual(dll.read_bytes(), b"newer-dll")
+
+    def test_private_staging_and_tmp_paths_are_excluded(self):
+        staging = self.project / "profiles" / "hard" / ".STAGING-abc123" / "cpp"
+        staging.mkdir(parents=True)
+        staged_file = staging / "main.cpp"
+        staged_file.write_text("temp staging", encoding="utf-8")
+        tmp_file = self.project / "scratch.tmp"
+        tmp_file.write_text("temp file", encoding="utf-8")
+        kept = self.project / "keep.tmp.txt"
+        kept.write_text("keep me", encoding="utf-8")
+
+        history.ensure(self.project)
+        baseline = history.list_checkpoints(self.project)[0]["id"]
+        tracked = subprocess.run(["git", "-C", str(self.project), "ls-files"], check=True,
+                                 capture_output=True, text=True).stdout.splitlines()
+        self.assertIn("keep.tmp.txt", tracked)
+        self.assertFalse(any(".staging-" in path.casefold() or path.casefold().endswith(".tmp") for path in tracked))
+        self.assertFalse(history.status_summary(self.project)["dirty"])
+        self.assertEqual(history.diff(self.project, names_only=True)["paths"], [])
+
+        # Restoring a checkpoint preserves non-colliding staging/tmp files on disk.
+        self.file.write_text("v2", encoding="utf-8")
+        history.checkpoint(self.project, "Version 2")
+        history.restore(self.project, baseline)
+        self.assertEqual(staged_file.read_text(encoding="utf-8"), "temp staging")
+        self.assertEqual(tmp_file.read_text(encoding="utf-8"), "temp file")
+
+    def test_previously_tracked_file_removed_after_gitignore_still_stages(self):
+        runtime = self.project / "runtime"
+        runtime.mkdir()
+        dll = runtime / "SkirmishAI.dll"
+        dll.write_bytes(b"v1")
+        history.ensure(self.project)
+        (self.project / ".gitignore").write_text("/runtime/\n", encoding="utf-8")
+        dll.unlink()
+        history.checkpoint(self.project, "Stop tracking runtime DLL")
+        tracked = subprocess.run(["git", "-C", str(self.project), "ls-files"], check=True,
+                                 capture_output=True, text=True).stdout.splitlines()
+        self.assertNotIn("runtime/SkirmishAI.dll", tracked)
+        self.assertFalse(history.status_summary(self.project)["dirty"])
 
     def test_skip_worktree_file_blocks_checkpoint_and_restore(self):
         history.ensure(self.project)

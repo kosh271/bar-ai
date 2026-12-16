@@ -38,10 +38,11 @@ Call `list_projects` to confirm the connection. If the tools appear but calls re
 | --- | --- |
 | Find a project and inspect the profile it contains | `list_projects`, `list_profile_files`, `read_profile_file` |
 | Edit a workspace file or update its installed copy | `save_profile_file`, `get_project_install_status`, `install_project` |
-| Edit C++ from the open profile and build its AI DLL | `get_profile_cpp_status`, `enable_profile_cpp`, `list_profile_cpp_files`, `read_profile_cpp_file`, `save_profile_cpp_file`, `check_profile_cpp_prerequisites`, `generate_ai_dll`, `read_profile_cpp_build_log` |
+| Edit C++ for the open AI and build its AI DLL | `get_ai_cpp_status`, `enable_ai_cpp`, `list_ai_cpp_files`, `read_ai_cpp_file`, `save_ai_cpp_file`, `check_ai_cpp_prerequisites`, `generate_ai_dll`, `read_ai_cpp_build_log` |
 | Find installed game names, map names, and AI identities | `get_installed_content`, `scan_installed_content` |
 | Look up a unit by name or ID | `build_unit_catalog`, `find_units` |
 | Submit a test match, track queued games, or read match logs | `start_test_match`, `get_run_status`, `list_queue_games`, `list_matches`, `read_match_log` |
+| Analyze multiple `.sdfz` replays and Studio matches | `list_replays`, `summarize_replays`, `compare_replay_cohorts`, `analyze_match_timeline`, `search_match_logs` |
 | Run a round-robin tournament or numeric parameter sweep | `start_experiment`, `preview_sweep_literal`, `get_run_status`, `list_experiments`, `get_experiment` |
 | Create a profile from a qualifying sweep candidate | `promote_sweep_candidate` |
 | Control an active run | `set_parallel_games`, `set_experiment_paused`, `cancel_match_game`, `cancel_run` |
@@ -52,13 +53,13 @@ Call `list_projects` to confirm the connection. If the tools appear but calls re
 
 Pass the entire edited text and the last-read revision to `save_profile_file`. Studio rejects a stale revision and returns the committed revision on success. Call `get_project_install_status` before using `install_project` to deploy the saved workspace to the configured BAR engine. If installation returns a `confirmation`, ask the user to decide and retry only if they approve. Pass the exact accepted prompt in `confirmations` alongside any prompts they already approved for this installation.
 
-### Edit and build C++ from the open profile
+### Edit and build C++ for the open AI
 
-Open a profile in the Studio editor and call `get_profile_cpp_status`. The response identifies the project and profile, validates the profile's `cpp/` tree, and reports its most recent build. Pass both keys to the other C++ tools. Studio rejects the call if the open profile has changed by the time it handles it.
+Open an AI project in the Studio editor and call `get_ai_cpp_status`. The response identifies the project, validates its `cpp/` tree, and reports its most recent build. Pass `project` to the other C++ tools. Studio rejects the call if the open AI project has changed by the time it handles it.
 
-Call `enable_profile_cpp` to copy the bundled BARbarIAn sources. Paths from `list_profile_cpp_files` are relative to the profile's `cpp/` folder. Read text, encoding, and revision with `read_profile_cpp_file`. Use `save_profile_cpp_file` with the full edited text and last-read `sha256`. Source reads use the same line and column pagination as profile reads.
+Call `enable_ai_cpp` to copy the bundled BARbarIAn sources. Paths from `list_ai_cpp_files` are relative to the AI project's `cpp/` folder. Read text, encoding, and revision with `read_ai_cpp_file`. Use `save_ai_cpp_file` with the full edited text and last-read `sha256`. Source reads use the same line and column pagination as profile reads.
 
-Check Docker with `check_profile_cpp_prerequisites` and start a background build with `generate_ai_dll`. Poll `get_profile_cpp_status` and use `read_profile_cpp_build_log` with the build ID and `next_offset` to read compiler output for the open profile. Recent build IDs are available during the Studio session. Ask the user before restarting the open profile's build. If approved, pass that build ID as `restart` to `generate_ai_dll`. A build from another profile must finish before MCP can start this one. A successful build selects the new DLL for every profile of the AI. Use `install_project` to deploy it to BAR.
+Check Docker with `check_ai_cpp_prerequisites` and start a background build with `generate_ai_dll`. Poll `get_ai_cpp_status` and use `read_ai_cpp_build_log` with the build ID and `next_offset` to read compiler output for the open AI project. Recent build IDs are available during the Studio session. Ask the user before restarting the build. If approved, pass that build ID as `restart` to `generate_ai_dll`. A successful build activates the new DLL for every profile of the AI. Use `install_project` to deploy it to BAR.
 
 ### Start and track games
 
@@ -68,7 +69,7 @@ Call `get_installed_content` for the exact game, map, AI version, and profile na
 
 For saved results, `list_matches` supports filters for `project`, `profile`, `map_name`, and `checkpoint`. To read `infolog.txt`, `stdout.txt`, or `result.json`, use the game's artifact ID from `logs.run_id` in a queue row or `run_dir` in match history. Pass `next_offset` as `offset` to read the next page of a log or results list.
 
-`start_test_match` and `start_experiment` accept `parallel_games` and `start_options`. The start options specify `starting_metal`, `starting_energy`, `starter_base`, and `build_turret`. Setting parallel capacity to zero stops dispatch of additional games while active games finish. Use `set_parallel_games` with a positive capacity to resume dispatch.
+`start_test_match` and `start_experiment` accept `parallel_games` and `start_options`. The start options specify `starting_metal`, `starting_energy`, `starter_base`, `build_turret`, and an optional `start_box` (`default`, `north_south`, `east_west`, `nw_se`, `ne_sw`, `random`, or `full_map`). Setting parallel capacity to zero stops dispatch of additional games while active games finish. Use `set_parallel_games` with a positive capacity to resume dispatch.
 
 ### Run experiments
 
@@ -77,3 +78,38 @@ For `start_experiment`, `game_minutes` is simulated time per game and `real_time
 For a parameter sweep, specify the workspace project and profile as the first player using the project key as `short_name`. Use an installed AI as the second player. A sweep builds its candidates from the saved workspace profile. Pass a one-based line and Unicode character column and the revision from `read_profile_file` to `preview_sweep_literal` to verify the number's starting column and length. Include the revision in the sweep parameters to guard against concurrent source edits.
 
 Use `promote_sweep_candidate` with the experiment ID, candidate ID, and new profile name. The sweep must be completed and the candidate must earn a majority from at least two clean mirrored pairs. Promotion creates a workspace profile. Use `install_project` to deploy it for ordinary matches.
+
+### Analyze replays and matches
+
+Use these read-only tools to analyze both played BAR `.sdfz` demos (`<bar_root>/data/demos/`) and Studio headless match runs (`data/studio-matches/`):
+
+- `list_replays`: Unified filterable listing across `.sdfz` demos (`source="replays"`), Studio headless matches (`source="matches"`), or both (`source="both"`), including AI-vs-AI demos.
+- `summarize_replays`: Aggregates up to 200 matches/replays into win rates by map, faction, and side, checkpoint economy/damage curves (`checkpoint_curves`), win-vs-loss divergence (`wins_vs_losses` when `focus` is set), and outlier lists (`fastest_decided`, `fastest_focus_losses`, `eco_upsets`, `high_excess`, `script_error_runs`). Accepts `experiment_id` to summarize an entire tournament or sweep.
+- `compare_replay_cohorts`: Runs `summarize_replays` on two filter objects (`cohort_a` and `cohort_b`, each with a `label`) and returns `deltas_b_minus_a`.
+- `analyze_match_timeline`: Downsamples a single match (`run_id`) or demo (`replay_file`) into interval buckets with rates (`metal_per_s`, `damage_per_s`), ratios (`metal_excess_pct`, `damage_efficiency`, `unit_kd`), automatic `turning_points` (`metal_lead_change`, `damage_lead_change`, `eco_stall`, `excess_spike`, `combat_spike`), and noise-filtered `diagnostics`.
+- `search_match_logs`: Searches and deduplicates `infolog.txt` lines across up to 50 Studio matches using built-in presets (`ai_errors`, `ai_events`, `tactical`, `engine_errors`, `gameover`) or a regex `pattern`.
+
+### Standalone Replay Analysis MCP & CLI (without Studio running)
+
+If you only need read-only replay and match analysis without launching BAR AI Studio, configure the standalone `app/replay_mcp.py` server in your MCP client (global `~/.gemini/config/mcp_config.json` or a workspace plugin `.agents/plugins/<name>/mcp_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "bar-replay-analysis": {
+      "command": "python",
+      "args": ["-m", "app.replay_mcp"]
+    }
+  }
+}
+```
+
+Pass `--repo <path>` or `--bar-root <path>` if your client does not start in the repository root or uses a non-default BAR directory.
+
+All five operations are also available without installing `mcp` via the stdlib CLI:
+
+```powershell
+python -m app.replay_analysis summarize --source both --focus mk2_config --format markdown
+python -m app.replay_analysis timeline --run-id match-20k8z_85 --interval 60 --format markdown
+python -m app.replay_analysis search-logs --preset ai_errors --max-runs 30 --format markdown
+```

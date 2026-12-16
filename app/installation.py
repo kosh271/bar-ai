@@ -9,7 +9,6 @@ import re
 import shutil
 import tempfile
 from dataclasses import dataclass
-from functools import cache
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -122,41 +121,20 @@ class _Deployment:
 
 
 def _deployments(project: Path, name: str, default: str, engine: str) -> tuple[list[_Deployment], list[dict]]:
-    groups: dict[str, _Deployment] = {}
-    pending: list[dict] = []
-
-    @cache
-    def project_runtime() -> Runtime | None:
-        return native_runtime.attached(project)
-
     try:
-        generated = native_runtime.claims_generated_runtime(project)
-        for key, label in list_profiles(project):
-            profile = _profile_path(project, key)
-            runtime = native_runtime.for_profile(profile, project_runtime, generated=generated)
-            blocked = runtime_for_engine(runtime, engine)
-            if blocked:
-                status, message = blocked
-                pending.append({"key": key, "name": label, "status": status, "message": message})
-                continue
-            version = runtime_version(runtime)
-            group = groups.get(version)
-            if group is None:
-                group = groups[version] = _Deployment(version, [], runtime, {}, name, key)
-            if runtime is not None:
-                if group.runtime is None or runtime.dll_sha256 != group.runtime.dll_sha256:
-                    raise InstallationError(f"Native DLLs collide at version {version}.")
-                group.native[key] = runtime.summary()
-            group.profiles.append((key, label))
-            if key == default:
-                group.default = key
+        runtime = native_runtime.attached(project)
+        profiles = list_profiles(project)
+        for key, _label in profiles:
+            _profile_path(project, key)
     except ProjectError as error:
         raise InstallationError(str(error)) from error
-    if len(groups) > 1:
-        for group in groups.values():
-            if group.version != VERSION:
-                group.name = f"{name} (DLL {group.version[len(VERSION) + 1:][:8]})"
-    return list(groups.values()), pending
+    blocked = runtime_for_engine(runtime, engine)
+    if blocked:
+        status, message = blocked
+        return [], [{"key": key, "name": label, "status": status, "message": message} for key, label in profiles]
+    version = runtime_version(runtime)
+    native = {key: runtime.summary() for key, _label in profiles} if runtime is not None else {}
+    return [_Deployment(version, profiles, runtime, native, name, default)], []
 
 
 def _hashes(root: Path) -> dict[str, str]:

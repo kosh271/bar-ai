@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Literal
 
-from .settings import SettingsError, _content_valid, validate_start_options
+from .settings import DEFAULT_START_BOX, SettingsError, _content_valid, validate_start_options
 
 
 class MatchError(Exception):
@@ -281,6 +281,30 @@ def _section(name: str, values: dict[str, str | int | dict]) -> str:
     return "\n".join([*lines, "}"])
 
 
+_START_BOX_RECTS: dict[str, tuple[dict[str, float | int], dict[str, float | int]]] = {
+    "north_south": (
+        {"StartRectLeft": 0, "StartRectTop": 0, "StartRectRight": 1, "StartRectBottom": 0.25},
+        {"StartRectLeft": 0, "StartRectTop": 0.75, "StartRectRight": 1, "StartRectBottom": 1},
+    ),
+    "east_west": (
+        {"StartRectLeft": 0.75, "StartRectTop": 0, "StartRectRight": 1, "StartRectBottom": 1},
+        {"StartRectLeft": 0, "StartRectTop": 0, "StartRectRight": 0.25, "StartRectBottom": 1},
+    ),
+    "nw_se": (
+        {"StartRectLeft": 0, "StartRectTop": 0, "StartRectRight": 0.35, "StartRectBottom": 0.35},
+        {"StartRectLeft": 0.65, "StartRectTop": 0.65, "StartRectRight": 1, "StartRectBottom": 1},
+    ),
+    "ne_sw": (
+        {"StartRectLeft": 0.65, "StartRectTop": 0, "StartRectRight": 1, "StartRectBottom": 0.35},
+        {"StartRectLeft": 0, "StartRectTop": 0.65, "StartRectRight": 0.35, "StartRectBottom": 1},
+    ),
+    "full_map": (
+        {"StartRectLeft": 0, "StartRectTop": 0, "StartRectRight": 1, "StartRectBottom": 1},
+        {"StartRectLeft": 0, "StartRectTop": 0, "StartRectRight": 1, "StartRectBottom": 1},
+    ),
+}
+
+
 def build_script(map_name: str, game: str, players: list[Player], minutes: int, record_demo: bool = False, *,
                  extra_units: bool = False, start_options: dict | None = None) -> str:
     if type(record_demo) is not bool:
@@ -289,9 +313,17 @@ def build_script(map_name: str, game: str, players: list[Player], minutes: int, 
         raise MatchError("extra_units must be a boolean.")
     if not 0 < minutes <= 2147483647 // 1800 or not players or {p.ally for p in players} != {0, 1}:
         raise MatchError("Enter a positive time limit and at least one AI on each side.")
+    start_box = DEFAULT_START_BOX
+    if start_options is not None:
+        try:
+            validate_start_options(start_options)
+        except SettingsError as error:
+            raise MatchError(str(error)) from error
+        start_box = start_options.get("start_box", DEFAULT_START_BOX)
+    start_pos_type = 0 if start_box == "default" else 1 if start_box == "random" else 2
     lines = [
         "[GAME]", "{", f"MapName={_value(map_name)};", f"GameType={_value(game)};",
-        "StartPosType=0;", "GameStartDelay=0;", "IsHost=1;", "OnlyLocal=1;", "HostIP=127.0.0.1;",
+        f"StartPosType={start_pos_type};", "GameStartDelay=0;", "IsHost=1;", "OnlyLocal=1;", "HostIP=127.0.0.1;",
         "HostPort=0;", "NumPlayers=1;", "NumUsers=1;", "NoHelperAIs=0;",
         "MyPlayerName=EditorHost;", f"RecordDemo={int(record_demo)};",
         _section("PLAYER0", {"Name": "EditorHost", "Spectator": 1}),
@@ -309,7 +341,10 @@ def build_script(map_name: str, game: str, players: list[Player], minutes: int, 
             "RGBColor": "0.2 0.4 1" if player.ally == 0 else "1 0.2 0.2",
         }))
     for ally in (0, 1):
-        lines.append(_section(f"ALLYTEAM{ally}", {"NumAllies": 0}))
+        ally_fields: dict[str, int | float] = {"NumAllies": 0}
+        if start_box in _START_BOX_RECTS:
+            ally_fields.update(_START_BOX_RECTS[start_box][ally])
+        lines.append(_section(f"ALLYTEAM{ally}", ally_fields))
     options = {
         "MinSpeed": 20, "MaxSpeed": 20, "experimentallegionfaction": 1,
         "debugcommands": f"{minutes * 60 * 30}:quitforce",
@@ -317,10 +352,6 @@ def build_script(map_name: str, game: str, players: list[Player], minutes: int, 
     if extra_units:
         options["experimentalextraunits"] = 1
     if start_options is not None:
-        try:
-            validate_start_options(start_options)
-        except SettingsError as error:
-            raise MatchError(str(error)) from error
         options.update({
             "startmetal": start_options["starting_metal"],
             "startenergy": start_options["starting_energy"],
@@ -590,7 +621,7 @@ def _ai_telemetry() -> dict:
 def _count_script_diagnostic(team: dict, message: str) -> None:
     # A successful load contains an arbitrary filesystem path, which may itself
     # include words such as "failed" or "missing".
-    if message.lstrip().casefold().startswith("load script:"):
+    if message.lstrip().casefold().startswith(("load script:", "load profile:")):
         return
     if _AI_COMPILE_ERROR.search(message) or _AI_RUNTIME_ERROR.search(message):
         team["ai_script_errors"] += 1
@@ -605,6 +636,10 @@ def _ai_event(team: dict, message: str) -> None:
         parts = script.split("/")
         if len(parts) >= 2:
             team["profile_loaded"] = parts[-2]
+    elif message.casefold().startswith("load profile:"):
+        tokens = message.split(":", 1)[1].strip().split()
+        if tokens:
+            team["profile_loaded"] = tokens[0][:100]
     elif factory := _FACTORY.match(message):
         team["factory"] = factory[1][:500]
     elif opener := _OPENER.match(message):
@@ -753,6 +788,8 @@ def _smoke_load_errors(text: str, players: list[Player]) -> list[str]:
         path = match.group(2).strip().replace("\\", "/").casefold().split("/")
         if len(path) >= 2:
             loads.add((match.group(1).casefold(), path[-2]))
+    for match in re.finditer(r"Skirmish AI <([^>\r\n]+)>: Load profile:[ \t]*([^\s\r\n]+)", text, re.IGNORECASE):
+        loads.add((match.group(1).casefold(), match.group(2).casefold()))
     for tag, profile in sorted(expected):
         if (tag, profile) not in loads:
             errors.append(f"{tag}, profile {profile}: no script load was found.")

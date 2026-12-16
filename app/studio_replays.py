@@ -69,6 +69,12 @@ def _setup(data: bytes) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
                 fields = game
             elif len(stack) == 2 and stack[0] == "game":
                 fields = roster.get(stack[1])
+            elif (len(stack) == 3 and stack[0] == "game"
+                  and stack[1].startswith("ai") and stack[2] == "options"):
+                fields = roster.get(stack[1])
+                if fields is not None:
+                    fields[f"option:{key.casefold()}"] = (quoted if quoted is not None else plain).strip()
+                    fields = None
             if fields is not None:
                 fields[key.casefold()] = (quoted if quoted is not None else plain).strip()
         elif section is not None or brace is not None or key is not None:
@@ -84,7 +90,7 @@ def _slot(value: str | None) -> int | None:
     return None
 
 
-def _roster(sections: dict[str, dict[str, str]]) -> list[dict]:
+def _roster(sections: dict[str, dict[str, str]], *, include_bot_details: bool = False) -> list[dict]:
     slots = []
     for section, values in sections.items():
         kind, index = _SECTION.fullmatch(section).groups()
@@ -96,8 +102,13 @@ def _roster(sections: dict[str, dict[str, str]]) -> list[dict]:
     teams = {}
     for slot, kind, values in slots:
         if kind == "team":
-            teams[slot] = {"team": len(teams), "ally_team": allies.get(_slot(values.get("allyteam", "0"))),
-                           "faction": values.get("side", "")[:60], "players": [], "bots": []}
+            team_entry = {
+                "team": len(teams), "ally_team": allies.get(_slot(values.get("allyteam", "0"))),
+                "faction": values.get("side", "")[:60], "players": [], "bots": [],
+            }
+            if include_bot_details:
+                team_entry["bot_details"] = []
+            teams[slot] = team_entry
     for index, kind, values in slots:
         if kind not in {"player", "ai"}:
             continue
@@ -107,9 +118,24 @@ def _roster(sections: dict[str, dict[str, str]]) -> list[dict]:
         if kind == "player" and values.get("spectator", "0").casefold() in {"0", "false", ""}:
             team["players"].append((values.get("name") or f"Player {index + 1}")[:160])
         elif kind == "ai":
-            team["bots"].append((values.get("name") or values.get("shortname") or "AI")[:160])
+            bot_name = (values.get("name") or values.get("shortname") or "AI")[:160]
+            team["bots"].append(bot_name)
+            if include_bot_details:
+                team["bot_details"].append({
+                    "name": bot_name,
+                    "short_name": (values.get("shortname") or "")[:120],
+                    "version": (values.get("version") or "")[:80],
+                    "profile": (values.get("option:profile") or values.get("profile") or "")[:120],
+                })
     return sorted((team for team in teams.values() if team["ally_team"] is not None and (team["players"] or team["bots"])),
                   key=lambda team: (team["ally_team"], team["team"]))
+
+
+def _unpack_sample(raw: bytes) -> tuple[int, dict[str, float | None]]:
+    frame, *values = _TEAM_SAMPLE.unpack(raw)
+    return frame, {
+        key: value if math.isfinite(value) else None for key, value in zip(_STAT_NAMES, values)
+    }
 
 
 def _team_totals(stream, teams: list[dict], num_teams: int, size: int) -> None:
@@ -121,16 +147,44 @@ def _team_totals(stream, teams: list[dict], num_teams: int, size: int) -> None:
         if not count:
             continue
         stream.seek((count - 1) * _TEAM_SAMPLE.size, os.SEEK_CUR)
-        frame, *values = _TEAM_SAMPLE.unpack(_read_exact(stream, _TEAM_SAMPLE.size))
+        frame, stats = _unpack_sample(_read_exact(stream, _TEAM_SAMPLE.size))
         if index in by_team and frame >= 0:
             by_team[index]["sample_seconds"] = frame / 30  # Recoil simulation frames per second
-            by_team[index]["stats"] = {
-                key: value if math.isfinite(value) else None for key, value in zip(_STAT_NAMES, values)
-            }
+            by_team[index]["stats"] = stats
 
 
-def _read_replay(root: Path, filename: str, *, details: bool = False) -> dict | None:
-    with open_artifact(root, "data", "demos", filename) as raw, gzip.GzipFile(fileobj=raw) as stream:
+def _team_series(stream, teams: list[dict], num_teams: int, size: int) -> None:
+    counts = struct.unpack(f"<{num_teams}I", _read_exact(stream, num_teams * 4))
+    if num_teams * 4 + sum(counts) * _TEAM_SAMPLE.size != size:
+        raise ValueError("Invalid replay team statistics.")
+    by_team = {team["team"]: team for team in teams}
+    for index, count in enumerate(counts):
+        if not count:
+            continue
+        if index not in by_team:
+            stream.seek(count * _TEAM_SAMPLE.size, os.SEEK_CUR)
+            continue
+        series = []
+        last_frame = None
+        last_stats = None
+        for _ in range(count):
+            frame, stats = _unpack_sample(_read_exact(stream, _TEAM_SAMPLE.size))
+            if frame >= 0:
+                series.append({"seconds": frame / 30, "stats": stats})
+                last_frame = frame
+                last_stats = stats
+        if series:
+            by_team[index]["series"] = series
+            by_team[index]["sample_seconds"] = last_frame / 30
+            by_team[index]["stats"] = last_stats
+
+
+def read_replay_artifact(
+    base: Path, *parts: str, details: bool = False, include_series: bool = False,
+    include_ai_only: bool = False, include_bot_details: bool = False,
+) -> dict | None:
+    """Read a local .sdfz replay file safely under a trusted base directory."""
+    with open_artifact(base, *parts) as raw, gzip.GzipFile(fileobj=raw) as stream:
         (magic, version, header_size, engine, game_id, timestamp, script_size, stream_size, game_time,
          _wall_time, num_players, player_size, player_elem_size, num_teams, team_size, team_elem_size,
          _stat_period, winners_size) = _HEADER.unpack(_read_exact(stream, _HEADER.size))
@@ -143,24 +197,31 @@ def _read_replay(root: Path, filename: str, *, details: bool = False) -> dict | 
             raise ValueError("Invalid or incomplete replay header.")
         stream.seek(header_size)
         game, sections = _setup(_read_exact(stream, script_size))
-        teams = _roster(sections)
+        teams = _roster(sections, include_bot_details=include_bot_details)
         sides: dict[int, dict] = {}
         for team in teams:
             side = sides.setdefault(team["ally_team"], {"ally_team": team["ally_team"], "players": [], "bots": []})
             side["players"].extend(team["players"])
             side["bots"].extend(team["bots"])
+            if include_bot_details:
+                side.setdefault("bot_details", []).extend(team.get("bot_details", []))
+                if team.get("faction"):
+                    factions = side.setdefault("factions", [])
+                    if team["faction"] not in factions:
+                        factions.append(team["faction"])
         human_sides = sum(bool(side["players"]) for side in sides.values())
-        if not human_sides or len(sides) < 2:
+        if len(sides) < 2 or (not include_ai_only and not human_sides):
             return None
         has_stats = (stream_size <= _MAX_STREAM and num_teams > 0 and team_elem_size == _TEAM_SAMPLE.size
                      and team_size > num_teams * 4 and num_players >= 0 and player_elem_size > 0
                      and player_size == num_players * player_elem_size)
+        mode = "pvp" if human_sides > 1 else ("vs-ai" if human_sides == 1 else "ai-vs-ai")
         replay = {
-            "filename": filename, "game_id": game_id.hex() if any(game_id) else None, "timestamp": timestamp,
+            "filename": parts[-1], "game_id": game_id.hex() if any(game_id) else None, "timestamp": timestamp,
             "map": game["mapname"][:512], "game": game.get("gametype", "")[:256],
             "engine": engine.split(b"\0", 1)[0].decode("utf-8", errors="replace"),
             "game_seconds": game_time or None, "sides": list(sides.values()), "has_stats": has_stats,
-            "mode": "pvp" if human_sides > 1 else "vs-ai",
+            "mode": mode,
         }
         if details:
             replay.update(teams=teams, winners=None)
@@ -169,7 +230,10 @@ def _read_replay(root: Path, filename: str, *, details: bool = False) -> dict | 
                     stream.seek(header_size + script_size + stream_size)
                     winners = list(_read_exact(stream, winners_size))
                     stream.seek(player_size, os.SEEK_CUR)
-                    _team_totals(stream, teams, num_teams, team_size)
+                    if include_series:
+                        _team_series(stream, teams, num_teams, team_size)
+                    else:
+                        _team_totals(stream, teams, num_teams, team_size)
                     # Reading through the gzip footer verifies the streamed data and its checksum.
                     if stream.read(1):
                         raise ValueError("Unexpected data after replay statistics.")
@@ -179,8 +243,13 @@ def _read_replay(root: Path, filename: str, *, details: bool = False) -> dict | 
                     for team in teams:
                         team.pop("stats", None)
                         team.pop("sample_seconds", None)
+                        team.pop("series", None)
                     replay["has_stats"] = False
         return replay
+
+
+def _read_replay(root: Path, filename: str, *, details: bool = False) -> dict | None:
+    return read_replay_artifact(root, "data", "demos", filename, details=details)
 
 
 class ReplayHistory:
@@ -190,15 +259,21 @@ class ReplayHistory:
         self._lock = threading.Lock()
         self._root: Path | None = None
         self._index: dict[str, tuple[tuple[int, ...], dict | None, bool]] = {}
+        self._all_root: Path | None = None
+        self._all_index: dict[str, tuple[tuple[int, ...], dict | None, bool]] = {}
 
-    def _scan(self, root: Path) -> tuple[list[dict], bool, int]:
+    def _scan(self, root: Path, *, include_ai_only: bool = False) -> tuple[list[dict], bool, int]:
         with self._lock:
-            if root != self._root:
-                self._root, self._index = root, {}
+            index_attr = "_all_index" if include_ai_only else "_index"
+            root_attr = "_all_root" if include_ai_only else "_root"
+            if root != getattr(self, root_attr):
+                setattr(self, root_attr, root)
+                setattr(self, index_attr, {})
+            index = getattr(self, index_attr)
             try:
                 artifact_stat(root, "data", "demos", directory=True)
             except FileNotFoundError:
-                self._index = {}
+                setattr(self, index_attr, {})
                 return [], False, 0
             current = {}
             with os.scandir(root / "data" / "demos") as files:
@@ -213,16 +288,20 @@ class ReplayHistory:
                             or getattr(source, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
                         continue
                     signature = (source.st_size, source.st_mtime_ns, source.st_ctime_ns, source.st_ino)
-                    cached = self._index.get(entry.name)
+                    cached = index.get(entry.name)
                     # BAR may still have a new file open when the scan first sees it.
                     if cached and signature == cached[0] and not cached[2]:
                         current[entry.name] = cached
                         continue
                     try:
-                        current[entry.name] = (signature, _read_replay(root, entry.name), False)
+                        replay = read_replay_artifact(
+                            root, "data", "demos", entry.name,
+                            include_ai_only=include_ai_only, include_bot_details=include_ai_only,
+                        )
+                        current[entry.name] = (signature, replay, False)
                     except _READ_ERRORS:
                         current[entry.name] = (signature, None, True)
-            self._index = current
+            setattr(self, index_attr, current)
         def preference(row):
             return row["has_stats"], row["game_seconds"] or 0, row["filename"]
 
@@ -236,6 +315,41 @@ class ReplayHistory:
                 if previous is None or preference(game) > preference(previous):
                     unique[key] = game
         return list(unique.values()), True, skipped
+
+    def scan_all(self, root: Path | None) -> tuple[list[dict], bool, int]:
+        """Return all readable .sdfz replays (including AI-vs-AI) under root/data/demos."""
+        if root is None:
+            return [], False, 0
+        return self._scan(root, include_ai_only=True)
+
+    def list_all(
+        self, root: Path | None, *, offset: int = 0, limit: int = 50,
+        query: str = "", mode: str = "", map_name: str = "",
+    ) -> dict:
+        if offset < 0 or not 1 <= limit <= 100 or mode not in {"", "pvp", "vs-ai", "ai-vs-ai"} or len(query) > 256:
+            raise ValueError("Invalid replay filter or page size.")
+        games, found, skipped = self.scan_all(root)
+        terms = query.casefold().split()
+        map_needle = map_name.casefold().strip()
+        matches = []
+        for game in games:
+            if mode and game["mode"] != mode:
+                continue
+            if map_needle and map_needle not in game["map"].casefold():
+                continue
+            names = [name for side in game["sides"] for name in side["players"] + side["bots"]]
+            for side in game["sides"]:
+                for bot in side.get("bot_details", []):
+                    for value in (bot.get("short_name"), bot.get("profile")):
+                        if value:
+                            names.append(value)
+            haystack = " ".join([game["map"], *names]).casefold()
+            if all(term in haystack for term in terms):
+                matches.append({key: value for key, value in game.items() if key != "game_id"})
+        matches.sort(key=lambda game: (game["timestamp"], game["filename"]), reverse=True)
+        return {"games": matches[offset:offset + limit], "total": len(matches), "skipped": skipped,
+                "source": "ready" if found else "missing" if root is not None else "unconfigured",
+                "next_offset": offset + limit if offset + limit < len(matches) else None}
 
     def page(self, root: Path | None, *, offset: int, limit: int, query: str, mode: str) -> dict:
         if not 1 <= limit <= 100 or mode not in {"", "pvp", "vs-ai"} or len(query) > 256:

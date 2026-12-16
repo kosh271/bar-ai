@@ -92,11 +92,11 @@ class StudioServerTests(unittest.TestCase):
         }
         return json.dumps(metadata).encode() + b"\n" + source
 
-    def test_cpp_source_tools_are_bound_to_the_selected_profile_and_snapshot_only_sources(self):
+    def test_cpp_source_tools_are_bound_to_the_selected_project_and_snapshot_only_sources(self):
         from app import cpp_workspace, projects
 
         selected = "/api/cpp/selected"
-        key = {"project": "ExampleAI", "profile": "hard"}
+        key = {"project": "ExampleAI"}
         project = self.projects / key["project"]
         profile = projects._profile_path(project, "hard")
         other = projects.clone_profile(project, "Other", "hard")
@@ -104,19 +104,20 @@ class StudioServerTests(unittest.TestCase):
         unchanged = config.read_bytes()
         self.assertEqual(self._request(selected)[0], 400)
         self.assertEqual(self._request("/api/preferences", method="POST", body={
-            "workspace": key,
+            "workspace": {**key, "profile": "hard"},
         })[0], 200)
         self.assertEqual(self._request(selected, token=False)[0], 401)
         self.assertFalse(self._request(selected)[1]["enabled"])
-        self.assertEqual(self._request(selected, method="POST", body={**key, "profile": "other", "action": "enable"})[0], 400)
+        self.assertEqual(self._request(selected, method="POST", body={**key, "profile": "hard", "action": "enable"})[0], 400)
+        self.assertEqual(self._request(selected, method="POST", body={"project": "OtherAI", "action": "enable"})[0], 400)
         status, result, _ = self._request(selected, method="POST", body={**key, "action": "enable"})
         self.assertEqual((status, result["enabled"], result["valid"]), (200, True, True))
         self.assertGreater(result["source_files"], 400)
-        self.assertTrue((profile / "cpp").is_dir())
+        self.assertTrue((project / "cpp").is_dir())
+        self.assertFalse((profile / "cpp").exists())
         self.assertFalse((other / "cpp").exists())
-        self.assertFalse((project / "cpp").exists())
         self.assertEqual(self._request(selected, method="POST", body={**key, "action": "enable"})[0], 400)
-        source_query = selected + "?project=ExampleAI&profile=hard&action=read&path="
+        source_query = selected + "?project=ExampleAI&action=read&path="
         self.assertEqual(self._request(source_query + "../project.json")[0], 400)
         source = self._request(source_query + "CMakeLists.txt")[1]
         replacement = {**key, "action": "save", "path": source["path"], "sha256": source["sha256"],
@@ -126,26 +127,26 @@ class StudioServerTests(unittest.TestCase):
         vendor_path = "src/lib/angelscript/source/as_callfunc_arm.cpp"
         vendor = self._request(source_query + vendor_path)[1]
         self.assertEqual(vendor["encoding"], "latin-1")
-        encoded = (profile / "cpp" / vendor_path).read_bytes()
+        encoded = (project / "cpp" / vendor_path).read_bytes()
         vendor_edit = "\n// MCP edit\n"
         self.assertEqual(self._request(selected, method="POST", body={
             **key, "action": "save", "path": vendor_path, "sha256": vendor["sha256"],
             "text": vendor["text"] + vendor_edit,
         })[0], 200)
-        self.assertEqual((profile / "cpp" / vendor_path).read_bytes(), encoded + vendor_edit.encode("ascii"))
+        self.assertEqual((project / "cpp" / vendor_path).read_bytes(), encoded + vendor_edit.encode("ascii"))
         self.assertEqual(config.read_bytes(), unchanged)
         with tempfile.TemporaryDirectory(dir=self.settings.parent) as scratch:
             first, second = Path(scratch) / "one.zip", Path(scratch) / "two.zip"
-            captured = cpp_workspace.capture(profile)
+            captured = cpp_workspace.capture(project)
             cpp_workspace.write_snapshot(captured, first)
-            cpp_workspace.write_snapshot(cpp_workspace.capture(profile), second)
+            cpp_workspace.write_snapshot(cpp_workspace.capture(project), second)
             self.assertEqual(first.read_bytes(), second.read_bytes())
         latest = self._request(source_query + "CMakeLists.txt")[1]
         replacement.update(sha256=latest["sha256"], text=latest["text"] + "# exceeds workspace limit\n")
         with patch.object(projects, "MAX_WORKSPACE_BYTES", sum(len(data) for data in captured.values()) + 1):
             self.assertEqual(self._request(selected, method="POST", body=replacement)[0], 400)
         self.assertEqual(self._request(source_query + "CMakeLists.txt")[1]["sha256"], latest["sha256"])
-        (profile / "cpp" / "CMakeCache.txt").touch()
+        (project / "cpp" / "CMakeCache.txt").touch()
         invalid = self._request(selected)[1]
         self.assertFalse(invalid["valid"])
         self.assertIn("CMakeCache.txt", invalid["error"])
@@ -153,16 +154,14 @@ class StudioServerTests(unittest.TestCase):
     def test_cpp_dll_is_rebuilt_and_activated_for_the_ai_only_after_success(self):
         from app import installation, native_build, native_runtime, profile_exchange, project_archive, projects
 
-        key = {"project": "ExampleAI", "profile": "hard"}
+        key = {"project": "ExampleAI"}
         project = self.projects / key["project"]
         hard = project / "profiles" / "hard"
         other = projects.clone_profile(project, "Legacy", "hard")
-        native_runtime.set_runtime(project, hard, None, stock=True)
-        upload = "/api/runtime/attach?project=ExampleAI&profile=legacy"
-        self.assertEqual(self._request(upload, method="POST", body=self._native_source_upload())[0], 200)
+        other_project = create_project(self.projects, "Other AI", self.projects.parent / "stock")
         self.assertEqual(self._request("/api/cpp", method="POST", body={**key, "action": "enable"})[0], 200)
         self.assertEqual(self._request("/api/preferences", method="POST", body={
-            "workspace": key,
+            "workspace": {**key, "profile": "hard"},
         })[0], 200)
         compiling, cancelled = threading.Event(), threading.Event()
         snapshots = []
@@ -212,9 +211,8 @@ class StudioServerTests(unittest.TestCase):
             complete(first)
             active = native_runtime.attached(project)
             self.assertTrue(active.from_cpp)
-            self.assertEqual(active.build["source_profile"], "hard")
-            self.assertEqual(native_runtime.effective(project, hard), active)
-            self.assertEqual(native_runtime.effective(project, other), active)
+            self.assertNotIn("source_profile", active.build)
+            self.assertEqual(native_runtime.effective(project), active)
             groups, pending = installation._deployments(project, "Example AI", "hard", native_build.ENGINE)
             self.assertFalse(pending)
             self.assertEqual([group.profiles for group in groups], [[("hard", "Hard"), ("legacy", "Legacy")]])
@@ -229,7 +227,7 @@ class StudioServerTests(unittest.TestCase):
             self.assertTrue(compiling.wait(8))
             start(expected_status=400)
             self.assertFalse(cancelled.is_set())
-            with (hard / "cpp" / "CMakeLists.txt").open("a", encoding="utf-8") as source:
+            with (project / "cpp" / "CMakeLists.txt").open("a", encoding="utf-8") as source:
                 source.write("\n# Save changes while the build is running\n")
             restarted = start(restart=running["id"])
             self.assertNotEqual(restarted["id"], running["id"])
@@ -238,10 +236,15 @@ class StudioServerTests(unittest.TestCase):
         newest = native_runtime.attached(project)
         self.assertNotEqual(newest.source_sha256, second.source_sha256)
         self.assertEqual(newest.dll.read_bytes()[-1], 5)
-        self.assertTrue(native_runtime.profile_attachment(hard)[1])
-        self.assertIsNotNone(native_runtime.profile_attachment(other)[0])
+        self.assertFalse(self._request("/api/cpp?project=ExampleAI")[1]["dll_stale"])
+        cmake = project / "cpp" / "CMakeLists.txt"
+        saved_cmake = cmake.read_bytes()
+        cmake.write_bytes(saved_cmake + b"\n# Edit after DLL build\n")
+        self.assertTrue(self._request("/api/cpp?project=ExampleAI")[1]["dll_stale"])
+        cmake.write_bytes(saved_cmake)
+        self.assertFalse(self._request("/api/cpp?project=ExampleAI")[1]["dll_stale"])
         self.assertEqual(set(path.name for path in newest.path.iterdir()), {"runtime.json", "SkirmishAI.dll", "source.zip"})
-        log_url = "/api/cpp/selected?project=ExampleAI&profile=hard&action=log&offset=0&id="
+        log_url = "/api/cpp/selected?project=ExampleAI&action=log&offset=0&id="
         log = self._request(log_url + restarted["id"])[1]
         self.assertEqual(log["text"], "Compiled fixture 5")
         self.assertEqual(self._request(log_url + first["id"])[1]["text"], "Compiled fixture 1")
@@ -249,43 +252,41 @@ class StudioServerTests(unittest.TestCase):
         self.assertEqual(self._request("/api/preferences", method="POST", body={
             "workspace": {**key, "profile": "legacy"},
         })[0], 200)
+        self.assertEqual(self._request(log_url + first["id"])[1]["text"], "Compiled fixture 1")
+        self.assertEqual(self._request("/api/preferences", method="POST", body={
+            "workspace": {"project": other_project.name, "profile": "hard"},
+        })[0], 200)
         self.assertEqual(self._request(log_url + first["id"])[0], 400)
-        self.assertEqual(self._request(log_url.replace("profile=hard", "profile=legacy") + first["id"])[0], 400)
+        self.assertEqual(self._request(log_url.replace("project=ExampleAI", f"project={other_project.name}") + first["id"])[0], 400)
         ai_zip = io.BytesIO()
         project_archive.write(project, ai_zip)
         with zipfile.ZipFile(ai_zip) as archive:
-            self.assertIn("profiles/hard/cpp/CMakeLists.txt", archive.namelist())
+            self.assertIn("cpp/CMakeLists.txt", archive.namelist())
             self.assertEqual(archive.read("runtime/SkirmishAI.dll"), newest.dll.read_bytes())
         profile_zip = io.BytesIO()
         profile_exchange.write_archive(hard, profile_zip)
         with zipfile.ZipFile(profile_zip) as archive:
-            self.assertIn("cpp/CMakeLists.txt", archive.namelist())
-            self.assertFalse(any(name.startswith("runtime/") for name in archive.namelist()))
+            self.assertFalse(any(name.startswith(("cpp/", "runtime/")) for name in archive.namelist()))
         imported = profile_exchange.load_archive(project, "Round Trip", profile_zip)
-        self.assertEqual((imported / "cpp" / "CMakeLists.txt").read_bytes(), (hard / "cpp" / "CMakeLists.txt").read_bytes())
-        legacy_zip = io.BytesIO()
-        profile_exchange.write_archive(other, legacy_zip)
-        with zipfile.ZipFile(legacy_zip) as archive:
-            self.assertIn("runtime/source.zip", archive.namelist())
-            self.assertNotIn("runtime/SkirmishAI.dll", archive.namelist())
+        self.assertFalse((imported / "cpp").exists())
+        self.assertFalse((imported / "runtime").exists())
 
-    def test_native_runtime_upload_and_profile_overrides(self):
+    def test_native_runtime_upload_and_remove_at_project_level(self):
         target = "/api/runtime?project=ExampleAI"
-        profile = target + "&profile=hard"
         upload = "/api/runtime/attach?project=ExampleAI"
         blob = self._native_source_upload()
         self.assertEqual(self._request(target, token=False)[0], 401)
         self.assertEqual(self._request(upload, method="POST", body=blob, token=False)[0], 401)
-        self.assertEqual(self._request(profile)[1]["scope"], "stock")
+        self.assertEqual(self._request(target + "&profile=hard")[0], 400)
+        self.assertEqual(self._request(upload + "&profile=hard", method="POST", body=blob)[0], 400)
+        self.assertEqual(self._request(target)[1]["scope"], "stock")
         self.assertEqual(self._request(upload, method="POST", body=blob[:-1])[0], 400)
         self.assertEqual(self._request(target)[1]["scope"], "stock")
         status, project, _ = self._request(upload, method="POST", body=blob)
         self.assertEqual((status, project["scope"], project["runtime"]["state"]), (200, "project", "source_only"))
-        self.assertEqual(self._request(profile)[1]["runtime"], project["runtime"])
-        payload = {"project": "ExampleAI", "profile": "hard", "action": "stock"}
-        self.assertEqual(self._request("/api/runtime", method="POST", body=payload)[1]["scope"], "stock")
-        self.assertIsNone(self._request(profile)[1]["runtime"])
-        self.assertEqual(self._request("/api/runtime", method="POST", body={**payload, "action": "inherit"})[1]["scope"], "project")
+        self.assertEqual(self._request("/api/runtime", method="POST", body={
+            "project": "ExampleAI", "profile": "hard", "action": "stock",
+        })[0], 400)
         self.assertEqual(self._request("/api/runtime", method="POST", body={"project": "ExampleAI", "action": "remove"})[1]["scope"], "stock")
 
     def test_native_build_does_not_publish_after_the_attachment_changes(self):
@@ -346,7 +347,7 @@ class StudioServerTests(unittest.TestCase):
                     break
                 time.sleep(0.02)
         self.assertEqual(build["state"], "completed", build)
-        current = self._request("/api/runtime?project=ExampleAI&profile=hard")[1]["runtime"]
+        current = self._request("/api/runtime?project=ExampleAI")[1]["runtime"]
         self.assertEqual(current["source_sha256"], original["source_sha256"])
         self.assertEqual(current["dll_sha256"], digest)
         self.assertEqual(current["build"]["dll_sha256"], digest)
@@ -379,21 +380,17 @@ class StudioServerTests(unittest.TestCase):
                 time.sleep(0.02)
         self.assertEqual(job["state"], "cancelled")
 
-    def test_merge_preview_tracks_and_carries_the_preferred_runtime(self):
+    def test_merge_preview_tracks_ai_runtime_without_copying_to_profile(self):
         project = "ExampleAI"
-        self.assertEqual(self._request("/api/clone", method="POST", body={
-            "project": project, "profile": "hard", "name": "Stock profile",
-        })[0], 200)
-        self.assertEqual(self._request("/api/runtime", method="POST", body={
-            "project": project, "profile": "stock-profile", "action": "stock",
-        })[0], 200)
+        create_project(self.projects, "Stock AI", self.projects.parent / "stock")
         upload = f"/api/runtime/attach?project={project}"
         self.assertEqual(self._request(upload, method="POST", body=self._native_source_upload())[0], 200)
-        request = {"project": project, "profile": "hard", "other_project": project,
-                   "other_profile": "stock-profile", "prefer": "selected"}
+        request = {"project": project, "profile": "hard", "other_project": "StockAI",
+                   "other_profile": "hard", "prefer": "selected"}
         status, preview, _ = self._request("/api/profile/merge-preview", method="POST", body=request)
         self.assertEqual(status, 200)
         self.assertTrue(preview["runtime"]["differs"])
+        self.assertTrue(preview["runtime"]["ai"])
         self.assertIsNotNone(preview["runtime"]["selected"])
         self.assertEqual(self._request(upload, method="POST", body=self._native_source_upload("second"))[0], 200)
         self.assertEqual(self._request("/api/profile/merge", method="POST", body={
@@ -404,8 +401,9 @@ class StudioServerTests(unittest.TestCase):
             **request, "name": "Combined", "revision": preview["revision"],
         })
         self.assertEqual(status, 200)
-        _, result, _ = self._request(f"/api/runtime?project={project}&profile=combined")
-        self.assertEqual((result["scope"], result["runtime"]), ("profile", preview["runtime"]["selected"]))
+        self.assertFalse((self.projects / project / "profiles" / "combined" / "runtime").exists())
+        _, result, _ = self._request(f"/api/runtime?project={project}")
+        self.assertEqual((result["scope"], result["runtime"]), ("project", preview["runtime"]["selected"]))
 
     def test_invalid_workspace_entries_leave_healthy_profiles_accessible(self):
         (self.projects / "Scratch").mkdir()
@@ -848,6 +846,10 @@ class StudioServerTests(unittest.TestCase):
             self.assertEqual(self._request(start_path, method="POST", body=spec)[0], 200)
             self.assertEqual(start.call_args.kwargs["limit_mode"], "faction_pairings")
             self.assertEqual(start.call_args.kwargs["games_per_faction_pair"], 3)
+            spec.pop("games_per_faction_pair")
+            spec.update(limit_mode="full_coverage")
+            self.assertEqual(self._request(start_path, method="POST", body=spec)[0], 200)
+            self.assertEqual(start.call_args.kwargs["limit_mode"], "full_coverage")
         self.assertEqual(self._request("/api/experiment/history")[1], {"experiments": []})
         self.assertEqual(self._request("/api/experiment/pause", method="POST", body={"id": "e", "paused": 1})[0], 400)
         self.assertEqual(self._request("/api/experiment/pause", method="POST", body={"paused": True})[0], 400)
@@ -1039,6 +1041,21 @@ class StudioServerTests(unittest.TestCase):
         self.assertEqual(self._request("/api/preferences", method="POST", body=payload)[0], 200)
         self.assertEqual(self._request("/api/state")[1]["preferences"], payload)
         invalid = {"tournament": {**draft, "games_per_faction_pair": True}}
+        self.assertEqual(self._request("/api/preferences", method="POST", body=invalid)[0], 400)
+
+    def test_start_box_preferences_round_trip_and_validate(self):
+        start_options = {
+            "starting_metal": 2000, "starting_energy": 5000,
+            "starter_base": True, "build_turret": True, "start_box": "east_west",
+        }
+        draft = {
+            "game": "Game", "maps": ["Map"], "minutes": 12, "game_limit": 24, "seconds_limit": None,
+            "players": [], "start_options": start_options,
+        }
+        payload = {"tournament": draft}
+        self.assertEqual(self._request("/api/preferences", method="POST", body=payload)[0], 200)
+        self.assertEqual(self._request("/api/state")[1]["preferences"], payload)
+        invalid = {"tournament": {**draft, "start_options": {**start_options, "start_box": "invalid"}}}
         self.assertEqual(self._request("/api/preferences", method="POST", body=invalid)[0], 400)
 
     def test_closing_one_tab_keeps_server_open_until_last_tab_closes(self):
@@ -1463,7 +1480,7 @@ class StudioServerTests(unittest.TestCase):
                 body={"bar_root": "C:/BAR", "source": source.label, "name": "Fresh AI"},
             )
             self.assertEqual(status, 200)
-            self.assertEqual(response, {"project": "FreshAI", "name": "Fresh AI"})
+            self.assertEqual(response, {"project": "FreshAI", "profile": "hard", "name": "Fresh AI"})
             self.assertEqual(discover.call_count, 2)
             self.assertEqual(listed.call_count, 2)
             extracted.assert_called_once_with(source, self.projects)
@@ -1483,6 +1500,113 @@ class StudioServerTests(unittest.TestCase):
             self.assertEqual(status, 400)
             self.assertIn("source is no longer available", error["error"])
             create.assert_not_called()
+
+    def test_create_project_with_scratch_template_initializes_minimal_cpp_project(self):
+        with patch("app.studio_server.StudioRequestHandler._initialize_history", return_value=None):
+            status, response, _ = self._request(
+                "/api/create-project", method="POST",
+                body={"template": "scratch", "name": "Scratch Bot"},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(response, {
+                "project": "ScratchBot",
+                "profile": "default",
+                "name": "Scratch Bot",
+            })
+            cpp_status_code, cpp_info, _ = self._request("/api/cpp?project=ScratchBot")
+            self.assertEqual(cpp_status_code, 200)
+            self.assertTrue(cpp_info["enabled"])
+            self.assertTrue(cpp_info["valid"])
+            self.assertEqual(self._request("/api/cpp?project=ScratchBot&profile=default")[0], 400)
+
+            bad_status, bad_error, _ = self._request(
+                "/api/create-project", method="POST",
+                body={"template": "unknown", "name": "Bad Bot"},
+            )
+            self.assertEqual(bad_status, 400)
+            self.assertIn("valid AI template", bad_error["error"])
+
+    def test_state_and_migrate_native_endpoints_detect_and_upgrade_legacy_projects(self):
+        # Modern project omits legacy_native
+        status, state, _ = self._request("/api/state")
+        self.assertEqual(status, 200)
+        self.assertNotIn("legacy_native", state["projects"][0])
+
+        # Add legacy per-profile cpp/ and stock override
+        project = self.projects / "ExampleAI"
+        hard = project / "profiles" / "hard"
+        (hard / "cpp" / "src").mkdir(parents=True)
+        (hard / "cpp" / "data").mkdir()
+        (hard / "cpp" / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.27)\n", encoding="utf-8")
+        (hard / "cpp" / "data" / "AIInfo.lua").write_text("return {}\n", encoding="utf-8")
+        (hard / "cpp" / "src" / "AIExport.cpp").write_text("int x = 1;\n", encoding="utf-8")
+        self._request("/api/clone", method="POST", body={"project": "ExampleAI", "profile": "hard", "name": "Easy"})
+        easy = project / "profiles" / "easy"
+        (easy / "profile.json").write_text(json.dumps({"name": "Easy", "native": "stock"}), encoding="utf-8")
+
+        for endpoint in ("/api/state", "/api/projects"):
+            code, payload, _ = self._request(endpoint)
+            self.assertEqual(code, 200)
+            legacy = payload["projects"][0]["legacy_native"]
+            self.assertTrue(legacy["can_auto_upgrade"])
+            self.assertEqual([item["key"] for item in legacy["profile_cpp"]], ["hard"])
+            self.assertEqual([item["key"] for item in legacy["stock_overrides"]], ["easy"])
+
+        # Auth and request validation
+        self.assertEqual(
+            self._request("/api/project/migrate-native", method="POST",
+                          body={"project": "ExampleAI", "action": "auto_upgrade"}, token=False)[0],
+            401,
+        )
+        self.assertEqual(
+            self._request("/api/project/migrate-native", method="POST",
+                          body={"project": "ExampleAI", "action": "auto_upgrade", "replace": "yes"})[0],
+            400,
+        )
+
+        # Refused while a native build is running for this project
+        self.server.runtime_builds.job = {"id": "b1", "project": "ExampleAI", "state": "running"}
+        try:
+            busy_status, busy_body, _ = self._request(
+                "/api/project/migrate-native", method="POST",
+                body={"project": "ExampleAI", "action": "auto_upgrade"},
+            )
+            self.assertEqual(busy_status, 400)
+            self.assertIn("running native build", busy_body["error"])
+        finally:
+            self.server.runtime_builds.job = None
+
+        # Auto-upgrade succeeds and clears legacy_native
+        up_status, up_body, _ = self._request(
+            "/api/project/migrate-native", method="POST",
+            body={"project": "ExampleAI", "action": "auto_upgrade"},
+        )
+        self.assertEqual(up_status, 200)
+        self.assertIsNone(up_body["legacy_native"])
+        self.assertTrue((project / "cpp" / "src" / "AIExport.cpp").is_file())
+        self.assertFalse((hard / "cpp").exists())
+        self.assertNotIn("legacy_native", self._request("/api/state")[1]["projects"][0])
+
+        # Split profile via endpoint creates a new project
+        (easy / "cpp" / "src").mkdir(parents=True)
+        (easy / "cpp" / "data").mkdir()
+        (easy / "cpp" / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.27)\n", encoding="utf-8")
+        (easy / "cpp" / "data" / "AIInfo.lua").write_text("return {}\n", encoding="utf-8")
+        (easy / "cpp" / "src" / "AIExport.cpp").write_text("int y = 2;\n", encoding="utf-8")
+        split_status, split_body, _ = self._request(
+            "/api/project/migrate-native", method="POST",
+            body={
+                "project": "ExampleAI",
+                "action": "split_profile",
+                "profile": "easy",
+                "name": "Easy Native",
+                "remove_from_source": True,
+            },
+        )
+        self.assertEqual(split_status, 200)
+        self.assertEqual(split_body["created_project"]["key"], "EasyNative")
+        self.assertEqual(split_body["removed_profile"], "easy")
+        self.assertTrue((self.projects / "EasyNative" / "cpp" / "src" / "AIExport.cpp").is_file())
 
 
 class StudioInstallSeriesHistoryTests(unittest.TestCase):

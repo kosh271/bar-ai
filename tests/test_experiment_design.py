@@ -49,6 +49,20 @@ class ExperimentDesignTests(unittest.TestCase):
         self.assertEqual(len(by_factions), 9)
         self.assertTrue(all(len(played_maps) == 2 for played_maps in by_factions.values()))
 
+    def test_full_coverage_plays_every_faction_pair_on_every_map_and_both_sides(self):
+        maps = ["Map A", "Map B", "Map C"]
+        games = list(matrix([candidate("v1"), candidate("v2")], maps, "tournament", full_coverage=True))
+        self.assertEqual(len(games), 1 * 9 * 3 * 2)
+        seen = Counter()
+        for i in range(0, len(games), 2):
+            map_name, first, second = games[i]
+            self.assertEqual(games[i + 1], (map_name, second, first))
+            seen[(map_name, first.id, first.player.faction, second.id, second.player.faction)] += 1
+        self.assertEqual(len(seen), 27)
+        self.assertTrue(all(count == 1 for count in seen.values()))
+        # First 6 games (3 mirrored pairs) already visit all 3 maps.
+        self.assertEqual({map_name for map_name, _, _ in games[:6]}, set(maps))
+
     def test_promotion_needs_a_majority_of_at_least_two_clean_pairs(self):
         entries = [candidate("v", eligible=True), candidate("b")]
         losing = [result("A", "v", "b", "side1"), result("A", "b", "v", "side1")]

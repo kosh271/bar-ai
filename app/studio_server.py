@@ -23,8 +23,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 from . import (
-    cpp_workspace, discovery, game_sources, installation, native_build, native_runtime, profile_exchange, profile_text,
-    project_archive, project_history, projects, unit_icons,
+    cpp_workspace, discovery, game_sources, installation, legacy_native, native_build, native_runtime,
+    profile_exchange, profile_text, project_archive, project_history, projects, replay_analysis, unit_icons,
 )
 from .headless import MatchError
 from .settings import (Settings, SettingsError, load_settings, load_studio_preferences, save_settings,
@@ -292,10 +292,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     return self._handle_error(error)
             if parsed.path in {"/api/replays", "/api/replays/details"}:
                 try:
-                    configured = load_settings(self.server.settings_path)
-                    root = Path(configured.bar_root).expanduser() if configured else discovery.default_root()
-                    if not configured and root is not None and not (root / "data").is_dir():
-                        root = None
+                    root = self._bar_root()
                     if parsed.path == "/api/replays/details":
                         fields = self._query_fields(parsed.query, "file")
                         return self._json(200, {"game": self.server.replay_history.details(root, fields["file"])})
@@ -311,6 +308,57 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         filters[field] = value[0]
                     offset, limit = self._page_values(query)
                     return self._json(200, self.server.replay_history.page(root, offset=offset, limit=limit, **filters))
+                except Exception as error:
+                    return self._handle_error(error)
+            if parsed.path == "/api/analysis/replays":
+                try:
+                    query = (
+                        urllib.parse.parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+                        if parsed.query else {}
+                    )
+                    allowed = {"source", "query", "mode", "map", "project", "profile", "has_demo_only", "offset", "limit"}
+                    if not set(query) <= allowed or any(len(values) != 1 for values in query.values()):
+                        raise ValueError("Unsupported or duplicate replay analysis filter parameter.")
+                    page_query = {k: query.pop(k) for k in ("offset", "limit") if k in query}
+                    offset, limit = self._page_values(page_query)
+                    has_demo_raw = query.get("has_demo_only", ["0"])[0]
+                    if has_demo_raw not in {"0", "1", "false", "true"}:
+                        raise ValueError("has_demo_only must be boolean.")
+                    return self._json(200, replay_analysis.list_replays(
+                        self.server.match_service.root,
+                        self._bar_root(),
+                        source=query.get("source", ["both"])[0],
+                        offset=offset,
+                        limit=limit,
+                        query=query.get("query", [""])[0],
+                        mode=query.get("mode", [""])[0],
+                        map_name=query.get("map", [""])[0],
+                        project=query["project"][0] or None if "project" in query else None,
+                        profile=query["profile"][0] or None if "profile" in query else None,
+                        has_demo_only=has_demo_raw in {"1", "true"},
+                    ))
+                except Exception as error:
+                    return self._handle_error(error)
+            if parsed.path == "/api/analysis/timeline":
+                try:
+                    query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+                    allowed = {"run_id", "file", "interval_seconds", "include_diagnostics"}
+                    if not set(query) <= allowed or any(len(values) != 1 for values in query.values()):
+                        raise ValueError("Unsupported or duplicate timeline query parameter.")
+                    interval_raw = query.get("interval_seconds", ["60"])[0]
+                    if not re.fullmatch(r"[0-9]{1,4}", interval_raw):
+                        raise ValueError("interval_seconds must be an integer.")
+                    diag_raw = query.get("include_diagnostics", ["1"])[0]
+                    if diag_raw not in {"0", "1", "false", "true"}:
+                        raise ValueError("include_diagnostics must be boolean.")
+                    return self._json(200, replay_analysis.analyze_timeline(
+                        self.server.match_service.root,
+                        self._bar_root(),
+                        run_id=query["run_id"][0] if "run_id" in query else None,
+                        replay_file=query["file"][0] if "file" in query else None,
+                        interval_seconds=int(interval_raw),
+                        include_diagnostics=diag_raw in {"1", "true"},
+                    ))
                 except Exception as error:
                     return self._handle_error(error)
             if parsed.path == "/api/match/history":
@@ -490,7 +538,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             "/api/save", "/api/clone", "/api/clone-project", "/api/sources",
             "/api/create-project", "/api/inspect", "/api/history", "/api/history/checkpoint", "/api/history/restore",
             "/api/history/diff",
-            "/api/project/manage", "/api/project/import",
+            "/api/project/manage", "/api/project/migrate-native", "/api/project/import",
             "/api/profile/merge-preview", "/api/profile/merge",
             "/api/runtime", "/api/runtime/job", "/api/cpp", "/api/cpp/selected",
             "/api/preferences",
@@ -501,6 +549,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             "/api/experiment/literal",
             "/api/experiment/start", "/api/experiment/pause", "/api/experiment/promote", "/api/storage",
             "/api/experiment/delete",
+            "/api/analysis/summarize", "/api/analysis/compare", "/api/analysis/search-logs",
         }:
             return self._error(404, "Unknown API endpoint.")
         try:
@@ -572,6 +621,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             if parsed.path == "/api/project/manage":
                 with self.server.write_lock:
                     return self._json(200, self._manage_project(payload))
+            if parsed.path == "/api/project/migrate-native":
+                with self.server.write_lock:
+                    return self._json(200, self._migrate_native(payload))
             if parsed.path in {"/api/profile/merge-preview", "/api/profile/merge"}:
                 try:
                     with self.server.write_lock:
@@ -738,6 +790,35 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         self._string(payload["id"], "id"),
                     ))
                 raise ValueError("Choose one saved experiment ID or request deletion of all experiment results.")
+            if parsed.path == "/api/analysis/summarize":
+                allowed = {
+                    "source", "experiment_id", "run_ids", "replay_files", "project", "profile",
+                    "map_name", "query", "mode", "faction", "focus", "min_seconds", "max_seconds",
+                    "checkpoints", "limit",
+                }
+                if not set(payload) <= allowed:
+                    raise ValueError("Unsupported summarize parameter.")
+                return self._json(200, replay_analysis.summarize_replays(
+                    self.server.match_service.root, self._bar_root(), **payload,
+                ))
+            if parsed.path == "/api/analysis/compare":
+                self._require_fields(payload, ("cohort_a", "cohort_b"))
+                if not set(payload) <= {"cohort_a", "cohort_b", "checkpoints"}:
+                    raise ValueError("Unsupported compare parameter.")
+                return self._json(200, replay_analysis.compare_cohorts(
+                    self.server.match_service.root, self._bar_root(), **payload,
+                ))
+            if parsed.path == "/api/analysis/search-logs":
+                allowed = {
+                    "run_ids", "experiment_id", "project", "profile", "map_name",
+                    "pattern", "preset", "ignore_case", "context_lines",
+                    "max_runs", "max_matches_per_run", "dedupe",
+                }
+                if not set(payload) <= allowed:
+                    raise ValueError("Unsupported search-logs parameter.")
+                return self._json(200, replay_analysis.search_match_logs(
+                    self.server.match_service.root, **payload,
+                ))
             if parsed.path == "/api/match/cancel":
                 expected = self._string(payload["id"], "id") if "id" in payload else None
                 return self._json(200, self.server.match_service.cancel(expected))
@@ -891,6 +972,12 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 }
                 if initialize_history:
                     entry["history_error"] = self._initialize_history(project)
+                try:
+                    legacy = legacy_native.inspect_project(project)
+                except (projects.ProjectError, OSError):
+                    legacy = None
+                if legacy is not None:
+                    entry["legacy_native"] = legacy
                 result.append(entry)
         return result
 
@@ -900,6 +987,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             "bar_root": configured.bar_root,
             "engine": configured.engine,
         }
+
+    def _bar_root(self) -> Path | None:
+        configured = load_settings(self.server.settings_path)
+        root = Path(configured.bar_root).expanduser() if configured else discovery.default_root()
+        if not configured and root is not None and not (root / "data").is_dir():
+            root = None
+        return root
 
     def _preferences_path(self) -> Path:
         return self.server.settings_path.with_name("studio-preferences.json")
@@ -977,17 +1071,31 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         return matches[0]
 
     def _create_project(self, payload: dict[str, Any]) -> dict[str, str]:
-        self._require_fields(payload, ("bar_root", "source", "name"))
-        name = self._string(payload["name"], "name")
-        source = self._stock_source(payload)
-        with game_sources.stock_directory(source, self.server.projects_root) as stock:
-            created = projects.create_project(
-                self.server.projects_root,
-                name,
-                stock,
-                source_label=source.label,
-            )
-        result = {"project": created.name, "name": name.strip()}
+        template = self._string(payload["template"], "template") if "template" in payload else "bar"
+        if template == "scratch":
+            if set(payload) - {"template", "name"}:
+                raise ValueError("Invalid fields for the from-scratch AI template.")
+            self._require_fields(payload, ("name",))
+            name = self._string(payload["name"], "name")
+            created = projects.create_scratch_project(self.server.projects_root, name)
+            default_profile = "default"
+        elif template == "bar":
+            if set(payload) - {"bar_root", "source", "name", "template"}:
+                raise ValueError("Invalid fields for creating an AI from BAR.")
+            self._require_fields(payload, ("bar_root", "source", "name"))
+            name = self._string(payload["name"], "name")
+            source = self._stock_source(payload)
+            with game_sources.stock_directory(source, self.server.projects_root) as stock:
+                created = projects.create_project(
+                    self.server.projects_root,
+                    name,
+                    stock,
+                    source_label=source.label,
+                )
+            default_profile = "hard"
+        else:
+            raise ValueError("Choose a valid AI template.")
+        result = {"project": created.name, "profile": default_profile, "name": name.strip()}
         error = self._initialize_history(created)
         if error:
             result["history_error"] = error
@@ -1023,11 +1131,36 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 projects.set_default_profile(project, profile)
             else:
                 projects.delete_profile(project, profile)
-                self.server.runtime_builds.cancel_for(project.name, profile)
                 profile = ""
         else:
             raise ValueError("Unknown project management action.")
         return {"project": project.name, "profile": profile}
+
+    def _migrate_native(self, payload: dict[str, Any]) -> dict[str, Any]:
+        allowed = {"project", "action", "profile", "replace", "confirm", "name", "remove_from_source"}
+        if not set(payload) <= allowed:
+            raise ValueError("Unknown legacy migration fields.")
+        self._require_fields(payload, ("project", "action"))
+        project = self._project(self._string(payload["project"], "project"))
+        action = self._string(payload["action"], "action")
+        job = self.server.runtime_builds.job
+        if job and job["state"] == "running" and job["project"] == project.name:
+            raise ValueError("Wait for or cancel the running native build before updating this project.")
+        profile = self._string(payload["profile"], "profile") if "profile" in payload else ""
+        name = self._string(payload["name"], "name") if "name" in payload else ""
+        for field in ("replace", "confirm", "remove_from_source"):
+            if field in payload and not isinstance(payload[field], bool):
+                raise ValueError(f"{field} must be a boolean.")
+        return legacy_native.migrate_project(
+            self.server.projects_root,
+            project,
+            action,
+            profile=profile,
+            replace=payload.get("replace", False),
+            confirm=payload.get("confirm", False),
+            name=name,
+            remove_from_source=payload.get("remove_from_source", False),
+        )
 
     @staticmethod
     def _page_values(query: dict[str, list[str]]) -> tuple[int, int]:
@@ -1069,16 +1202,15 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 profile = profile_exchange.load_archive(project, fields["name"], archive)
         return {"project": project.name, "profile": profile.name}
 
-    def _runtime_target(self, project_key: str, profile_key: str = "") -> tuple[Path, Path | None]:
-        project = self._project(self._string(project_key, "project"))
-        return project, projects._profile_path(project, profile_key) if profile_key else None
+    def _runtime_target(self, project_key: str) -> Path:
+        return self._project(self._string(project_key, "project"))
 
     @staticmethod
     def _runtime_query(query: str, *extra: str) -> dict[str, str]:
         values = urllib.parse.parse_qs(query, strict_parsing=True)
         required = {"project", *extra}
-        if not required <= set(values) <= required | {"profile"} or any(len(items) != 1 for items in values.values()):
-            raise ValueError("Supply a project and, optionally, one profile.")
+        if set(values) != required or any(len(items) != 1 for items in values.values()):
+            raise ValueError("Supply a project.")
         return {key: items[0] for key, items in values.items()}
 
     def _runtime_get(self, endpoint: str, query: str) -> None:
@@ -1103,12 +1235,12 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return self._json(200, {"tail": result["text"]})
         fields = self._runtime_query(query, *(("kind",) if endpoint == "/api/runtime/file" else ()))
         with self.server.write_lock:
-            project, profile = self._runtime_target(fields["project"], fields.get("profile", ""))
+            project = self._runtime_target(fields["project"])
             if endpoint == "/api/runtime":
-                return self._json(200, builds.status(project, profile))
+                return self._json(200, builds.status(project))
             if fields["kind"] not in {"dll", "source"}:
                 raise ValueError("Choose DLL or source.")
-            runtime = native_runtime.effective(project, profile)
+            runtime = native_runtime.attached(project)
             path = getattr(runtime, fields["kind"], None)
             if path is None:
                 return self._error(404, "The runtime does not include that file.")
@@ -1134,32 +1266,38 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         return {"text": data.decode("utf-8", errors="replace"), "total_bytes": size,
                 "next_offset": start + len(data) if start + len(data) < size else None}
 
-    def _cpp_target(self, fields: dict, *, selected: bool) -> tuple[Path, Path]:
+    def _cpp_target(self, fields: dict, *, selected: bool) -> Path:
         if selected:
             workspace = load_studio_preferences(self._preferences_path()).get("workspace", {})
-            if not workspace.get("project") or not workspace.get("profile"):
-                raise ValueError("Open an AI profile in Studio first.")
-            if fields and any(fields.get(key) != workspace[key] for key in ("project", "profile")):
-                raise ValueError("Studio's open profile changed. Check the selected profile before continuing.")
+            if not workspace.get("project"):
+                raise ValueError("Open an AI project in Studio first.")
+            if fields and fields.get("project") != workspace["project"]:
+                raise ValueError("Studio's open AI project changed. Check the selected project before continuing.")
             fields = workspace
-        project = self._project(self._string(fields["project"], "project"))
-        return project, projects._profile_path(project, self._string(fields["profile"], "profile"))
+        return self._project(self._string(fields["project"], "project"))
 
-    def _cpp_status(self, project: Path, profile: Path, *, selected: bool) -> dict:
-        enabled = cpp_workspace.enabled(profile)
+    def _cpp_status(self, project: Path) -> dict:
+        enabled = cpp_workspace.enabled(project)
         builds = self.server.runtime_builds
-        job = builds.cpp_job(project.name, profile.name, selected=selected)
+        job = builds.cpp_job(project.name)
         running = builds.job
-        result = {"project": project.name, "profile": profile.name, "enabled": enabled, "valid": False,
+        result = {"project": project.name, "enabled": enabled, "valid": False,
+                  "dll_stale": False,
                   "build": dict(job) if job else None,
                   "busy": bool(running and running["state"] == "running" and running is not job)}
         if enabled:
             try:
-                files = cpp_workspace.source_files(profile / cpp_workspace.DIRECTORY)
+                files = cpp_workspace.source_files(project / cpp_workspace.DIRECTORY)
             except (ValueError, OSError, projects.ProjectError) as error:
                 result["error"] = str(error)
             else:
                 result.update(valid=True, source_files=len(files))
+                try:
+                    runtime = native_runtime.attached(project)
+                except (OSError, projects.ProjectError):
+                    runtime = None
+                if runtime is not None and runtime.from_cpp and runtime.dll is not None and runtime.source is not None:
+                    result["dll_stale"] = not cpp_workspace.matches_source_archive(project, runtime.source, files=files)
         return result
 
     def _cpp_get(self, query: str, *, selected: bool) -> dict:
@@ -1168,50 +1306,49 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("Supply each C++ query field once.")
         fields = {key: value[0] for key, value in values.items()}
         action = fields.get("action", "status")
-        target = {"project", "profile"}
+        target = {"project"}
         allowed = {"status": target, "prerequisites": target | {"action"}}
         if selected:
             allowed.update(list=target | {"action"}, read=target | {"action", "path"},
                            log=target | {"action", "id", "offset"})
         if action not in allowed or (fields.keys() != allowed[action] and not (selected and not fields)):
-            raise ValueError("Supply a valid C++ query for the selected profile.")
+            raise ValueError("Supply a valid C++ query for the selected AI project.")
         with self.server.write_lock:
-            project, profile = self._cpp_target(fields, selected=selected)
+            project = self._cpp_target(fields, selected=selected)
             if action == "list":
-                return {"files": list(cpp_workspace.source_files(profile / cpp_workspace.DIRECTORY))}
+                return {"files": list(cpp_workspace.source_files(project / cpp_workspace.DIRECTORY))}
             if action == "read":
-                return cpp_workspace.read_file(profile, fields["path"])
+                return cpp_workspace.read_file(project, fields["path"])
             if action == "log":
                 job = self.server.runtime_builds.get_job(fields["id"])
                 offset = int(fields["offset"])
-                if (offset < 0 or not job.get("cpp")
-                        or (job["project"], job["profile"]) != (project.name, profile.name)):
-                    raise ValueError("Supply a C++ build ID for the open profile and a nonnegative offset.")
+                if offset < 0 or not job.get("cpp") or job["project"] != project.name:
+                    raise ValueError("Supply a C++ build ID for the open AI project and a nonnegative offset.")
                 return self._build_log(fields["id"], offset)
             if action == "status":
-                return self._cpp_status(project, profile, selected=selected)
-        return {"project": project.name, "profile": profile.name, "prerequisites": native_build.prerequisites()}
+                return self._cpp_status(project)
+        return {"project": project.name, "prerequisites": native_build.prerequisites()}
 
     def _cpp_post(self, payload: dict, *, selected: bool) -> dict:
-        fields = {"project", "profile", "action"}
-        self._require_fields(payload, ("project", "profile", "action"))
-        project, profile = self._cpp_target(payload, selected=selected)
+        fields = {"project", "action"}
+        self._require_fields(payload, ("project", "action"))
+        project = self._cpp_target(payload, selected=selected)
         action = payload["action"]
         if action == "enable" and payload.keys() == fields:
-            cpp_workspace.enable(profile)
+            cpp_workspace.enable(project)
         elif action == "build" and fields <= payload.keys() <= fields | {"restart"}:
             restart = self._string(payload["restart"], "restart") if "restart" in payload else ""
-            self.server.runtime_builds.start_cpp(project, profile, self.server.begin_request, self.server.end_request,
-                                                 restart=restart, selected=selected)
+            self.server.runtime_builds.start_cpp(project, self.server.begin_request, self.server.end_request,
+                                                 restart=restart)
         elif selected and action == "save" and payload.keys() == fields | {"path", "sha256", "text"}:
             relative = self._string(payload["path"], "path")
             revision = self._string(payload["sha256"], "sha256")
             if not re_full_sha256(revision) or not isinstance(payload["text"], str):
                 raise ValueError("Supply the source's SHA-256 revision and its full replacement text.")
-            return cpp_workspace.save_file(profile, relative, revision.lower(), payload["text"])
+            return cpp_workspace.save_file(project, relative, revision.lower(), payload["text"])
         else:
             raise ValueError("Choose a valid C++ action.")
-        return self._cpp_status(project, profile, selected=selected)
+        return self._cpp_status(project)
 
     def _runtime_attach(self, query: str) -> dict:
         fields = self._runtime_query(query)
@@ -1252,25 +1389,24 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         remaining -= len(chunk)
             bundle = native_runtime.create_bundle(staging / "runtime", **metadata, dll=paths[0], source=paths[1])
             with self.server.write_lock:
-                project, profile = self._runtime_target(fields["project"], fields.get("profile", ""))
-                native_runtime.set_runtime(project, profile, bundle.path)
-                return self.server.runtime_builds.status(project, profile)
+                project = self._runtime_target(fields["project"])
+                native_runtime.set_runtime(project, bundle.path)
+                return self.server.runtime_builds.status(project)
 
     def _runtime_action(self, payload: dict[str, Any]) -> dict:
         self._require_fields(payload, ("project", "action"))
-        if set(payload) - {"project", "profile", "action"}:
+        if set(payload) - {"project", "action"}:
             raise ValueError("Invalid native runtime action.")
-        profile_key = self._string(payload["profile"], "profile") if "profile" in payload else ""
-        project, profile = self._runtime_target(payload["project"], profile_key)
+        project = self._runtime_target(payload["project"])
         builds = self.server.runtime_builds
         action = payload["action"]
         if action == "build":
-            builds.start(project, profile, self.server.begin_request, self.server.end_request)
-        elif (profile is None and action == "remove") or (profile is not None and action in {"stock", "inherit"}):
-            native_runtime.set_runtime(project, profile, None, stock=action == "stock")
+            builds.start(project, self.server.begin_request, self.server.end_request)
+        elif action == "remove":
+            native_runtime.set_runtime(project, None)
         else:
             raise ValueError("Choose a valid native runtime action.")
-        return builds.status(project, profile)
+        return builds.status(project)
 
     def _merge_profile(self, payload: dict[str, Any], *, save: bool) -> dict[str, Any]:
         required = ("project", "profile", "other_project", "other_profile", "prefer")
@@ -1286,42 +1422,33 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         try:
             project = self._project(fields["project"])
             selected = projects._profile_path(project, fields["profile"])
-            other = projects._profile_path(self._project(fields["other_project"]), fields["other_profile"])
+            other_project = self._project(fields["other_project"])
+            other = projects._profile_path(other_project, fields["other_profile"])
             if selected == other:
                 raise ValueError("Choose two different profiles to merge.")
             sources = (selected, other) if fields["prefer"] == "selected" else (other, selected)
             preferred_files, other_files = (profile_exchange.read(source)[1] for source in sources)
-            preferred_runtime, other_runtime = (
-                native_runtime.effective(source.parent.parent, source) for source in sources
-            )
-            target_runtime = native_runtime.effective(project)
+            target_runtime = native_runtime.attached(project)
+            other_runtime = native_runtime.attached(other_project)
         except (projects.ProjectError, ValueError, OSError) as error:
             if save:
                 raise profile_exchange.StalePreview(stale) from error
             raise
         revision = profile_exchange.source_revision(preferred_files, other_files)
         runtime_ids = tuple(item.fingerprint if item is not None else "stock"
-                            for item in (preferred_runtime, other_runtime))
-        use_ai_runtime = bool((target_runtime and target_runtime.from_cpp) or
-                              (preferred_runtime and preferred_runtime.from_cpp))
-        active_runtime = target_runtime if use_ai_runtime else preferred_runtime
+                            for item in (target_runtime, other_runtime))
         if runtime_ids != ("stock", "stock"):
-            inputs = (revision, *runtime_ids)
-            if use_ai_runtime:
-                inputs += (active_runtime.fingerprint if active_runtime else "stock",)
-            revision = hashlib.sha256("\n".join(inputs).encode("ascii")).hexdigest()
+            revision = hashlib.sha256("\n".join((revision, *runtime_ids)).encode("ascii")).hexdigest()
         if save and fields["revision"] != revision:
             raise profile_exchange.StalePreview(stale)
         files, report = profile_exchange.merge(preferred_files, other_files)
         if not save:
             return {"files": report, "revision": revision,
-                    "runtime": {"selected": active_runtime.summary() if active_runtime else None,
+                    "runtime": {"selected": target_runtime.summary() if target_runtime else None,
                                 "differs": runtime_ids[0] != runtime_ids[1],
-                                **({"ai": True} if use_ai_runtime else {})},
+                                "ai": True},
                     "candidate": [{"path": path, "text": data.decode("utf-8")} for path, data in files.items()]}
-        created = profile_exchange.save_merge(
-            project, fields["name"], files, runtime=preferred_runtime, force_stock=preferred_runtime is None,
-        )
+        created = profile_exchange.save_merge(project, fields["name"], files)
         return {"project": project.name, "profile": created.name}
 
     @staticmethod

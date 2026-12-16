@@ -21,16 +21,32 @@ QUICKSTART_DEFAULTS = {
     "starting_metal": 2000, "starting_energy": 5000,
     "starter_base": True, "build_turret": True,
 }
+DEFAULT_START_BOX = "default"
+START_BOX_MODES = (
+    "default",
+    "north_south",
+    "east_west",
+    "nw_se",
+    "ne_sw",
+    "random",
+    "full_map",
+)
+_START_OPTION_REQUIRED = frozenset(QUICKSTART_DEFAULTS)
+_START_OPTION_ALLOWED = _START_OPTION_REQUIRED | {"start_box"}
 
 
 def validate_start_options(options: object) -> None:
-    if not isinstance(options, dict) or options.keys() != QUICKSTART_DEFAULTS.keys():
+    if not isinstance(options, dict) or not _START_OPTION_REQUIRED <= options.keys() <= _START_OPTION_ALLOWED:
         raise SettingsError("Supply starting metal, starting energy, starter base, and build turret settings.")
     for key, label in (("starting_metal", "Starting metal"), ("starting_energy", "Starting energy")):
         if type(options[key]) is not int or not 0 <= options[key] <= 10000:
             raise SettingsError(f"{label} must be a whole number from 0 to 10,000.")
     if any(type(options[key]) is not bool for key in ("starter_base", "build_turret")):
         raise SettingsError("Starter base and build turret must be on or off.")
+    if "start_box" in options and (
+        type(options["start_box"]) is not str or options["start_box"] not in START_BOX_MODES
+    ):
+        raise SettingsError("Choose a valid start box configuration.")
 
 
 @dataclass(frozen=True)
@@ -206,7 +222,7 @@ def _studio_preferences(value: object) -> dict:
         limit_mode = draft.get("limit_mode", "max_games")
         win_rate_step = draft.get("win_rate_step", 5)
         games_per_faction_pair = draft.get("games_per_faction_pair", 2)
-        if (limit_mode not in ("max_games", "coverage", "resolution", "faction_pairings")
+        if (limit_mode not in ("max_games", "coverage", "full_coverage", "resolution", "faction_pairings")
                 or type(win_rate_step) is not int or not 1 <= win_rate_step <= 100
                 or type(games_per_faction_pair) is not int or not 1 <= games_per_faction_pair <= 100):
             raise SettingsError("Invalid Studio tournament game budget.")

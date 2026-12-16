@@ -173,8 +173,25 @@ def _faction_pairing_games(candidates: list[Candidate], matchups: list[tuple[Can
                     yield map_name, first_entry, second_entry
 
 
+def _full_coverage_games(candidates: list[Candidate], matchups: list[tuple[Candidate, Candidate]],
+                         maps: list[str]) -> Iterator[tuple[str, Candidate, Candidate]]:
+    faction_pairs = list(product(FACTIONS, repeat=2))
+    entries = {(candidate.id, faction): _with_faction(candidate, faction)
+               for candidate in candidates for faction in FACTIONS}
+    for map_step in range(len(maps)):
+        for faction_index, (first_faction, second_faction) in enumerate(faction_pairs):
+            for matchup_index, (first, second) in enumerate(matchups):
+                # Spread early games across all maps while covering every map exactly once per comparison.
+                comparison = faction_index * len(matchups) + matchup_index
+                map_name = maps[(comparison + map_step) % len(maps)]
+                first_entry, second_entry = entries[first.id, first_faction], entries[second.id, second_faction]
+                yield map_name, first_entry, second_entry
+                yield map_name, second_entry, first_entry
+
+
 def matrix(candidates: list[Candidate], maps: list[str], mode: str, *, seed: int = 0,
            pairs_per_matchup: int | None = None, games_per_faction_pair: int | None = None,
+           full_coverage: bool = False,
            ) -> Iterator[tuple[str, Candidate, Candidate]]:
     if mode == "sweep":
         baseline = candidates[-1]
@@ -193,6 +210,9 @@ def matrix(candidates: list[Candidate], maps: list[str], mode: str, *, seed: int
         # Each player meets one opponent per round, with one bye for an odd roster.
         rotation.insert(1, rotation.pop())
     random = Random(seed)
+    if full_coverage:
+        yield from _full_coverage_games(candidates, matchups, maps)
+        return
     if games_per_faction_pair is not None:
         yield from _faction_pairing_games(candidates, matchups, maps, games_per_faction_pair, random)
         return
