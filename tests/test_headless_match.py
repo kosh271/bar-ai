@@ -25,6 +25,17 @@ class HeadlessMatchTests(unittest.TestCase):
         return run_match(self.engine, self.data, self.local_data, "Map", "Game", self.players, 30,
                          self.stop, self.events.append, **kwargs)
 
+    def test_smoke_accepts_the_selected_native_profile(self):
+        players = [Player("Vein", "0.1", "survey", "Armada", 0, "Vein"), self.players[1]]
+        log = (
+            "[f=-000001] Skirmish AI <Vein-0.1>: Vein | Native profile loaded: survey [ai=0]\n"
+            "[f=-000001] Skirmish AI <AI-1>: Load script: LuaRules/Configs/AI/1/script/hard/init.as\n"
+        )
+        self.assertEqual(headless._smoke_load_errors(log, players), [])
+        self.assertEqual(headless._smoke_load_errors(log.replace("loaded: survey", "loaded: other"), players), [
+            "vein-0.1, profile survey: no profile load was found.",
+        ])
+
     def test_live_snapshot_requires_complete_sample_and_uses_engine_side_mapping(self):
         players = [self.players[1], self.players[0]]
         with tempfile.TemporaryDirectory() as directory:

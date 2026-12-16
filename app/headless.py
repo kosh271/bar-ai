@@ -753,10 +753,25 @@ def _smoke_load_errors(text: str, players: list[Player]) -> list[str]:
         path = match.group(2).strip().replace("\\", "/").casefold().split("/")
         if len(path) >= 2:
             loads.add((match.group(1).casefold(), path[-2]))
+    for match in re.finditer(
+        r"Skirmish AI <([^>\r\n]+)>: (?:[^\r\n]*? \| )?Native profile loaded: ([\w-]+)(?=\s|$)",
+        text, re.IGNORECASE,
+    ):
+        loads.add((match.group(1).casefold(), match.group(2).casefold()))
     for tag, profile in sorted(expected):
         if (tag, profile) not in loads:
-            errors.append(f"{tag}, profile {profile}: no script load was found.")
+            errors.append(f"{tag}, profile {profile}: no profile load was found.")
     return errors
+
+
+def _match_environment(data: Path, run: Path, local_data: Path) -> dict[str, str]:
+    env = {
+        **os.environ, "SPRING_DATADIR": str(data), "SPRING_WRITEDIR": str(run),
+        "VEIN_FACTORY_CACHE": str((local_data / "vein-factory-cache").resolve()),
+    }
+    if os.environ.get("VEIN_RECORD_MATCH_TRACES", "").strip().lower() in {"1", "true", "yes"}:
+        env["VEIN_TRACE_DIR"] = str(run)
+    return env
 
 
 def _run_smoke(
@@ -778,7 +793,7 @@ def _run_smoke(
     shutil.copy2(Path(__file__).with_name("headless.cfg"), config)
     command = [str(engine / "spring-headless.exe"), "--write-dir", str(run),
                "--config", str(config), str(run / "script.txt")]
-    env = {**os.environ, "SPRING_DATADIR": str(data), "SPRING_WRITEDIR": str(run)}
+    env = _match_environment(data, run, local_data)
     stopped = timed_out = False
     process: subprocess.Popen | None = None
     try:
@@ -872,7 +887,7 @@ def _run_match(
         widgets.mkdir(parents=True)
         (widgets.parent / "Config").mkdir()
         shutil.copyfile(Path(__file__).with_name("match_stats.lua"), widgets / "studio_match_stats.lua")
-    env = {**os.environ, "SPRING_DATADIR": str(data), "SPRING_WRITEDIR": str(run)}
+    env = _match_environment(data, run, local_data)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as host:
         host.bind(("127.0.0.1", 0))
         host.settimeout(0.25)
