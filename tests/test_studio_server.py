@@ -1573,9 +1573,12 @@ class StudioServerTests(unittest.TestCase):
                 self.assertEqual(p_body["prerequisites"]["toolchain"], "rust")
                 rust_prereqs.assert_called_once()
 
-                def fake_rust_build(runtime, output, log_path, *, stop, target_cache=None):
+                def fake_rust_build(runtime, output, log_path, *, stop, target_cache=None, stage_dir=None, **_kwargs):
                     self.assertEqual(runtime.recipe, native_runtime.RUST_WINDOWS_X64)
                     self.assertIsNotNone(target_cache)
+                    self.assertEqual(target_cache.name, "shared")
+                    self.assertIsNotNone(stage_dir)
+                    self.assertEqual(stage_dir.name, "RustBot")
                     log_path.parent.mkdir(parents=True, exist_ok=True)
                     log_path.write_text("Compiled Rust fixture", encoding="utf-8")
                     dll_bytes = bytearray(512)

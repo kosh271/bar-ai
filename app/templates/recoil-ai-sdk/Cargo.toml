@@ -1,0 +1,4 @@
+[package]
+name = "recoil_ai_sdk"
+version = "0.1.0"
+edition = "2021"

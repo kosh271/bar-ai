@@ -18,7 +18,8 @@ TEMPLATES = ("scratch",)
 _SOURCE_EXTENSIONS = frozenset({
     ".c", ".def", ".h", ".in", ".json", ".lock", ".lua", ".md", ".rs", ".toml", ".txt",
 })
-_BUILD_DIRECTORIES = {"target", "build", "dist", "__pycache__"}
+_IGNORED_DIRECTORIES = frozenset({"target"})
+_BUILD_DIRECTORIES = {"build", "dist", "__pycache__"}
 _BUILD_FILES: set[str] = set()
 
 
@@ -67,6 +68,7 @@ def _inventory(root: Path) -> tuple[dict[str, Path], int]:
         directory_name=DIRECTORY,
         extensions=_SOURCE_EXTENSIONS,
         build_directories=_BUILD_DIRECTORIES,
+        ignored_directories=_IGNORED_DIRECTORIES,
         build_files=_BUILD_FILES,
         missing_message=f"Create a Rust AI project to populate a regular {DIRECTORY} folder.",
         validate_layout=_validate_rust_layout,
@@ -98,7 +100,7 @@ def read_file(project: Path, relative: str) -> dict[str, str]:
         label="Rust",
         directory_name=DIRECTORY,
         extensions=_SOURCE_EXTENSIONS,
-        build_directories=_BUILD_DIRECTORIES,
+        build_directories=_BUILD_DIRECTORIES | _IGNORED_DIRECTORIES,
         build_files=_BUILD_FILES,
     )
     data = cpp_workspace._read(path)
@@ -113,7 +115,7 @@ def save_file(project: Path, relative: str, sha256: str, text: str) -> dict[str,
         label="Rust",
         directory_name=DIRECTORY,
         extensions=_SOURCE_EXTENSIONS,
-        build_directories=_BUILD_DIRECTORIES,
+        build_directories=_BUILD_DIRECTORIES | _IGNORED_DIRECTORIES,
         build_files=_BUILD_FILES,
     )
     files, total = _inventory(project / DIRECTORY)

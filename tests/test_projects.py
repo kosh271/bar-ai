@@ -256,9 +256,17 @@ class ProjectTests(unittest.TestCase):
             "data/AIInfo.lua",
             "data/AIOptions.lua",
             "src/lib.rs",
-            "src/sys.rs",
         })
         self.assertEqual(rust_workspace.source_provenance(project), ("", rust_workspace.SCRATCH_TEMPLATE_REVISION))
+
+        # Local Cargo target/ outputs inside rust/ are ignored by source discovery and archive export,
+        # while direct read_file access to rust/target/ stays blocked.
+        target_dummy = project / "rust" / "target" / "debug" / "dummy.rlib"
+        target_dummy.parent.mkdir(parents=True, exist_ok=True)
+        target_dummy.write_bytes(b"rlib")
+        self.assertEqual(set(rust_workspace.source_files(project / "rust")), set(files))
+        with self.assertRaisesRegex(ProjectError, "Choose an existing source file"):
+            rust_workspace.read_file(project, "target/debug/dummy.rlib")
 
         with self.assertRaisesRegex(ProjectError, "already uses a Rust"):
             cpp_workspace.enable(project)
@@ -279,6 +287,7 @@ class ProjectTests(unittest.TestCase):
         reimported_root.mkdir()
         reimported = project_archive.load(reimported_root, archive)
         self.assertTrue(rust_workspace.enabled(reimported))
+        self.assertFalse((reimported / "rust" / "target").exists())
         self.assertFalse(rust_workspace.enabled(reimported / "profiles" / "default"))
         self.assertIsNotNone(native_runtime.attached(reimported))
 

@@ -110,6 +110,7 @@ def _inventory_tree(
     directory_name: str = DIRECTORY,
     extensions: frozenset[str] = _SOURCE_EXTENSIONS,
     build_directories: set[str] = _BUILD_DIRECTORIES,
+    ignored_directories: frozenset[str] = frozenset(),
     build_files: set[str] = _BUILD_FILES,
     missing_message: str = f"Enable C++ to create a regular AI project {DIRECTORY} folder.",
     validate_layout=None,
@@ -124,6 +125,13 @@ def _inventory_tree(
         raise error
 
     for directory, dirs, names in os.walk(root, onerror=walk_error):
+        for name in sorted(dirs):
+            path = Path(directory) / name
+            if projects._is_link(path):
+                relative = path.relative_to(root).as_posix()
+                raise projects.ProjectError(f"{label} sources cannot contain links or case collisions: {relative}")
+        if ignored_directories:
+            dirs[:] = [name for name in dirs if name.casefold() not in ignored_directories]
         for name in sorted(dirs + names):
             path = Path(directory) / name
             relative = path.relative_to(root).as_posix()

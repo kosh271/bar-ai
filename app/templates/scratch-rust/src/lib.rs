@@ -1,17 +1,9 @@
-pub mod sys;
-
 use std::collections::HashMap;
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Mutex, OnceLock};
 
-const ERROR_SHIFT: c_int = 100;
-
-/// Raw pointer wrapper; Recoil dispatches callbacks for an AI instance on the engine thread.
-#[derive(Copy, Clone)]
-struct CallbackPtr(*const sys::SSkirmishAICallback);
-
-unsafe impl Send for CallbackPtr {}
+use recoil_ai_sdk::{Callback, ERROR_SHIFT, sys};
 
 static INSTANCES: OnceLock<Mutex<HashMap<c_int, ScratchAi>>> = OnceLock::new();
 
@@ -19,18 +11,10 @@ fn instances() -> &'static Mutex<HashMap<c_int, ScratchAi>> {
     INSTANCES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-unsafe fn read_c_str(ptr: *const c_char) -> Option<String> {
-    if ptr.is_null() {
-        return None;
-    }
-    let text = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
-    if text.is_empty() { None } else { Some(text) }
-}
-
-/// Minimal native Rust Skirmish AI entry point using Recoil's C AI interface.
+/// Minimal native Rust Skirmish AI entry point using `recoil_ai_sdk`.
 pub struct ScratchAi {
     pub skirmish_ai_id: c_int,
-    callback: CallbackPtr,
+    pub cb: Callback,
     pub team_id: c_int,
     pub ally_team_id: c_int,
     pub profile_name: String,
@@ -39,60 +23,29 @@ pub struct ScratchAi {
 impl ScratchAi {
     /// Construct an AI instance from Recoil's callback table.
     pub fn new(skirmish_ai_id: c_int, inner_callback: *const sys::SSkirmishAICallback) -> Self {
-        let mut ai = Self {
+        let cb = Callback::new(skirmish_ai_id, inner_callback);
+        Self {
             skirmish_ai_id,
-            callback: CallbackPtr(inner_callback),
-            team_id: -1,
-            ally_team_id: -1,
+            cb,
+            team_id: cb.team_id(),
+            ally_team_id: cb.my_ally_team(),
             profile_name: "default".to_owned(),
-        };
-        let (team_id, ally_team_id) = if let Some(cb) = ai.callback() {
-            let team = cb
-                .SkirmishAI_getTeamId
-                .map_or(-1, |get_team| unsafe { get_team(skirmish_ai_id) });
-            let ally = cb
-                .Game_getMyAllyTeam
-                .map_or(-1, |get_ally| unsafe { get_ally(skirmish_ai_id) });
-            (team, ally)
-        } else {
-            (-1, -1)
-        };
-        ai.team_id = team_id;
-        ai.ally_team_id = ally_team_id;
-        ai
-    }
-
-    /// Borrow the full Recoil C callback function-pointer table.
-    pub fn callback(&self) -> Option<&sys::SSkirmishAICallback> {
-        unsafe { self.callback.0.as_ref() }
+        }
     }
 
     /// Write a line to the BAR / Recoil infolog for this AI instance.
     pub fn log(&self, message: &str) {
-        let Some(cb) = self.callback() else { return };
-        let Some(log_fn) = cb.Log_log else { return };
-        let sanitized = message.replace('\0', " ");
-        if let Ok(c_msg) = CString::new(sanitized) {
-            unsafe { log_fn(self.skirmish_ai_id, c_msg.as_ptr()) };
-        }
+        self.cb.log(message);
     }
 
     /// Read a configured AI option value from `AIOptions.lua` / game setup.
     pub fn option_value(&self, key: &str) -> Option<String> {
-        let cb = self.callback()?;
-        let getter = cb.SkirmishAI_OptionValues_getValueByKey?;
-        let c_key = CString::new(key).ok()?;
-        let ptr = unsafe { getter(self.skirmish_ai_id, c_key.as_ptr()) };
-        unsafe { read_c_str(ptr) }
+        self.cb.option_value(key)
     }
 
     /// Read an AI info entry from `AIInfo.lua`.
     pub fn info_value(&self, key: &str) -> Option<String> {
-        let cb = self.callback()?;
-        let getter = cb.SkirmishAI_Info_getValueByKey?;
-        let c_key = CString::new(key).ok()?;
-        let ptr = unsafe { getter(self.skirmish_ai_id, c_key.as_ptr()) };
-        unsafe { read_c_str(ptr) }
+        self.cb.info_value(key)
     }
 
     /// Dispatch a single Recoil `EVENT_*` callback.

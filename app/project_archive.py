@@ -78,8 +78,14 @@ def write(project: Path, output: BinaryIO) -> None:
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for root, directories, filenames in os.walk(project, onerror=walk_error):
             parent = Path(root)
-            directories[:] = sorted(name for name in directories if not projects.is_private_path_name(name)
-                                    and not projects._is_link(parent / name))
+            ignored = (rust_workspace._IGNORED_DIRECTORIES
+                       if parent == project / rust_workspace.DIRECTORY else frozenset())
+            directories[:] = sorted(
+                name for name in directories
+                if not projects.is_private_path_name(name)
+                and not projects._is_link(parent / name)
+                and name.casefold() not in ignored
+            )
             for name in sorted(filenames):
                 path = parent / name
                 if projects.is_private_path_name(name) or projects._is_link(path):

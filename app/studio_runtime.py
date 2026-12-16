@@ -201,7 +201,8 @@ class RuntimeBuilds:
                 if (cpp and language == "rust") or runtime.recipe == native_runtime.RUST_WINDOWS_X64:
                     receipt = rust_build.build(
                         runtime, output, run / "build.log", stop=stop,
-                        target_cache=(self.directory / "rust-target" / project_key) if cpp else None,
+                        target_cache=(self.directory / "rust-target" / "shared") if cpp else None,
+                        stage_dir=(self.directory / "rust-stage" / project_key) if cpp else None,
                     )
                 else:
                     options = {"managed": True, "image_cache": self.directory / "images"} if cpp else {}

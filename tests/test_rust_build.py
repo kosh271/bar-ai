@@ -54,11 +54,41 @@ class RustBuildTest(unittest.TestCase):
         with (
             patch("app.rust_build.shutil.which", return_value="C:/cargo.exe"),
             patch("app.rust_build._probe", side_effect=probe_msvc),
+            patch("app.rust_build._msvc_linker_ready", return_value=True),
         ):
             ready = rust_build.prerequisites()
         self.assertTrue(ready["ready"])
         self.assertEqual(ready["target"], "x86_64-pc-windows-msvc")
         self.assertEqual(ready["cross_target"], "")
+
+        with (
+            patch("app.rust_build.shutil.which", return_value="C:/cargo.exe"),
+            patch("app.rust_build._probe", side_effect=probe_msvc),
+            patch("app.rust_build._msvc_linker_ready", return_value=False),
+            patch("app.rust_build._target_ready", side_effect=lambda t: t == "x86_64-pc-windows-gnullvm"),
+        ):
+            fallback_ready = rust_build.prerequisites()
+        self.assertTrue(fallback_ready["ready"])
+        self.assertEqual(fallback_ready["target"], "x86_64-pc-windows-gnullvm")
+        self.assertEqual(fallback_ready["cross_target"], "x86_64-pc-windows-gnullvm")
+
+        with (
+            patch("app.rust_build.shutil.which", return_value="C:/cargo.exe"),
+            patch("app.rust_build._probe", side_effect=probe_msvc),
+            patch("app.rust_build._msvc_linker_ready", return_value=False),
+            patch("app.rust_build._target_ready", return_value=False),
+        ):
+            missing_linker = rust_build.prerequisites()
+        self.assertFalse(missing_linker["ready"])
+        self.assertIn("Build Tools", missing_linker["message"])
+
+        # _target_ready must reject non-existent target-libdir even when rustc returns exit code 0.
+        fake_missing_dir = self.root / "no-such-rustlib"
+        with patch(
+            "app.rust_build._probe",
+            return_value=subprocess.CompletedProcess(["rustc"], 0, str(fake_missing_dir) + "\n", ""),
+        ):
+            self.assertFalse(rust_build._target_ready("x86_64-pc-windows-gnullvm"))
 
         def probe_linux_without_target(args, **_kwargs):
             if args == ["rustc", "-vV"]:
@@ -215,6 +245,130 @@ class RustBuildTest(unittest.TestCase):
             with self.assertRaisesRegex(native_build.BuildError, "outside its target"):
                 rust_build.build(self.runtime, self.dll, self.log, stop=self.stop)
         self.assertFalse(self.dll.exists())
+
+    def test_stage_dir_preserves_unchanged_mtimes_and_cleans_stale_files(self):
+        stage_dir = self.root / "stage"
+        stage_dir.mkdir()
+        stale = stage_dir / "src" / "old.rs"
+        stale.parent.mkdir(parents=True)
+        stale.write_text("// stale\n", encoding="utf-8")
+
+        prereqs = {
+            "ready": True, "legacy_ready": True, "engine": rust_build.ENGINE,
+            "toolchain": "rust", "target": "x86_64-pc-windows-msvc", "cross_target": "",
+            "rustc_version": "rustc 1.93.1", "message": "Rust ready",
+        }
+        dll_bytes = b"staged rust dll"
+        cache = self.root / "shared-cache"
+
+        def run(args, _log, _stop, _deadline, *, capture=None, capture_limit=0, env=None, cwd=None):
+            self.assertEqual(cwd.resolve(), stage_dir.resolve())
+            self.assertIn("--locked", args)
+            target_dir = Path(env["CARGO_TARGET_DIR"])
+            built = target_dir / "release" / "skirmish_ai.dll"
+            built.parent.mkdir(parents=True, exist_ok=True)
+            built.write_bytes(dll_bytes)
+            capture.write_text(json.dumps({
+                "reason": "compiler-artifact",
+                "target": {"crate_types": ["cdylib"]},
+                "filenames": [str(built)],
+            }) + "\n", encoding="utf-8")
+            return 0
+
+        with zipfile.ZipFile(self.source, "w") as archive:
+            archive.writestr("Cargo.toml", "[package]\nname = 'scratch_ai'\nversion = '0.1.0'\nedition = '2021'\n")
+            archive.writestr("Cargo.lock", "# lock\n")
+            archive.writestr("src/lib.rs", "// fixture\n")
+            archive.writestr("data/AIInfo.lua", "-- fixture\n")
+        self.runtime.source_sha256 = hashlib.sha256(self.source.read_bytes()).hexdigest()
+
+        with (
+            patch("app.rust_build.prerequisites", return_value=prereqs),
+            patch("app.native_build._run", side_effect=run),
+            patch("app.native_runtime.validate_dll"),
+        ):
+            rust_build.build(self.runtime, self.dll, self.log, stop=self.stop, target_cache=cache, stage_dir=stage_dir)
+
+        self.assertFalse(stale.exists())
+        lib_path = stage_dir / "src" / "lib.rs"
+        os.utime(lib_path, (1_700_000_000, 1_700_000_000))
+        first_mtime = lib_path.stat().st_mtime
+
+        self.dll.unlink()
+        with (
+            patch("app.rust_build.prerequisites", return_value=prereqs),
+            patch("app.native_build._run", side_effect=run),
+            patch("app.native_runtime.validate_dll"),
+        ):
+            rust_build.build(self.runtime, self.dll, self.log, stop=self.stop, target_cache=cache, stage_dir=stage_dir)
+
+        self.assertEqual(lib_path.stat().st_mtime, first_mtime)
+
+    def test_vendor_offline_cargo_home_and_sdk_dependency_rewriting(self):
+        prereqs = {
+            "ready": True, "legacy_ready": True, "engine": rust_build.ENGINE,
+            "toolchain": "rust", "target": "x86_64-pc-windows-msvc", "cross_target": "",
+            "rustc_version": "rustc 1.93.1", "message": "Rust ready",
+        }
+        dll_bytes = b"vendored rust dll"
+        cache = self.root / "target-cache"
+        cargo_home = self.root / "cargo-home"
+        captured = []
+
+        def run(args, _log, _stop, _deadline, *, capture=None, capture_limit=0, env=None, cwd=None):
+            captured.append((args, env, (cwd / "Cargo.toml").read_text(encoding="utf-8")))
+            target_dir = Path(env["CARGO_TARGET_DIR"])
+            built = target_dir / "release" / "skirmish_ai.dll"
+            built.parent.mkdir(parents=True, exist_ok=True)
+            built.write_bytes(dll_bytes)
+            capture.write_text(json.dumps({
+                "reason": "compiler-artifact",
+                "target": {"crate_types": ["cdylib"]},
+                "filenames": [str(built)],
+            }) + "\n", encoding="utf-8")
+            return 0
+
+        with zipfile.ZipFile(self.source, "w") as archive:
+            archive.writestr(
+                "Cargo.toml",
+                '[package]\nname = "scratch_ai"\nversion = "0.1.0"\nedition = "2021"\n'
+                '[dependencies]\nrecoil_ai_sdk = { version = "0.1.0", path = "../../../app/templates/recoil-ai-sdk" }\n',
+            )
+            archive.writestr("src/lib.rs", "// fixture\n")
+            archive.writestr("data/AIInfo.lua", "-- fixture\n")
+            archive.writestr("vendor/dummy/Cargo.toml", "[package]\nname='dummy'\nversion='0.1.0'\n")
+        self.runtime.source_sha256 = hashlib.sha256(self.source.read_bytes()).hexdigest()
+
+        with (
+            patch("app.rust_build.prerequisites", return_value=prereqs),
+            patch("app.native_build._run", side_effect=run),
+            patch("app.native_runtime.validate_dll"),
+        ):
+            rust_build.build(
+                self.runtime, self.dll, self.log, stop=self.stop,
+                target_cache=cache, cargo_home=cargo_home,
+            )
+
+        args, env, cargo_toml = captured[0]
+        self.assertNotIn("--locked", args)
+        self.assertIn("--offline", args)
+        self.assertIn('source.crates-io.replace-with="vendored-sources"', args)
+        self.assertEqual(Path(env["CARGO_HOME"]), cargo_home.resolve())
+        self.assertIn(rust_build.SDK_CRATE.resolve().as_posix(), cargo_toml)
+
+        # Explicit offline=True without vendor/ passes --offline, and standalone Cargo.toml is untouched.
+        self._write_source()
+        self.dll.unlink()
+        captured.clear()
+        with (
+            patch("app.rust_build.prerequisites", return_value=prereqs),
+            patch("app.native_build._run", side_effect=run),
+            patch("app.native_runtime.validate_dll"),
+        ):
+            rust_build.build(self.runtime, self.dll, self.log, stop=self.stop, target_cache=cache, offline=True)
+        args2, _env2, cargo_toml2 = captured[0]
+        self.assertIn("--offline", args2)
+        self.assertNotIn("recoil_ai_sdk", cargo_toml2)
 
 
 if __name__ == "__main__":
