@@ -15,7 +15,9 @@ const commander = `SOpener@ GetOpenInfo() {
     }, {SO(RT::BUILDER)});
 }`;
 const openingPath = "script/misc/commander.as";
-const startOptions = {starting_metal: 650, starting_energy: 1700, starter_base: false, build_turret: true};
+const startOptions = {
+    starting_metal: 650, starting_energy: 1700, starter_base: false, build_turret: true, start_box: "nw_se"
+};
 const settings = {bar_root: "Fixture BAR", engine: "Fixture Engine"};
 const content = {
     games: ["Fixture BAR"],
@@ -36,13 +38,12 @@ async function workshop(t, options = {}) {
     const fixture = {
         snapshot: {state: "idle"},
         preferences: options.preferences,
-        project: options.newProject ? [] : [{
+        project: options.newProject ? [] : (options.projects ?? [{
             key: "fixture", name: "Fixture Project", history_error: "Fixture history unavailable",
             default_profile: "hard", profiles: options.profiles ?? [{key: "hard", name: "Hard"}]
-        }],
+        }]),
         files: options.files ?? [{path: openingPath, text: commander, sha256: "fixture-original"}],
-        profileRuntimes: {},
-        cpp: {sources: new Set(), build: null, prerequisites: {
+        cpp: {enabled: false, build: null, prerequisites: {
             ready: true, engine: "recoil_2026.09.03",
             install_url: "https://docs.docker.com/desktop/setup/install/windows-install/",
             install_command: "winget install --id Docker.DockerDesktop --exact", message: "Start Docker."
@@ -81,44 +82,37 @@ async function workshop(t, options = {}) {
             return json({files: fixture.files});
         }
         if (pathname === "/api/runtime/attach") {
-            const profile = searchParams.get("profile");
-            const result = {scope: profile ? "profile" : "project", runtime: {
+            const result = {scope: "project", runtime: {
                 engine: data.engine, recipe: data.recipe, dll_sha256: "",
                 source_sha256: "fixture-source", source_revision: data.source_revision
             }, build: null};
-            if (profile) fixture.profileRuntimes[profile] = result;
-            else fixture.runtime = result;
+            fixture.runtime = result;
             return json(result);
         }
         if (pathname === "/api/cpp") {
-            const profile = data?.profile ?? searchParams.get("profile");
-            const keys = {project: "fixture", profile};
-            if (!fixture.project[0].profiles.some(item => item.key === profile)) return json({error: "Unknown profile."}, 400);
+            const project = data?.project ?? searchParams.get("project");
+            const keys = {project};
             if (searchParams.get("action") === "prerequisites") {
                 await fixture.prerequisiteGate;
                 return json({...keys, prerequisites: fixture.cpp.prerequisites});
             }
-            if (data?.action === "enable") fixture.cpp.sources.add(profile);
+            if (data?.action === "enable") fixture.cpp.enabled = true;
             if (data?.action === "build") fixture.cpp.build = {
-                id: data.restart ? "build-restarted" : "build-cpp", profile, cpp: true, state: "running", message: "Building"
+                id: data.restart ? "build-restarted" : "build-cpp", project, cpp: true, state: "running", message: "Building"
             };
-            const enabled = fixture.cpp.sources.has(profile);
-            return json({...keys, enabled, valid: enabled, build: fixture.cpp.build, busy: false});
+            return json({...keys, enabled: fixture.cpp.enabled, valid: fixture.cpp.enabled, build: fixture.cpp.build, busy: false});
         }
         if (pathname === "/api/runtime") {
-            const profile = data?.profile ?? searchParams.get("profile");
-            if (data?.action === "stock") fixture.profileRuntimes[profile] = {scope: "stock", runtime: null, build: null};
-            if (data?.action === "inherit") delete fixture.profileRuntimes[profile];
-            const generated = fixture.runtime?.runtime?.build?.source_kind === "studio-cpp";
-            const result = (!generated && fixture.profileRuntimes[profile]) || fixture.runtime;
+            const result = fixture.runtime;
             if (data?.action === "build") {
                 result.build = {id: "build-fixture", state: "running", message: "Building"};
             }
-            return json(result ?? {scope: "stock", runtime: null, build: null});
+            if (data?.action === "remove") fixture.runtime = null;
+            return json(fixture.runtime ?? {scope: "stock", runtime: null, build: null});
         }
         if (pathname === "/api/runtime/job") {
             if (fixture.cpp?.build) return json({build: fixture.cpp.build});
-            const result = [fixture.runtime, ...Object.values(fixture.profileRuntimes)].find(item => item?.build);
+            const result = fixture.runtime;
             result.runtime.dll_sha256 = "fixture-dll";
             result.build = {id: "build-fixture", state: "completed", message: "DLL built and saved"};
             return json({build: result.build});
@@ -141,6 +135,18 @@ async function workshop(t, options = {}) {
             if (data.action === "set_default") project.default_profile = profile.key;
             if (data.action === "delete_profile") project.profiles = project.profiles.filter(item => item !== profile);
             return json({project: project.key, profile: data.action === "delete_profile" ? "" : profile.key});
+        }
+        if (pathname === "/api/project/migrate-native") {
+            const project = fixture.project.find(item => item.key === data.project);
+            const steps = project?.legacy_native?.auto_upgrade_steps ?? [`Applied ${data.action}`];
+            if (project) delete project.legacy_native;
+            return json({
+                project: data.project,
+                action: data.action,
+                summary: "Updated project to the AI-level C++/DLL layout.",
+                steps,
+                legacy_native: null
+            });
         }
         if (pathname === "/api/match/cache") return json({content: options.content ?? content});
         if (pathname === "/api/match/status") return json(fixture.snapshot);
@@ -181,6 +187,7 @@ async function workshop(t, options = {}) {
         if (pathname === "/api/sources") return json({error: "Fixture installation could not be inspected."}, 400);
         if (pathname === "/api/match/logs") return json({offset: 0, next_offset: null, ends_with_newline: true,
             lines: lines.map(text => ({text: "[t=00:00:01.000] [f=1] " + text, category: "other"}))});
+        if (pathname === "/api/match/replay/copy") return json({path: `Fixture BAR/data/demos/${data.path.split("/").pop()}`});
         if (pathname === "/api/save") {
             await fixture.saveGate;
             fixture.files = data.files.map(file => ({...file, sha256: "fixture-saved"}));
@@ -547,7 +554,7 @@ test("AI runtime accepts source-only packages and displays a completed build", a
     assert.equal(requests.find(request => request.pathname === "/api/runtime/attach").data.recipe, "recoil-windows-x64");
 });
 
-test("profile C++ enables before Docker is ready and a different profile can restart the AI build", async t => {
+test("AI C++ enables before Docker is ready and persists across profile switching", async t => {
     const {fixture, page, requests} = await workshop(t, {profiles: [
         {key: "hard", name: "Hard"}, {key: "easy", name: "Easy"}
     ]});
@@ -566,7 +573,7 @@ test("profile C++ enables before Docker is ready and a different profile can res
         await runtime.getByRole("button", {name: "Enable C++", exact: true}).click();
         await generate.waitFor();
         assert.ok(await generate.isDisabled());
-        await runtime.getByText("projects/fixture/profiles/hard/cpp", {exact: true}).waitFor();
+        await runtime.getByText("projects/fixture/cpp", {exact: true}).waitFor();
     } finally { releasePrerequisites(); }
     await runtime.getByText("winget install --id Docker.DockerDesktop --exact", {exact: true}).waitFor();
     fixture.cpp.prerequisites.ready = true;
@@ -579,47 +586,21 @@ test("profile C++ enables before Docker is ready and a different profile can res
     await generate.click();
     assert.equal(cppRequests().length, 2);
     await page.getByRole("dialog").getByRole("button", {name: "Easy", exact: true}).click();
-    await runtime.getByText("C++ sources for Easy", {exact: true}).waitFor();
-    assert.equal(await generate.count(), 0);
-    assert.equal(await page.getByRole("button", {name: "Enable C++", exact: true}).count(), 1);
-    await runtime.getByRole("button", {name: "Enable C++", exact: true}).click();
-    await runtime.getByText("projects/fixture/profiles/easy/cpp", {exact: true}).waitFor();
-    assert.equal(await generate.count(), 1);
+    await runtime.getByText("projects/fixture/cpp", {exact: true}).waitFor();
+    assert.equal(await page.getByText("Profile runtime", {exact: true}).count(), 0);
     let prompt;
     page.once("dialog", dialog => { prompt = dialog.message(); return dialog.accept(); });
     await Promise.all([
         page.waitForResponse(response => response.url().endsWith("/api/cpp") && response.request().method() === "POST"),
         generate.click()
     ]);
-    assert.match(prompt, /cancel.*Hard.*restart.*current C\+\+ source files for Easy/i);
+    assert.match(prompt, /cancel.*restart.*current C\+\+ source files/i);
     assert.deepEqual(cppRequests(), [
-        {project: "fixture", profile: "hard", action: "enable"},
-        {project: "fixture", profile: "hard", action: "build"},
-        {project: "fixture", profile: "easy", action: "enable"},
-        {project: "fixture", profile: "easy", action: "build", restart: "build-cpp"}
+        {project: "fixture", action: "enable"},
+        {project: "fixture", action: "build"},
+        {project: "fixture", action: "build", restart: "build-cpp"}
     ]);
     assert.equal(fixture.preferences.workspace.profile, "hard");
-});
-
-test("existing profile attachments retain their controls without a second C++ action", async t => {
-    const {fixture, page, requests} = await workshop(t);
-    fixture.profileRuntimes.hard = {scope: "profile", runtime: {engine: "recoil_2026.09.03",
-        source_sha256: "legacy-source", dll_sha256: "legacy-dll"}, build: null};
-    await page.getByRole("button", {name: "Manage projects & profiles"}).click();
-    const heading = page.getByText("Profile runtime", {exact: true});
-    await heading.click();
-    const legacy = page.locator(".native-runtime").filter({has: heading});
-    await legacy.getByText("Custom profile runtime", {exact: true}).waitFor();
-    await legacy.getByRole("button", {name: "Use project default"}).waitFor();
-    await legacy.getByRole("button", {name: "Download DLL"}).waitFor();
-    await legacy.getByRole("button", {name: "Download native source"}).waitFor();
-    await legacy.getByText("Attach or replace runtime", {exact: true}).waitFor();
-    assert.equal(await legacy.getByRole("button", {name: "Enable C++"}).count(), 0);
-    page.once("dialog", dialog => dialog.accept());
-    await legacy.getByRole("button", {name: "Use stock DLL"}).click();
-    await legacy.getByText("Stock BARbarian DLL", {exact: true}).waitFor();
-    assert.deepEqual(requests.find(request => request.pathname === "/api/runtime").data,
-        {project: "fixture", profile: "hard", action: "stock"});
 });
 
 test("Studio publishes a profile selection after loading it and keeps the prior selection on failure", async t => {
@@ -1129,15 +1110,18 @@ test("sweep submits its own starting conditions and an optional schedule seed", 
     await mode.selectOption("sweep");
     const metal = page.getByRole("spinbutton", {name: "Starting metal", exact: true});
     assert.equal(await metal.inputValue(), "2000");
+    const startBoxes = page.getByRole("combobox", {name: "Start boxes", exact: true});
+    assert.equal(await startBoxes.inputValue(), "default");
     await metal.fill("650");
     await page.getByRole("spinbutton", {name: "Starting energy", exact: true}).fill("1700");
     await page.getByRole("checkbox", {name: "Starter base", exact: true}).uncheck();
+    await startBoxes.selectOption("nw_se");
     await page.getByRole("textbox", {name: "Candidate values (2–16)", exact: true}).fill("1, 2");
     await page.getByRole("combobox", {name: "Detected script parameter (optional)"}).selectOption("0");
     await page.getByRole("spinbutton", {name: "Schedule seed (optional)", exact: true}).fill("0");
     await page.getByRole("checkbox", {name: "Record replays", exact: true}).check();
     await page.getByRole("button", {name: "Start experiment", exact: true}).press("Enter");
-    await page.getByText(/650 metal.*1,700 energy/).waitFor();
+    await page.getByText(/650 metal.*1,700 energy.*Start boxes: NW \/ SE/).waitFor();
     const sent = requests.find(request => request.pathname === "/api/experiment/start")?.data;
     assert.equal(sent?.mode, "sweep");
     assert.equal(sent?.seed, 0);
@@ -1342,6 +1326,30 @@ test("all faction pairings previews and saves exact counts across the selected m
     assert.equal(data.game_limit, undefined);
 });
 
+test("full coverage multiplies all faction pairings across selected maps and describes the budget", async t => {
+    const {page, requests} = await workshop(t, {content: {...content, maps: [...content.maps, {name: "Second Map"}]}});
+    await nav(page, "Tournaments & sweeps").press("Enter");
+    await page.getByRole("checkbox", {name: "Fixture AI · Hard"}).check();
+    await page.getByRole("checkbox", {name: "Fixture AI · Easy"}).check();
+    const faction = page.getByRole("combobox", {name: "Faction for Fixture AI · Hard"});
+    const budget = page.getByRole("combobox", {name: "Game budget"});
+    await budget.selectOption({label: "Full coverage"});
+    await faction.waitFor({state: "hidden"});
+    const count = page.getByRole("region", {name: "Match count"});
+    await count.getByText(/all 9 Armada, Cortex, and Legion faction pairings/i).waitFor();
+    await count.getByRole("status").filter({hasText: "18 games scheduled"}).waitFor();
+    await page.getByRole("button", {name: "Add Second Map", exact: true}).click();
+    await count.getByRole("status").filter({hasText: "36 games scheduled"}).waitFor();
+    const started = page.waitForResponse(response => response.url().endsWith("/api/experiment/start"));
+    await page.getByRole("button", {name: "Start experiment", exact: true}).press("Enter");
+    assert.equal((await started).status(), 200);
+    const {data} = requests.find(request => request.pathname === "/api/experiment/start");
+    assert.equal(data.limit_mode, "full_coverage");
+    assert.deepEqual(data.maps, ["Fixture Map", "Second Map"]);
+    assert.equal(data.games_per_faction_pair, undefined);
+    assert.equal(data.game_limit, undefined);
+});
+
 test("a saved tournament loads its exact schedule from the paged summary", async t => {
     const {page} = await workshop(t, {savedExperiment: {
         id: "fixture-saved", mode: "tournament", seed: 4321, start_options: startOptions,
@@ -1358,6 +1366,33 @@ test("a saved tournament loads its exact schedule from the paged summary", async
     await page.getByRole("cell", {name: "Fixture AI/hard (Legion)", exact: true}).waitFor();
     await page.getByText("Engine and content fingerprints", {exact: true}).press("Enter");
     await page.getByText("fixture-engine-digest", {exact: true}).waitFor();
+});
+
+test("experiment history game results copies a recorded replay to BAR demos when present", async t => {
+    const {page, requests} = await workshop(t, {savedExperiment: {
+        id: "fixture-replays", mode: "tournament", record_demo: true,
+        rankings: [
+            {id: "v1", label: "Fixture AI · hard · Armada"},
+            {id: "v2", label: "Other AI · easy · Cortex"},
+        ],
+        games: [
+            {index: 1, map: "Fixture Map", side1: "v1", side2: "v2", outcome: "side1",
+                run_id: "match-recorded", replays: [{path: "demos/game1.sdfz", size_bytes: 128}]},
+            {index: 2, map: "Fixture Map", side1: "v2", side2: "v1", outcome: "side2",
+                run_id: "match-unrecorded", replays: []},
+        ],
+    }});
+    await nav(page, "Tournaments & sweeps").press("Enter");
+    const history = page.locator("#experiment-history");
+    const table = history.getByRole("table", {name: "game results", exact: true});
+    const copyButtons = table.getByRole("button", {name: "Copy to BAR demos", exact: true});
+    assert.equal(await copyButtons.count(), 1);
+    const copied = page.waitForResponse(response => response.url().endsWith("/api/match/replay/copy"));
+    await copyButtons.first().click();
+    assert.equal((await copied).status(), 200);
+    await table.getByText("Copied to BAR demos", {exact: true}).waitFor();
+    const request = requests.find(item => item.pathname === "/api/match/replay/copy");
+    assert.deepEqual(request?.data, {run_id: "match-recorded", path: "demos/game1.sdfz"});
 });
 
 test("the saved leaderboard groups matchup headings and fits the available width", async t => {
@@ -1424,4 +1459,67 @@ test("the saved leaderboard groups matchup headings and fits the available width
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375);
     await history.getByText("Matchup matrices", {exact: true}).press("Enter");
     assert.equal(await pairings.isVisible(), false);
+});
+
+test("legacy per-profile native project auto-opens migration dialog, supports do-nothing banner, and auto-upgrades on switch", async t => {
+    const legacyInfo = {
+        has_project_cpp: false,
+        has_project_runtime: false,
+        legacy_receipt: null,
+        profile_cpp: [{key: "hard", name: "Hard", path: "profiles/hard/cpp", link: false}],
+        profile_runtimes: [],
+        stock_overrides: [],
+        can_auto_upgrade: true,
+        auto_upgrade_steps: ["Move profiles/hard/cpp to cpp"]
+    };
+    const {page, requests} = await workshop(t, {
+        projects: [
+            {
+                key: "modern", name: "Modern AI", history_error: "Fixture history unavailable",
+                default_profile: "hard", profiles: [{key: "hard", name: "Hard"}, {key: "easy", name: "Easy"}]
+            },
+            {
+                key: "legacy", name: "Legacy AI", history_error: "Fixture history unavailable",
+                default_profile: "hard", profiles: [{key: "hard", name: "Hard"}, {key: "easy", name: "Easy"}],
+                legacy_native: legacyInfo
+            }
+        ],
+        preferences: {workspace: {project: "legacy", profile: "hard"}}
+    });
+
+    const dialog = page.locator("dialog#dialog");
+    await dialog.getByRole("heading", {name: "Update project layout · Legacy AI"}).waitFor();
+    await dialog.getByRole("button", {name: "Do nothing for now"}).click();
+    assert.equal(await dialog.evaluate(node => node.open), false);
+
+    const banner = page.locator(".legacy-native-banner");
+    await banner.getByText("Legacy per-profile C++/DLL layout detected.", {exact: true}).waitFor();
+
+    // Switching profiles inside the same project does not reopen the dismissed dialog.
+    await page.locator("#profile").selectOption("easy");
+    await page.waitForTimeout(100);
+    assert.equal(await dialog.evaluate(node => node.open), false);
+
+    // Reopening from the banner works.
+    await banner.getByRole("button", {name: "Review & update layout"}).click();
+    await dialog.getByRole("heading", {name: "Update project layout · Legacy AI"}).waitFor();
+    await dialog.getByRole("button", {name: "Do nothing for now"}).click();
+
+    // Switch to modern AI (no dialog), then reload on modern AI and switch to legacy AI via #project.
+    await page.locator("#project").selectOption("modern");
+    assert.equal(await page.locator(".legacy-native-banner").count(), 0);
+    assert.equal(await dialog.evaluate(node => node.open), false);
+
+    await page.reload();
+    await page.locator("#project").selectOption("legacy");
+    await dialog.getByRole("heading", {name: "Update project layout · Legacy AI"}).waitFor();
+    await dialog.getByRole("button", {name: "Update project automatically"}).click();
+
+    await dialog.getByRole("heading", {name: "Project updated · Legacy AI"}).waitFor();
+    await dialog.getByText("Move profiles/hard/cpp to cpp", {exact: true}).waitFor();
+    await dialog.getByRole("button", {name: "Done"}).click();
+    assert.equal(await page.locator(".legacy-native-banner").count(), 0);
+
+    const migrateReq = requests.find(item => item.pathname === "/api/project/migrate-native");
+    assert.deepEqual(migrateReq?.data, {project: "legacy", action: "auto_upgrade"});
 });

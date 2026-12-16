@@ -115,6 +115,10 @@ class StudioClient:
             if query:
                 path += "?" + urlencode(query)
             if payload is None:
+                if path.startswith("/api/analysis/"):
+                    connection.timeout = 60
+                    if connection.sock is not None:
+                        connection.sock.settimeout(60)
                 connection.request("GET", path, headers=headers)
             else:
                 # Starting work and writing profiles can include disk-heavy synchronous preparation.
@@ -126,7 +130,7 @@ class StudioClient:
                     body = json.dumps(payload, ensure_ascii=True, allow_nan=False)
                 except ValueError as error:
                     raise StudioError("Studio tool arguments must contain valid JSON values.") from error
-                mutation_sent = path != "/api/match/cache"
+                mutation_sent = path != "/api/match/cache" and not path.startswith("/api/analysis/")
                 connection.request("POST", path, body=body, headers=headers)
             with connection.getresponse() as response:
                 try:
@@ -205,6 +209,28 @@ def create_server(studio: StudioClient):
         starting_energy: int = Field(ge=0, le=10_000)
         starter_base: bool
         build_turret: bool
+        start_box: Literal[
+            "default", "north_south", "east_west", "nw_se", "ne_sw", "random", "full_map"
+        ] | None = None
+
+    class CohortSpec(BaseModel):
+        model_config = ConfigDict(extra="forbid", strict=True)
+
+        label: str
+        source: Literal["replays", "matches", "both"] = "both"
+        experiment_id: str | None = None
+        run_ids: list[str] | None = None
+        replay_files: list[str] | None = None
+        project: str | None = None
+        profile: str | None = None
+        map_name: str | None = None
+        query: str = ""
+        mode: Literal["", "pvp", "vs-ai", "ai-vs-ai"] = ""
+        faction: str | None = None
+        focus: str | None = None
+        min_seconds: float | None = None
+        max_seconds: float | None = None
+        limit: int = Field(default=100, ge=1, le=200)
 
     mcp = FastMCP(
         "BAR AI Studio",
@@ -213,7 +239,9 @@ def create_server(studio: StudioClient):
             "Work with local BAR AI projects and headless game simulations. Use list_projects "
             "for workspace profile keys and get_installed_content for match AI identities, "
             "installed game names, and map names. Poll get_run_status after starting a scan, "
-            "match, or experiment."
+            "match, or experiment. Use summarize_replays, compare_replay_cohorts, search_match_logs, "
+            "list_replays, and analyze_match_timeline to analyze multiple BAR .sdfz replays and "
+            "Studio matches efficiently."
         ),
     )
     read_only = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
@@ -262,55 +290,55 @@ def create_server(studio: StudioClient):
         return {"path": path, "sha256": file["sha256"]}
 
     @register_tool(annotations=read_only)
-    def get_profile_cpp_status() -> dict[str, Any]:
-        """Identify the open Studio profile, validate its C++ tree, and report its most recent build."""
+    def get_ai_cpp_status() -> dict[str, Any]:
+        """Identify the open Studio AI project, validate its C++ tree, and report its most recent build."""
         return studio.request(_SELECTED_CPP)
 
     @register_tool(annotations=read_only)
-    def check_profile_cpp_prerequisites(project: str, profile: str) -> dict[str, Any]:
-        """Check Docker and get the target engine and installation help for the open profile."""
-        return studio.request(_SELECTED_CPP, project=project, profile=profile, action="prerequisites")
+    def check_ai_cpp_prerequisites(project: str) -> dict[str, Any]:
+        """Check Docker and get the target engine and installation help for the open AI project."""
+        return studio.request(_SELECTED_CPP, project=project, action="prerequisites")
 
     @register_tool(annotations=changes_state)
-    def enable_profile_cpp(project: str, profile: str) -> dict[str, Any]:
-        """Copy Studio's stock BARbarIAn template to the open profile's cpp folder."""
-        return studio.request(_SELECTED_CPP, {"project": project, "profile": profile, "action": "enable"})
+    def enable_ai_cpp(project: str) -> dict[str, Any]:
+        """Copy Studio's stock BARbarIAn template to the open AI project's cpp folder."""
+        return studio.request(_SELECTED_CPP, {"project": project, "action": "enable"})
 
     @register_tool(annotations=read_only)
-    def list_profile_cpp_files(project: str, profile: str, offset: int = 0, limit: int = 100) -> dict[str, Any]:
-        """List paths relative to the open profile's cpp folder."""
+    def list_ai_cpp_files(project: str, offset: int = 0, limit: int = 100) -> dict[str, Any]:
+        """List paths relative to the open AI project's cpp folder."""
         if offset < 0 or not 1 <= limit <= 200:
             raise StudioError("Use a nonnegative offset and a limit from 1 to 200.")
-        files = studio.request(_SELECTED_CPP, project=project, profile=profile, action="list")["files"]
+        files = studio.request(_SELECTED_CPP, project=project, action="list")["files"]
         end = offset + limit
         return {"files": files[offset:end], "total_files": len(files), "next_offset": end if end < len(files) else None}
 
     @register_tool(annotations=read_only)
-    def read_profile_cpp_file(project: str, profile: str, path: str, start_line: int = 1, line_count: int = 100,
-                              max_chars: int = 12000, start_column: int = 1) -> dict[str, Any]:
-        """Read text and the full revision of a source file in the open profile's cpp folder."""
+    def read_ai_cpp_file(project: str, path: str, start_line: int = 1, line_count: int = 100,
+                         max_chars: int = 12000, start_column: int = 1) -> dict[str, Any]:
+        """Read text and the full revision of a source file in the open AI project's cpp folder."""
         _validate_text_page(start_line, line_count, max_chars, start_column)
-        file = studio.request(_SELECTED_CPP, project=project, profile=profile, action="read", path=path)
+        file = studio.request(_SELECTED_CPP, project=project, action="read", path=path)
         return {**_text_page(file, start_line, line_count, max_chars, start_column), "encoding": file["encoding"]}
 
     @register_tool(annotations=changes_state)
-    def save_profile_cpp_file(project: str, profile: str, path: str, sha256: str, text: str) -> dict[str, Any]:
+    def save_ai_cpp_file(project: str, path: str, sha256: str, text: str) -> dict[str, Any]:
         """Replace an existing source file using its last-read SHA-256 and complete text."""
-        return studio.request(_SELECTED_CPP, {"project": project, "profile": profile, "action": "save",
+        return studio.request(_SELECTED_CPP, {"project": project, "action": "save",
                                               "path": path, "sha256": sha256, "text": text})
 
     @register_tool(annotations=changes_state)
-    def generate_ai_dll(project: str, profile: str, restart: str | None = None) -> dict[str, Any]:
-        """Build from the open profile and activate its DLL for the AI. Restart this profile's build only with confirmation."""
-        payload = {"project": project, "profile": profile, "action": "build"}
+    def generate_ai_dll(project: str, restart: str | None = None) -> dict[str, Any]:
+        """Build from the open AI project's C++ folder and activate its DLL for the AI. Restart only with confirmation."""
+        payload = {"project": project, "action": "build"}
         if restart is not None:
             payload["restart"] = restart
         return studio.request(_SELECTED_CPP, payload)
 
     @register_tool(annotations=read_only)
-    def read_profile_cpp_build_log(project: str, profile: str, build_id: str, offset: int = 0) -> dict[str, Any]:
-        """Read up to 64 KiB of compiler output for the open profile. Continue with next_offset."""
-        return studio.request(_SELECTED_CPP, project=project, profile=profile, action="log", id=build_id, offset=offset)
+    def read_ai_cpp_build_log(project: str, build_id: str, offset: int = 0) -> dict[str, Any]:
+        """Read up to 64 KiB of compiler output for the open AI project. Continue with next_offset."""
+        return studio.request(_SELECTED_CPP, project=project, action="log", id=build_id, offset=offset)
 
     @register_tool(annotations=read_only)
     def get_project_install_status(project: str) -> dict[str, Any]:
@@ -459,7 +487,8 @@ def create_server(studio: StudioClient):
             **studio.installation(), "game": game, "map_name": map_name,
             "players": [player.model_dump() for player in players],
             "minutes": game_minutes, "skip_smoke": False, "record_demo": record_demo,
-            "parallel_games": parallel_games, "start_options": start_options.model_dump() if start_options else None,
+            "parallel_games": parallel_games,
+            "start_options": start_options.model_dump(exclude_none=True) if start_options else None,
             "series": series.model_dump(exclude_none=True) if series else None,
         }))
 
@@ -471,7 +500,7 @@ def create_server(studio: StudioClient):
         sweep: Sweep | None = None, seed: int | None = None,
         parallel_games: int | None = None, start_options: StartOptions | None = None,
         record_demo: bool = False,
-        limit_mode: Literal["max_games", "coverage", "resolution", "faction_pairings"] = "max_games",
+        limit_mode: Literal["max_games", "coverage", "full_coverage", "resolution", "faction_pairings"] = "max_games",
         win_rate_step: int | None = None, games_per_faction_pair: int | None = None,
     ) -> dict[str, Any]:
         """Start a round-robin tournament or numeric parameter sweep. Players use short_name, version, profile,
@@ -480,17 +509,19 @@ def create_server(studio: StudioClient):
         line and column, and numeric values. Supply the last-read file sha256 to guard the literal
         selection against concurrent edits. game_minutes is simulated per game. real_time_seconds caps the whole
         run and is optional for tournaments. Use game_limit with max_games, coverage for one side-swapped pair
-        per matchup and map, or resolution with win_rate_step in percentage points and enough mirrored games
-        per matchup across the maps. Use faction_pairings with games_per_faction_pair to give each profile
+        per matchup and map, full_coverage for one side-swapped pair for every one of the nine faction pairings
+        per matchup on every selected map, or resolution with win_rate_step in percentage points and enough mirrored
+        games per matchup across the maps. Use faction_pairings with games_per_faction_pair to give each profile
         all three factions and schedule exactly that many games for each of the nine faction assignments per
-        profile matchup across the selected maps. If supplied, parallel_games changes the shared limit for concurrent games.
+        profile matchup distributed across the selected maps. If supplied, parallel_games changes the shared limit for concurrent games.
         Poll get_run_status for preparation errors, progress, and the experiment ID."""
         return _status(studio.request("/api/experiment/start", {
             **studio.installation(), "game": game, "maps": maps,
             "players": [player.model_dump() for player in players],
             "minutes": game_minutes, "game_limit": game_limit, "seconds_limit": real_time_seconds,
             "mode": mode, "sweep": sweep.model_dump(exclude_none=True) if sweep else None, "seed": seed,
-            "parallel_games": parallel_games, "start_options": start_options.model_dump() if start_options else None,
+            "parallel_games": parallel_games,
+            "start_options": start_options.model_dump(exclude_none=True) if start_options else None,
             "record_demo": record_demo,
             "limit_mode": limit_mode, "win_rate_step": win_rate_step, "games_per_faction_pair": games_per_faction_pair,
         }))
@@ -516,6 +547,129 @@ def create_server(studio: StudioClient):
     def set_experiment_paused(experiment_id: str, paused: bool) -> dict[str, Any]:
         """Request that the specified active experiment pause after in-flight games or resume."""
         return _status(studio.request("/api/experiment/pause", {"id": experiment_id, "paused": paused}))
+
+    @register_tool(annotations=read_only)
+    def list_replays(
+        source: Literal["replays", "matches", "both"] = "both",
+        query: str = "",
+        mode: Literal["", "pvp", "vs-ai", "ai-vs-ai"] = "",
+        map_name: str = "",
+        project: str | None = None,
+        profile: str | None = None,
+        has_demo_only: bool = False,
+        offset: int = 0,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """List local BAR .sdfz replays and/or Studio headless matches with unified filtering."""
+        if offset < 0 or not 1 <= limit <= 100:
+            raise StudioError("Use a nonnegative offset and a limit from 1 to 100.")
+        params: dict[str, str | int] = {
+            "source": source, "offset": offset, "limit": limit, "has_demo_only": int(has_demo_only),
+        }
+        if query:
+            params["query"] = query
+        if mode:
+            params["mode"] = mode
+        if map_name:
+            params["map"] = map_name
+        if project:
+            params["project"] = project
+        if profile:
+            params["profile"] = profile
+        return studio.request("/api/analysis/replays", **params)
+
+    @register_tool(annotations=read_only)
+    def analyze_match_timeline(
+        run_id: str | None = None,
+        replay_file: str | None = None,
+        interval_seconds: int = 60,
+        include_diagnostics: bool = True,
+    ) -> dict[str, Any]:
+        """Extract downsampled eco/combat timeline, ratios, and turning points for one match or .sdfz replay."""
+        params: dict[str, str | int] = {
+            "interval_seconds": interval_seconds,
+            "include_diagnostics": int(include_diagnostics),
+        }
+        if run_id is not None:
+            params["run_id"] = run_id
+        if replay_file is not None:
+            params["file"] = replay_file
+        return studio.request("/api/analysis/timeline", **params)
+
+    @register_tool(annotations=read_only)
+    def summarize_replays(
+        source: Literal["replays", "matches", "both"] = "both",
+        experiment_id: str | None = None,
+        run_ids: list[str] | None = None,
+        replay_files: list[str] | None = None,
+        project: str | None = None,
+        profile: str | None = None,
+        map_name: str | None = None,
+        query: str = "",
+        mode: Literal["", "pvp", "vs-ai", "ai-vs-ai"] = "",
+        faction: str | None = None,
+        focus: str | None = None,
+        min_seconds: float | None = None,
+        max_seconds: float | None = None,
+        checkpoints: list[int] | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Summarize up to 200 replays/matches into win rates, checkpoint eco/damage curves, win/loss splits, and outliers."""
+        payload: dict[str, Any] = {
+            "source": source, "query": query, "mode": mode, "limit": limit,
+        }
+        for key, value in (
+            ("experiment_id", experiment_id), ("run_ids", run_ids), ("replay_files", replay_files),
+            ("project", project), ("profile", profile), ("map_name", map_name), ("faction", faction),
+            ("focus", focus), ("min_seconds", min_seconds), ("max_seconds", max_seconds),
+            ("checkpoints", checkpoints),
+        ):
+            if value is not None:
+                payload[key] = value
+        return studio.request("/api/analysis/summarize", payload)
+
+    @register_tool(annotations=read_only)
+    def compare_replay_cohorts(
+        cohort_a: CohortSpec,
+        cohort_b: CohortSpec,
+        checkpoints: list[int] | None = None,
+    ) -> dict[str, Any]:
+        """Compare two replay/match cohorts side-by-side (win rates, checkpoint curves, and B-minus-A deltas)."""
+        payload: dict[str, Any] = {
+            "cohort_a": cohort_a.model_dump(exclude_none=True),
+            "cohort_b": cohort_b.model_dump(exclude_none=True),
+        }
+        if checkpoints is not None:
+            payload["checkpoints"] = checkpoints
+        return studio.request("/api/analysis/compare", payload)
+
+    @register_tool(annotations=read_only)
+    def search_match_logs(
+        run_ids: list[str] | None = None,
+        experiment_id: str | None = None,
+        project: str | None = None,
+        profile: str | None = None,
+        map_name: str | None = None,
+        pattern: str | None = None,
+        preset: Literal["ai_errors", "ai_events", "tactical", "engine_errors", "gameover"] | None = None,
+        ignore_case: bool = True,
+        context_lines: int = 0,
+        max_runs: int = 50,
+        max_matches_per_run: int = 20,
+        dedupe: bool = True,
+    ) -> dict[str, Any]:
+        """Search and deduplicate lines across up to 50 Studio infolog.txt files using presets or regex."""
+        payload: dict[str, Any] = {
+            "ignore_case": ignore_case, "context_lines": context_lines,
+            "max_runs": max_runs, "max_matches_per_run": max_matches_per_run, "dedupe": dedupe,
+        }
+        for key, value in (
+            ("run_ids", run_ids), ("experiment_id", experiment_id), ("project", project),
+            ("profile", profile), ("map_name", map_name), ("pattern", pattern), ("preset", preset),
+        ):
+            if value is not None:
+                payload[key] = value
+        return studio.request("/api/analysis/search-logs", payload)
 
     return mcp
 

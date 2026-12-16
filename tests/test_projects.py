@@ -7,13 +7,14 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from app import project_archive, projects
+from app import cpp_workspace, native_runtime, project_archive, projects
 
 from app.projects import (
     ProjectError,
     clone_profile,
     create_profile_from_hard,
     create_project,
+    create_scratch_project,
     list_profiles,
     list_projects,
     profile_files,
@@ -172,6 +173,62 @@ class ProjectTests(unittest.TestCase):
                 with self.assertRaisesRegex(ProjectError, "Unicode|UTF-8"):
                     project_archive.load(self.projects, archive)
                 self.assertEqual(list(self.projects.iterdir()), [])
+
+    def test_create_scratch_project_populates_minimal_cpp_and_roundtrips_zip(self):
+        project = create_scratch_project(self.projects, "Scratch Bot")
+        self.assertEqual(project.name, "ScratchBot")
+        metadata = projects.project_metadata(project)
+        self.assertEqual(metadata, {
+            "name": "Scratch Bot",
+            "short_name": "ScratchBot",
+            "default_profile": "default",
+        })
+        profile = project / "profiles" / "default"
+        self.assertEqual(list_profiles(project), [("default", "Default")])
+        self.assertEqual(
+            {path.as_posix() for path in profile_files(profile)},
+            {"config/ai.json", "script/init.as", "script/main.as"},
+        )
+        self.assertTrue(cpp_workspace.enabled(project))
+        self.assertFalse(cpp_workspace.enabled(profile))
+        files = cpp_workspace.source_files(project / "cpp")
+        self.assertEqual(set(files), {
+            "CMakeLists.txt",
+            "VERSION",
+            "data/AIInfo.lua",
+            "data/AIOptions.lua",
+            "src/AIExport.cpp",
+            "src/AIExport.h",
+            "src/ScratchAI.cpp",
+            "src/ScratchAI.h",
+        })
+        self.assertFalse(any(name.startswith("src/circuit/") for name in files))
+        self.assertEqual(cpp_workspace.source_provenance(project), ("", cpp_workspace.SCRATCH_TEMPLATE_REVISION))
+
+        cloned = clone_profile(project, "Variant", "default")
+        self.assertFalse((cloned / "cpp").exists())
+
+        runtime = native_runtime.attached(project)
+        self.assertIsNotNone(runtime)
+        self.assertIsNone(runtime.dll)
+        self.assertIsNotNone(runtime.source)
+        self.assertEqual(runtime.recipe, "")
+
+        archive = io.BytesIO()
+        project_archive.write(project, archive)
+        archive.seek(0)
+        reimported_root = self.root / "reimported"
+        reimported_root.mkdir()
+        reimported = project_archive.load(reimported_root, archive)
+        self.assertTrue(cpp_workspace.enabled(reimported))
+        self.assertFalse(cpp_workspace.enabled(reimported / "profiles" / "default"))
+        self.assertIsNotNone(native_runtime.attached(reimported))
+
+        with self.assertRaisesRegex(ProjectError, "already exists"):
+            create_scratch_project(self.projects, "scratch bot")
+        with self.assertRaisesRegex(ProjectError, "reserved Windows"):
+            create_scratch_project(self.projects, "CON")
+        self.assertEqual([entry.name for entry in self.projects.iterdir()], ["ScratchBot"])
 
 
 if __name__ == "__main__":

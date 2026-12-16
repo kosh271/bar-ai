@@ -105,7 +105,7 @@ class SweepMaterializationTests(unittest.TestCase):
             self.root / f"runtime-{revision}", engine=self.engine.name, recipe=native_runtime.RECOIL_WINDOWS_X64,
             dll=dll, source=source, build=receipt,
         )
-        native_runtime.set_runtime(self.project, None, bundle.path)
+        native_runtime.set_runtime(self.project, bundle.path)
         return native_runtime.attached(self.project)
 
     def test_private_runtime_and_promotion_use_exact_tested_source_after_live_edit(self):
@@ -150,8 +150,8 @@ class SweepMaterializationTests(unittest.TestCase):
         with studio_sweeps.prepare(self.projects, self.workspace, self.spec, self.template, self.engine) as prepared:
             self.assertEqual(prepared.promotion["runtime_fingerprint"], first_runtime.fingerprint)
             winner = studio_sweeps.promote(self.projects, self.workspace, prepared.promotion, "v1", "Same runtime")
-            self.assertEqual(native_runtime.profile_attachment(winner), (None, False))
-            self.assertEqual(native_runtime.effective(self.project, winner), first_runtime)
+            self.assertFalse((winner / native_runtime.RUNTIME_DIR).exists())
+            self.assertEqual(native_runtime.effective(self.project), first_runtime)
             project_archive.write(self.project, io.BytesIO())
 
             self._activate_generated_runtime(2)

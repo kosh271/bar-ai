@@ -231,6 +231,7 @@ button.data-grid-sort, .panel button.data-grid-sort {
     background: var(--panel2);
     font-size: 13px;
 }
+.experiment-budget-summary { margin: 0 0 10px; color: var(--muted); line-height: 1.45; }
 .experiment-budget ol { margin: 0 0 8px; padding-left: 20px; }
 .experiment-budget li + li { margin-top: 4px; }
 .experiment-budget-total { margin: 0; font-weight: 700; }
@@ -326,10 +327,14 @@ button.data-grid-sort, .panel button.data-grid-sort {
 .live-game-time::-webkit-progress-bar { background: #354354; }
 .live-game-time::-webkit-progress-value { background: var(--mint); }
 .live-game-time::-moz-progress-bar { background: var(--mint); }
-.experiment-game-results { min-width: 730px; }
+.experiment-game-results { min-width: 840px; }
 .experiment-game-results :is(th, td), .experiment-standings :is(th, td) { padding: 9px 8px; }
 .experiment-game-results td { vertical-align: top; }
 .experiment-game-results .game-result-time, .experiment-side-totals { white-space: nowrap; }
+.experiment-replay-cell { white-space: nowrap; }
+.replay-copy-control { display: grid; gap: 4px; justify-items: start; }
+.replay-copy-control + .replay-copy-control { margin-top: 6px; }
+.replay-copy-control > .muted, .replay-copy-control > .inline-error { font-size: 12px; white-space: normal; max-width: 180px; }
 .experiment-side-totals > div { line-height: 1.55; }
 .experiment-side-totals > div + div { margin-top: 3px; }
 .experiment-standings td:nth-child(6) { white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -809,6 +814,70 @@ dialog:has(.played-game-details) { max-width: 1120px; }
 .played-game-details h3 { margin-top: 24px; }
 .played-game-details .table-wrap { border: 1px solid var(--line); border-radius: 8px; }
 .played-game-number { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.legacy-native-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+}
+.legacy-native-banner-copy {
+    flex: 1 1 280px;
+}
+.legacy-native-dialog {
+    display: grid;
+    gap: 12px;
+}
+.legacy-native-dialog p {
+    margin: 0;
+}
+.legacy-native-auto {
+    margin-bottom: 0;
+    padding: 16px;
+}
+.legacy-native-auto ul {
+    margin: 8px 0 12px;
+    padding-left: 20px;
+}
+.legacy-native-section {
+    display: grid;
+    gap: 8px;
+}
+.legacy-native-section h3 {
+    margin: 4px 0 0;
+}
+.legacy-native-item {
+    display: grid;
+    gap: 8px;
+    padding: 13px 15px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: #141d27;
+}
+.legacy-split-form {
+    display: grid;
+    gap: 10px;
+    padding: 12px;
+    border-top: 1px solid var(--line);
+    margin-top: 4px;
+}
+.legacy-split-form[hidden] {
+    display: none;
+}
+.legacy-split-form .field {
+    margin: 0;
+}
+.legacy-split-checkbox {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: #c3d0db;
+}
+.legacy-native-footer {
+    justify-content: flex-end;
+    padding-top: 6px;
+}
 @media (max-width:600px){
     .workspace-profiles {
         grid-template-columns:minmax(0,1fr);

@@ -2,10 +2,12 @@ import asyncio
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -19,7 +21,18 @@ from app.studio_server import StudioServer
 class StudioMcpTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent)
-        self.addCleanup(temporary.cleanup)
+
+        def cleanup_temporary():
+            for attempt in range(20):
+                try:
+                    temporary.cleanup()
+                    return
+                except PermissionError as error:
+                    if os.name != "nt" or getattr(error, "winerror", None) not in (5, 32) or attempt == 19:
+                        raise
+                    time.sleep(0.1)
+
+        self.addCleanup(cleanup_temporary)
         root = Path(temporary.name)
         stock = root / "stock"
         (stock / "config" / "hard").mkdir(parents=True)
@@ -99,29 +112,29 @@ class StudioMcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("structuredContent", result, result)
         return result["structuredContent"]
 
-    async def test_stdio_cpp_tools_generate_and_edit_sources_for_the_open_profile(self):
-        self.assertTrue((await self.call("get_profile_cpp_status"))["isError"])
-        target = {"project": "ExampleAI", "profile": "hard"}
+    async def test_stdio_cpp_tools_generate_and_edit_sources_for_the_open_project(self):
+        self.assertTrue((await self.call("get_ai_cpp_status"))["isError"])
+        target = {"project": "ExampleAI"}
         save_studio_preferences(self.server.settings_path.with_name("studio-preferences.json"), {
-            "workspace": target,
+            "workspace": {**target, "profile": "hard"},
         })
-        status = self.structured(await self.call("get_profile_cpp_status"))
-        self.assertEqual((status["project"], status["profile"]), ("ExampleAI", "hard"))
+        status = self.structured(await self.call("get_ai_cpp_status"))
+        self.assertEqual(status["project"], "ExampleAI")
         self.assertFalse(status["enabled"])
-        self.assertTrue((await self.call("enable_profile_cpp", **{**target, "profile": "other"}))["isError"])
-        self.assertTrue(self.structured(await self.call("enable_profile_cpp", **target))["valid"])
-        files = self.structured(await self.call("list_profile_cpp_files", **target, limit=1))
+        self.assertTrue((await self.call("enable_ai_cpp", project="OtherAI"))["isError"])
+        self.assertTrue(self.structured(await self.call("enable_ai_cpp", **target))["valid"])
+        files = self.structured(await self.call("list_ai_cpp_files", **target, limit=1))
         self.assertEqual(files["files"], ["CMakeLists.txt"])
         keys = {**target, "path": files["files"][0]}
-        source = self.structured(await self.call("read_profile_cpp_file", **keys, line_count=1))
+        source = self.structured(await self.call("read_ai_cpp_file", **keys, line_count=1))
         self.assertEqual(source["next_line"], 2)
-        original = (self.profile / "cpp" / keys["path"]).read_bytes().decode("utf-8")
+        original = (self.profile.parents[1] / "cpp" / keys["path"]).read_bytes().decode("utf-8")
         updated = original + "\n# MCP edit\n"
         edit = {**keys, "sha256": source["sha256"], "text": updated}
-        result = self.structured(await self.call("save_profile_cpp_file", **edit))
+        result = self.structured(await self.call("save_ai_cpp_file", **edit))
         self.assertEqual(result["sha256"], hashlib.sha256(updated.encode("utf-8")).hexdigest())
-        self.assertTrue((await self.call("save_profile_cpp_file", **edit))["isError"])
-        self.assertFalse((self.profile.parents[1] / "cpp").exists())
+        self.assertTrue((await self.call("save_ai_cpp_file", **edit))["isError"])
+        self.assertFalse((self.profile / "cpp").exists())
 
     async def test_stdio_lists_tools_and_edits_through_studio_revision_checks(self):
         tools = {tool["name"]: tool for tool in (await self.request("tools/list", {}))["tools"]}
@@ -186,6 +199,21 @@ class StudioMcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(start.call_args.kwargs["parallel_games"], 2)
         self.assertEqual(start.call_args.kwargs["start_options"], options)
 
+    async def test_tournament_forwards_start_box_option(self):
+        player = {"short_name": "BARb", "version": "0.1", "profile": "hard", "faction": "Armada", "ally": 0}
+        options = {
+            "starting_metal": 2000, "starting_energy": 5000,
+            "starter_base": True, "build_turret": True, "start_box": "nw_se",
+        }
+        with patch.object(self.server.match_service, "start_experiment", return_value={"id": "fixture-run"}) as start:
+            result = await self.call(
+                "start_experiment", game="BAR 1", maps=["Map A"], game_minutes=12, real_time_seconds=180,
+                game_limit=2, mode="tournament", players=[player, {**player, "ally": 1}],
+                start_options=options,
+            )
+        self.assertEqual(self.structured(result)["id"], "fixture-run")
+        self.assertEqual(start.call_args.kwargs["start_options"], options)
+
     async def test_tournament_can_start_with_all_faction_pairings(self):
         player = {"short_name": "BARb", "version": "0.1", "profile": "hard", "faction": "Armada", "ally": 0}
         experiment = {"id": "fixture-run", "limit_mode": "faction_pairings", "games_per_faction_pair": 3}
@@ -198,6 +226,18 @@ class StudioMcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.structured(result)["experiment"], experiment)
         self.assertEqual(start.call_args.kwargs["limit_mode"], "faction_pairings")
         self.assertEqual(start.call_args.kwargs["games_per_faction_pair"], 3)
+
+    async def test_tournament_can_start_with_full_coverage(self):
+        player = {"short_name": "BARb", "version": "0.1", "profile": "hard", "faction": "Armada", "ally": 0}
+        experiment = {"id": "fixture-run", "limit_mode": "full_coverage"}
+        with patch.object(self.server.match_service, "start_experiment", return_value={"experiment": experiment}) as start:
+            result = await self.call(
+                "start_experiment", game="BAR 1", maps=["Map A", "Map B"], game_minutes=12,
+                limit_mode="full_coverage",
+                players=[player, {**player, "profile": "easy", "ally": 1}],
+            )
+        self.assertEqual(self.structured(result)["experiment"], experiment)
+        self.assertEqual(start.call_args.kwargs["limit_mode"], "full_coverage")
 
     async def test_sweep_passes_the_selected_source_revision_to_studio(self):
         keys = {"project": "ExampleAI", "profile": "hard", "path": "config/settings.json"}
@@ -312,3 +352,29 @@ class StudioMcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(marker.exists())
         status = self.structured(await self.call("get_project_install_status", project="ExampleAI"))
         self.assertEqual(status["status"], "up_to_date")
+
+    async def test_replay_analysis_tools_summarize_compare_timeline_and_search_logs(self):
+        matches = self.server.match_service.local_data / "matches"
+        run = matches / "match-mcp-analysis"
+        run.mkdir(parents=True)
+        (run / "result.json").write_text(json.dumps({
+            "map": "Map A", "outcome": "side1", "winning_sides": [0],
+            "players": [{"short_name": "ExampleAI", "version": "1", "profile": "hard", "faction": "Armada", "ally": 0}],
+            "telemetry": {"end_frame": 3600, "teams": [{"team": 0, "side": 1, "ai": "ExampleAI", "stats": {"metal_produced": 1000}}]},
+        }), encoding="utf-8")
+        (run / "infolog.txt").write_text("[f=0001800] Team 0 stats: metalProduced=500, energyProduced=5000\n", encoding="utf-8")
+
+        listed = self.structured(await self.call("list_replays", source="matches"))
+        self.assertEqual(listed["total"], 1)
+        tl = self.structured(await self.call("analyze_match_timeline", run_id="match-mcp-analysis"))
+        self.assertEqual(tl["match"]["id"], "match-mcp-analysis")
+        summary = self.structured(await self.call("summarize_replays", source="matches", focus="hard"))
+        self.assertEqual(summary["counts"]["analyzed"], 1)
+        compared = self.structured(await self.call(
+            "compare_replay_cohorts",
+            cohort_a={"label": "a", "source": "matches"},
+            cohort_b={"label": "b", "source": "matches"},
+        ))
+        self.assertEqual(compared["deltas_b_minus_a"]["win_rate_delta"], 0.0)
+        searched = self.structured(await self.call("search_match_logs", preset="gameover"))
+        self.assertEqual(searched["runs_with_hits"], 1)

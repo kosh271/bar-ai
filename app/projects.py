@@ -91,16 +91,6 @@ def _read_metadata(path: Path, fields: tuple[str, ...]) -> dict[str, str]:
         if not isinstance(value["source"], str):
             raise ProjectError(f"Invalid source metadata: {path}")
         result["source"] = value["source"]
-    if path.name == "profile.json" and "native" in value:
-        if value["native"] != "stock":
-            raise ProjectError(f"Invalid native runtime metadata: {path}")
-        result["native"] = value["native"]
-    if path.name == "profile.json" and "game_key" in value:
-        key = value["game_key"]
-        if (not isinstance(key, str) or len(key) > 64
-                or not re.fullmatch(r"[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*", key) or key.upper() in _DEVICES):
-            raise ProjectError(f"Invalid in-game profile key: {path}")
-        result["game_key"] = key
     try:
         for text in result.values():
             text.encode("utf-8")
@@ -310,6 +300,44 @@ def create_project(root: Path, name: str, stock: Path, *, source_label: str = ""
     return target
 
 
+def create_scratch_project(root: Path, name: str) -> Path:
+    """Create a minimal from-scratch native C++ AI project using Recoil's OOAICallback template."""
+    from . import cpp_workspace, native_build, native_runtime
+
+    key = _key(name, project=True)
+    validate_deploy_name(key)
+    root.mkdir(parents=True, exist_ok=True)
+    target = _unique_child(root, key)
+    with tempfile.TemporaryDirectory(prefix=".staging-", dir=root) as temporary:
+        staged = Path(temporary) / key
+        profile = staged / "profiles" / "default"
+        (profile / "config").mkdir(parents=True)
+        (profile / "script").mkdir(parents=True)
+        (profile / "config" / "ai.json").write_text(
+            "{\n  // Optional configuration for your from-scratch AI.\n}\n",
+            encoding="utf-8",
+            newline="",
+        )
+        script_stub = "// From-scratch native C++ AI: AngelScript is not loaded by the default C++ template.\n"
+        (profile / "script" / "init.as").write_text(script_stub, encoding="utf-8", newline="")
+        (profile / "script" / "main.as").write_text(script_stub, encoding="utf-8", newline="")
+        _write_metadata(profile / "profile.json", {"name": "Default", "source": cpp_workspace.SCRATCH_SOURCE_LABEL})
+        cpp_workspace.enable(staged, template="scratch")
+        _write_metadata(staged / "project.json", {"name": name.strip(), "short_name": key, "default_profile": "default"})
+        archive = Path(temporary) / "source.zip"
+        cpp_workspace.write_snapshot(cpp_workspace.capture(staged), archive)
+        native_runtime.create_bundle(
+            staged / native_runtime.RUNTIME_DIR,
+            engine=native_build.ENGINE,
+            recipe="",
+            source=archive,
+            source_url="",
+            source_revision=cpp_workspace.SCRATCH_TEMPLATE_REVISION,
+        )
+        staged.rename(target)
+    return target
+
+
 def create_profile_from_hard(project: Path, name: str, stock: Path, *, source_label: str = "") -> Path:
     return _create_profile(project, name, stock=stock, source_label=source_label)
 
@@ -326,22 +354,18 @@ def _create_profile(
     key = _key(name, project=False)
     target = _unique_child(root, key)
     if stock is None:
-        from . import cpp_workspace, native_runtime
-
         source = _profile_path(project, source_key)
-        native_runtime.effective(project, source)
-        _files(source, ".as")
         _files(source / "config", ".json")
         _files(source / "script", ".as")
-        if cpp_workspace.enabled(source):
-            cpp_workspace.source_files(source / cpp_workspace.DIRECTORY)
     with tempfile.TemporaryDirectory(prefix=".staging-", dir=root) as temporary:
         staged = Path(temporary) / key
         if stock is not None:
             _copy_profile(stock, staged, "hard", name.strip(), source_label)
         else:
-            shutil.copytree(source, staged)
-            metadata = _read_metadata(staged / "profile.json", ("name",))
+            staged.mkdir()
+            shutil.copytree(source / "config", staged / "config")
+            shutil.copytree(source / "script", staged / "script")
+            metadata = _read_metadata(source / "profile.json", ("name",))
             metadata["name"] = name.strip()
             metadata.pop("game_key", None)
             _write_metadata(staged / "profile.json", metadata)

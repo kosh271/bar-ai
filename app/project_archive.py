@@ -29,8 +29,6 @@ def _workspace_limits() -> Callable[[tuple[str, ...], int, int], None]:
             raise projects.ProjectError("Expanded project archive exceeds its count or size limit.")
         if parts[0] == cpp_workspace.DIRECTORY:
             owner = parts[:1]
-        elif len(parts) >= 3 and parts[0] == "profiles" and parts[2] == cpp_workspace.DIRECTORY:
-            owner = parts[:3]
         else:
             owner = ()
         if owner:
@@ -41,8 +39,7 @@ def _workspace_limits() -> Callable[[tuple[str, ...], int, int], None]:
             cpp_totals[owner] = (cpp_count, cpp_size)
             return
         text_count += 1
-        if ((len(parts) == 2 and parts[0] == native_runtime.RUNTIME_DIR)
-                or (len(parts) == 4 and parts[0] == "profiles" and parts[2] == native_runtime.RUNTIME_DIR)):
+        if len(parts) == 2 and parts[0] == native_runtime.RUNTIME_DIR:
             native_limit = native_runtime.file_limit(parts[-1])
             if native_limit is not None:
                 projects.check_workspace_size(0, text_total, text_count)
@@ -57,11 +54,12 @@ def _workspace_limits() -> Callable[[tuple[str, ...], int, int], None]:
 
 def _validate_native_files(project: Path, profiles: Iterable[str], *, verify_source_crc: bool = False) -> None:
     native_runtime.attached(project, verify_source_crc=verify_source_crc)
+    if cpp_workspace.enabled(project):
+        cpp_workspace.source_files(project / cpp_workspace.DIRECTORY)
     for key in profiles:
         profile = projects._profile_path(project, key)
-        native_runtime.profile_attachment(profile, verify_source_crc=verify_source_crc)
-        if cpp_workspace.enabled(profile):
-            cpp_workspace.source_files(profile / cpp_workspace.DIRECTORY)
+        if cpp_workspace.enabled(profile) or native_runtime._runtime_slots(profile):
+            raise projects.ProjectError("C++ sources and native runtimes belong at the AI project level, not inside profiles.")
 
 
 def write(project: Path, output: BinaryIO) -> None:

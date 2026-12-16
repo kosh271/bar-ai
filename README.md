@@ -95,16 +95,21 @@ Installed-content scan results are saved per BAR installation and engine and
 restored when Studio opens. They can be stale after changing the installation
 or updating games, maps or AIs; use **Refresh installed content** to rescan.
 
-Under **Starting conditions**, set the starting metal and energy and toggle
-**Starter base** and **Base Builder Turret** independently. **Apply Quickstart
+Under **Starting conditions**, set the starting metal and energy, toggle
+**Starter base** and **Base Builder Turret** independently, and choose a
+**Start boxes** layout (**Default**, **North / South**, **East / West**,
+**NW / SE**, **NE / SW**, **Random**, or **Full map**). **Apply Quickstart
 defaults** sets 2,000 metal and 5,000 energy and enables both options. BAR
 deducts up to 800 metal and 400 energy to fund the starter base. Test match and
 round-robin tournament drafts remember their own starting conditions. Parameter
 sweeps also have separate starting conditions. The selected settings apply to
 the smoke test and every game in the run. The results show the recorded settings.
 
-Tournaments offer four game budgets. **Minimum coverage** schedules both
-starting sides for every profile pairing on every selected map. **All faction
+Tournaments offer five game budgets. **Minimum coverage** schedules both
+starting sides for every profile pairing on every selected map using each
+profile's chosen faction setting. **Full coverage** schedules both starting
+sides for all nine Armada, Cortex, and Legion assignments in every profile
+matchup on every selected map, up to 12,000 games in total. **All faction
 pairings** lets you set 1–100 games for each of the nine Armada, Cortex, and
 Legion assignments in every profile matchup, up to 12,000 games in total.
 The games for each assignment are spread across the selected map pool.

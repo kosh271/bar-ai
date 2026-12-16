@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import threading
 from pathlib import Path
-from .projects import _is_link
+from .projects import _is_link, is_private_path_name
 
 
 class HistoryError(Exception):
@@ -17,6 +17,18 @@ class HistoryError(Exception):
 
 _MARKER = "bar-ai-studio-history"
 _ATTRIBUTES = "* -text -filter -ident -working-tree-encoding\n"
+_PUBLIC_PATHSPECS = (
+    "--",
+    ".",
+    ":(exclude,glob,icase).staging-*",
+    ":(exclude,glob,icase).staging-*/**",
+    ":(exclude,glob,icase)**/.staging-*",
+    ":(exclude,glob,icase)**/.staging-*/**",
+    ":(exclude,glob,icase)*.tmp",
+    ":(exclude,glob,icase)*.tmp/**",
+    ":(exclude,glob,icase)**/*.tmp",
+    ":(exclude,glob,icase)**/*.tmp/**",
+)
 MAX_DIFF_BYTES = 256 * 1024
 
 
@@ -133,6 +145,59 @@ def _check_index(project: Path) -> None:
         raise HistoryError("Git has assume-unchanged or skip-worktree files; clear those flags outside Studio first.")
 
 
+def _porcelain_entries(raw: bytes) -> list[tuple[str, str]]:
+    tokens = raw.split(b"\0")
+    entries: list[tuple[str, str]] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if not token:
+            continue
+        code = token[:2].decode("ascii", "replace")
+        path = token[3:].decode("utf-8", "replace")
+        entries.append((code, path))
+        if code[:1] in {"R", "C"} and index < len(tokens):
+            index += 1
+    return entries
+
+
+def _path_parts(relative: str) -> tuple[str, ...]:
+    return tuple(part.casefold() for part in relative.strip("/").split("/") if part)
+
+
+def _is_private_path(relative: str) -> bool:
+    return any(is_private_path_name(part) for part in relative.strip("/").split("/") if part)
+
+
+def _working_tree_status(project: Path) -> tuple[list[tuple[str, str]], list[str]]:
+    raw = _git(project, "status", "--porcelain=v1", "--untracked-files=all", "-z").stdout
+    dirty: list[tuple[str, str]] = []
+    private_untracked: list[str] = []
+    for code, path in _porcelain_entries(raw):
+        if code == "??" and _is_private_path(path):
+            private_untracked.append(path)
+        else:
+            dirty.append((code, path))
+    return dirty, private_untracked
+
+
+def _has_path_collision(untracked_paths: list[str], commit_paths: list[str]) -> bool:
+    if not untracked_paths or not commit_paths:
+        return False
+    target_files = {_path_parts(path) for path in commit_paths if path}
+    target_dirs = {parts[:length] for parts in target_files for length in range(1, len(parts))}
+    for path in untracked_paths:
+        parts = _path_parts(path)
+        if not parts:
+            continue
+        if parts in target_files or parts in target_dirs:
+            return True
+        if any(parts[:length] in target_files for length in range(1, len(parts))):
+            return True
+    return False
+
+
 def checkpoint(project: Path, description: str) -> str:
     if not description.strip() or "\n" in description or "\r" in description or "\x00" in description:
         raise HistoryError("Enter a checkpoint description on one line.")
@@ -143,7 +208,8 @@ def checkpoint(project: Path, description: str) -> str:
     if staged.returncode:
         raise HistoryError("Git already has staged changes. Commit or unstage them outside Studio first.")
     try:
-        _git(project, "add", "--all", "--force", "--", ".")
+        _git(project, "add", "--update", "--", ".")
+        _git(project, "add", "--all", *_PUBLIC_PATHSPECS)
         changed = _git(project, "diff", "--cached", "--quiet", allowed=(0, 1))
         if not changed.returncode:
             raise HistoryError("There are no saved project changes to checkpoint.")
@@ -171,11 +237,11 @@ def status_summary(project: Path) -> dict[str, object]:
             }
         _check_index(project)
         subject = _git(project, "log", "-1", "--format=%s", "HEAD").stdout.decode("utf-8", "replace").strip()
-        dirty = bool(_git(project, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "-z").stdout)
+        dirty, _ = _working_tree_status(project)
         return {
             "checkpoint": head,
             "checkpoint_description": subject,
-            "dirty": dirty,
+            "dirty": bool(dirty),
             "error": None,
         }
     except (HistoryError, OSError) as error:
@@ -242,7 +308,8 @@ def diff(project: Path, *, base: str = "", commit: str = "", names_only: bool = 
     names = [entry.split(b"\t", 2)[-1] for entry in stats.split(b"\0") if entry]
     untracked = b""
     if not commit:
-        untracked = _git(project, "ls-files", "--others", "-z", limit=MAX_DIFF_BYTES - len(stats)).stdout
+        untracked = _git(project, "ls-files", "--others", "--exclude-standard", "-z", *_PUBLIC_PATHSPECS,
+                         limit=MAX_DIFF_BYTES - len(stats)).stdout
         names.extend(path for path in untracked.split(b"\0") if path)
     paths = list(dict.fromkeys(path.decode("utf-8", "replace") for path in names))
     patch = b""
@@ -260,11 +327,17 @@ def restore(project: Path, commit: str) -> None:
     _validate_commit(project, commit)
     _check_tree(project)
     _check_index(project)
-    if _git(project, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "-z").stdout:
-        raise HistoryError("The project has uncheckpointed or ignored files. Checkpoint or remove them before restoring.")
-    entries = _git(project, "ls-tree", "-r", "-z", commit).stdout.split(b"\0")
-    if any(entry and not entry.startswith((b"100644 blob ", b"100755 blob ")) for entry in entries):
+    dirty, private_untracked = _working_tree_status(project)
+    if dirty:
+        raise HistoryError("The project has uncheckpointed changes. Checkpoint or remove them before restoring.")
+    ignored_raw = _git(project, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "-z").stdout
+    ignored_paths = [path for code, path in _porcelain_entries(ignored_raw) if code == "!!"]
+    entries = [entry for entry in _git(project, "ls-tree", "-r", "-z", commit).stdout.split(b"\0") if entry]
+    if any(not entry.startswith((b"100644 blob ", b"100755 blob ")) for entry in entries):
         raise HistoryError("The checkpoint contains links or other unsupported Git entries.")
+    commit_paths = [entry.split(b"\t", 1)[1].decode("utf-8", "replace") for entry in entries]
+    if _has_path_collision(ignored_paths + private_untracked, commit_paths):
+        raise HistoryError("Restoring this checkpoint would overwrite ignored or temporary files. Move or remove them before restoring.")
     try:
         _git(project, "restore", "--source", commit, "--worktree", "--", ".")
     except HistoryError as error:

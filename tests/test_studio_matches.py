@@ -1021,6 +1021,43 @@ class BenchmarkSeriesAndHistoryTests(unittest.TestCase):
         with self.assertRaisesRegex(MatchError, "12,000 games"):
             self.service.start_experiment(*args[:-1], players * 5, limit_mode="faction_pairings", games_per_faction_pair=100)
 
+    def test_tournament_full_coverage_scales_with_maps_for_all_faction_pairings(self):
+        from app.settings import FACTIONS
+
+        self.scan()
+        players = [PLAYERS[0], {**PLAYERS[1], "profile": "fast", "faction": "Rotate"}]
+        args = (self.bar_root, self.engine, "Game", ["Map", "Map2"], 1, None, None, "tournament", players)
+        with patch("app.studio_matches.headless.run_match", side_effect=MatchError("fixture")) as launch:
+            self.service.start_experiment(*args, limit_mode="full_coverage", seed=42)
+            experiment = self.wait()["experiment"]
+            schedule = experiment["schedule"]
+            self.assertEqual(experiment["limit_mode"], "full_coverage")
+            self.assertNotIn("games_per_faction_pair", experiment)
+            # 1 matchup * 9 faction pairings * 2 maps * 2 starting sides = 36 games (18 mirrored pairs)
+            self.assertEqual(experiment["scheduled_games"], 36)
+            self.assertEqual(experiment["completed_games"], 36)
+            self.assertEqual(launch.call_count, 36)
+            self.assertEqual(experiment["coverage"]["scheduled_pairs"], 18)
+            self.assertEqual(experiment["coverage"]["completed_pairs"], 18)
+            self.assertTrue(all(game["pair_index"] is not None for game in schedule))
+            seen = Counter(
+                (game["map"], game["players"][0]["faction"], game["players"][1]["faction"])
+                for game in schedule if game["side1"] == "v1"
+            )
+            self.assertEqual(seen, {
+                (map_name, f1, f2): 1
+                for map_name in ("Map", "Map2")
+                for f1, f2 in product(FACTIONS, repeat=2)
+            })
+
+        # 16 players -> 120 matchups * 9 faction pairings * 6 maps * 2 sides = 12,960 > 12,000
+        too_many_players = [{**PLAYERS[0], "profile": f"p{i}"} for i in range(16)]
+        with self.assertRaisesRegex(MatchError, "12,000 games"):
+            self.service.start_experiment(
+                self.bar_root, self.engine, "Game", [f"Map{i}" for i in range(6)], 1, None, None,
+                "tournament", too_many_players, limit_mode="full_coverage",
+            )
+
     def test_experiment_round_robin_budget_and_persisted_rankings(self):
         self.scan()
         opponents = [
@@ -1149,6 +1186,41 @@ class BenchmarkSeriesAndHistoryTests(unittest.TestCase):
         self.assertTrue(launch.call_args.kwargs["record_demo"])
         self.assertEqual(status["state"], "cancelled")
         self.assertEqual(status["result"]["experiment"]["stop_reason"], "cancelled")
+
+    def test_experiment_records_and_hydrates_game_replays_for_copy_to_bar(self):
+        self.scan()
+        run_dir = self.root / "data" / "studio-matches" / "matches" / "match-exp-replay"
+        (run_dir / "demos").mkdir(parents=True)
+        (run_dir / "demos" / "exp-game.sdfz").write_bytes(b"replay-bytes")
+        (run_dir / "result.json").write_text(json.dumps({
+            "replays": [{"path": "demos/exp-game.sdfz", "size_bytes": 12}],
+        }), encoding="utf-8")
+
+        def run(*args, **kwargs):
+            return "Winner: side 1.", run_dir
+
+        with patch("app.studio_matches.headless.run_match", side_effect=run):
+            self.service.start_experiment(
+                self.bar_root, self.engine, "Game", ["Map"], 30, 1, 60, "tournament", PLAYERS,
+                record_demo=True,
+            )
+            experiment = self.wait()["experiment"]
+
+        expected_replays = [{"path": "demos/exp-game.sdfz", "size_bytes": 12}]
+        self.assertEqual(experiment["games"][0]["run_id"], "match-exp-replay")
+        self.assertEqual(experiment["games"][0]["replays"], expected_replays)
+
+        # Simulate a legacy saved experiment that did not store replays on game rows.
+        saved_path = self.root / "data" / "studio-matches" / "experiments" / experiment["id"] / "experiment.json"
+        saved = json.loads(saved_path.read_text(encoding="utf-8"))
+        saved["experiment"]["games"][0].pop("replays")
+        saved_path.write_text(json.dumps(saved), encoding="utf-8")
+
+        hydrated = self.service.experiment_details(experiment["id"])
+        self.assertEqual(hydrated["games"][0]["replays"], expected_replays)
+
+        copied = self.service.copy_replay("match-exp-replay", "demos/exp-game.sdfz", self.bar_root, self.engine)
+        self.assertEqual(Path(copied["path"]).read_bytes(), b"replay-bytes")
 
     def test_tournament_resumes_from_zero_refills_a_slot_and_cancels_active_games(self):
         self.scan()
