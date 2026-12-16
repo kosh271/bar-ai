@@ -419,7 +419,8 @@ test("defense template editor copies and pastes a group and shows when it is sav
     await editor.getByText("Template changes saved", {exact: true}).waitFor();
     await editor.getByRole("button", {name: "Paste buildings"}).click();
     await placeGroup();
-    const gate = Promise.withResolvers();
+    let resolveGate;
+    const gate = {promise: new Promise(resolve => { resolveGate = resolve; }), resolve: resolveGate};
     fixture.saveGate = gate.promise;
     try {
         await save.click();
@@ -1412,6 +1413,7 @@ test("experiment history game results copies a recorded replay to BAR demos when
     const history = page.locator("#experiment-history");
     const table = history.getByRole("table", {name: "game results", exact: true});
     const copyButtons = table.getByRole("button", {name: "Copy to BAR demos", exact: true});
+    await copyButtons.first().waitFor();
     assert.equal(await copyButtons.count(), 1);
     const copied = page.waitForResponse(response => response.url().endsWith("/api/match/replay/copy"));
     await copyButtons.first().click();
@@ -1523,7 +1525,7 @@ test("legacy per-profile native project auto-opens migration dialog, supports do
 
     // Switching profiles inside the same project does not reopen the dismissed dialog.
     await page.locator("#profile").selectOption("easy");
-    await page.waitForTimeout(100);
+    await page.waitForFunction(() => document.querySelector("#profile").value === "easy");
     assert.equal(await dialog.evaluate(node => node.open), false);
 
     // Reopening from the banner works.
@@ -1533,10 +1535,14 @@ test("legacy per-profile native project auto-opens migration dialog, supports do
 
     // Switch to modern AI (no dialog), then reload on modern AI and switch to legacy AI via #project.
     await page.locator("#project").selectOption("modern");
+    await page.waitForFunction(() => document.querySelector("#project").value === "modern");
+    await page.locator(".legacy-native-banner").waitFor({state: "detached"});
     assert.equal(await page.locator(".legacy-native-banner").count(), 0);
     assert.equal(await dialog.evaluate(node => node.open), false);
 
     await page.reload();
+    await page.getByRole("heading", {name: "Overview", exact: true}).waitFor();
+    await page.waitForFunction(() => document.querySelector("#project").value === "modern");
     await page.locator("#project").selectOption("legacy");
     await dialog.getByRole("heading", {name: "Update project layout · Legacy AI"}).waitFor();
     await dialog.getByRole("button", {name: "Update project automatically"}).click();
