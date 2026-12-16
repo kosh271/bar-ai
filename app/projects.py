@@ -95,6 +95,12 @@ def _read_metadata(path: Path, fields: tuple[str, ...]) -> dict[str, str]:
         if value["native"] != "stock":
             raise ProjectError(f"Invalid native runtime metadata: {path}")
         result["native"] = value["native"]
+    if path.name == "profile.json" and "game_key" in value:
+        key = value["game_key"]
+        if (not isinstance(key, str) or len(key) > 64
+                or not re.fullmatch(r"[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*", key) or key.upper() in _DEVICES):
+            raise ProjectError(f"Invalid in-game profile key: {path}")
+        result["game_key"] = key
     try:
         for text in result.values():
             text.encode("utf-8")
@@ -169,6 +175,10 @@ def _profile_entry(path: Path) -> dict[str, str]:
         if _is_link(directory) or not directory.is_dir():
             raise ProjectError(f"Required regular profile directory not found: {directory}")
     return metadata
+
+
+def profile_game_key(profile: Path) -> str:
+    return _read_metadata(profile / "profile.json", ("name",)).get("game_key", profile.name)
 
 
 def validate_deploy_name(short_name: str) -> None:
@@ -333,6 +343,7 @@ def _create_profile(
             shutil.copytree(source, staged)
             metadata = _read_metadata(staged / "profile.json", ("name",))
             metadata["name"] = name.strip()
+            metadata.pop("game_key", None)
             _write_metadata(staged / "profile.json", metadata)
         staged.rename(target)
     return target

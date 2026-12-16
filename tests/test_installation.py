@@ -115,6 +115,24 @@ class InstallationTests(unittest.TestCase):
         remove(self.project, self.data, self.engine, lambda _message: True)
         self.assertFalse(self.lobby.exists())
 
+    def test_game_profile_key_keeps_the_workspace_key_loadable(self):
+        profile = self.project / "profiles" / "hard"
+        (profile / "profile.json").write_text('{"name":"PracTac-D","game_key":"PracTac-D"}')
+        (profile / "config" / "base.json").write_text('{"value":1}')
+        clone_profile(self.project, "Independent", "hard")
+
+        result = install(self.project, self.data, self.engine, lambda _message: True)
+        options = (result.path / "AIOptions.lua").read_text()
+        self.assertIn("option.def = 'PracTac-D'", options)
+        self.assertIn("key = 'PracTac-D', name = 'PracTac-D'", options)
+        self.assertIn("key = 'independent', name = 'Independent'", options)
+        self.assertNotIn("key = 'hard', name", options)
+        self.assertIn({"key": "PracTac-D", "name": "PracTac-D"}, result.entries[0]["profiles"])
+        for key in ("PracTac-D", "hard"):
+            self.assertEqual((result.path / "script" / key / "main.as").read_text(), "main")
+            self.assertEqual((result.path / "config" / key / "base.json").read_text(), '{"value":1}')
+        self.assertEqual(inspect_status(self.project, self.data, self.engine)["status"], "up_to_date")
+
     def native_runtime(self, content, engine=None):
         digest = hashlib.sha256(content).hexdigest() if content is not None else None
         dll = self.project.parent / f"{digest}.dll" if digest else None

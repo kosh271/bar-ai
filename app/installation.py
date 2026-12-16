@@ -8,7 +8,7 @@ import os
 import re
 import shutil
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 from typing import Callable, Iterator
@@ -16,7 +16,7 @@ from typing import Callable, Iterator
 from . import native_runtime
 from .native_runtime import Runtime, sha256 as _file_sha256
 from .projects import (
-    ProjectError, _is_link, _profile_path, list_profiles, profile_files, project_metadata,
+    ProjectError, _is_link, _profile_path, list_profiles, profile_files, profile_game_key, project_metadata,
     validate_deploy_metadata, validate_deploy_name,
 )
 
@@ -113,11 +113,18 @@ class _Deployment:
     native: dict[str, dict]
     name: str
     default: str
+    game_keys: dict[str, str] = field(default_factory=dict)
+
+    def game_key(self, key: str) -> str:
+        return self.game_keys.get(key, key)
+
+    def game_profiles(self) -> list[tuple[str, str]]:
+        return [(self.game_key(key), label) for key, label in self.profiles]
 
     def entry(self, short_name: str) -> dict:
         return {
             "short_name": short_name, "version": self.version, "name": self.name,
-            "profiles": [{"key": key, "name": label} for key, label in self.profiles],
+            "profiles": [{"key": key, "name": label} for key, label in self.game_profiles()],
         }
 
 
@@ -130,9 +137,16 @@ def _deployments(project: Path, name: str, default: str, engine: str) -> tuple[l
         return native_runtime.attached(project)
 
     try:
+        profiles = list_profiles(project)
         generated = native_runtime.claims_generated_runtime(project)
-        for key, label in list_profiles(project):
+        reserved_keys = {key.casefold() for key, _ in profiles}
+        for key, label in profiles:
             profile = _profile_path(project, key)
+            game_key = profile_game_key(profile)
+            if game_key != key:
+                if game_key.casefold() in reserved_keys:
+                    raise InstallationError(f"In-game profile key {game_key!r} collides with another profile.")
+                reserved_keys.add(game_key.casefold())
             runtime = native_runtime.for_profile(profile, project_runtime, generated=generated)
             blocked = runtime_for_engine(runtime, engine)
             if blocked:
@@ -148,6 +162,7 @@ def _deployments(project: Path, name: str, default: str, engine: str) -> tuple[l
                     raise InstallationError(f"Native DLLs collide at version {version}.")
                 group.native[key] = runtime.summary()
             group.profiles.append((key, label))
+            group.game_keys[key] = game_key
             if key == default:
                 group.default = key
     except ProjectError as error:
@@ -253,17 +268,18 @@ def _package_inputs(stock: Path, short_name: str, group: _Deployment) -> tuple[P
         if not source.is_file() or _link(source):
             raise InstallationError(f"Stock BARbarIAn file not found or is a link: {source}")
     return (dll, _info(info.read_text(encoding="utf-8"), short_name, group.name, group.version),
-            _options(options.read_text(encoding="utf-8"), group.profiles, group.default))
+            _options(options.read_text(encoding="utf-8"), group.game_profiles(), group.game_key(group.default)))
 
 
-def _profile_destinations(project: Path, profiles: list[tuple[str, str]]) -> Iterator[tuple[Path, Path]]:
-    for key, _name in profiles:
+def _profile_destinations(project: Path, group: _Deployment) -> Iterator[tuple[Path, Path]]:
+    for key, _name in group.profiles:
         profile = _profile_path(project, key)
         files = profile_files(profile)
         if Path("script") / "init.as" not in files or Path("script") / "main.as" not in files:
             raise InstallationError(f"Profile {key} is missing init.as or main.as.")
-        for relative in files:
-            yield profile / relative, Path(relative.parts[0]) / key / Path(*relative.parts[1:])
+        for destination in dict.fromkeys((key, group.game_key(key))):
+            for relative in files:
+                yield profile / relative, Path(relative.parts[0]) / destination / Path(*relative.parts[1:])
 
 
 def _expected_hashes(project: Path, stock: Path, short_name: str, group: _Deployment) -> dict[str, str]:
@@ -273,7 +289,7 @@ def _expected_hashes(project: Path, stock: Path, short_name: str, group: _Deploy
         "AIInfo.lua": hashlib.sha256(info_text.replace("\n", os.linesep).encode("utf-8")).hexdigest(),
         "AIOptions.lua": hashlib.sha256(options_text.replace("\n", os.linesep).encode("utf-8")).hexdigest(),
     }
-    for source, destination in _profile_destinations(project, group.profiles):
+    for source, destination in _profile_destinations(project, group):
         result[destination.as_posix()] = _file_sha256(source)
     return result
 
@@ -336,7 +352,7 @@ def _prepare(project: Path, stock: Path, target: Path, short_name: str, group: _
     shutil.copy2(dll, target / "SkirmishAI.dll")
     (target / "AIInfo.lua").write_text(info_text, encoding="utf-8")
     (target / "AIOptions.lua").write_text(options_text, encoding="utf-8")
-    for source, relative in _profile_destinations(project, group.profiles):
+    for source, relative in _profile_destinations(project, group):
         destination = target / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, destination)

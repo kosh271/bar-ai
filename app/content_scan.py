@@ -101,8 +101,13 @@ def scan(engine: Path, progress: Callable[[int, int], None]) -> dict:
                         key = text(lib.GetOptionListItemKey(option, j))
                         profiles.append({"key": key, "name": text(lib.GetOptionListItemName(option, j)) or key})
                     default = text(lib.GetOptionListDef(option))
-                    if default and not any(p["key"] == default for p in profiles):
-                        profiles.insert(0, {"key": default, "name": f"{default} (default)"})
+                    if default:
+                        # Recoil lowercases list item keys but preserves the default's spelling.
+                        item = next((p for p in profiles if p["key"].casefold() == default.casefold()), None)
+                        if item is not None:
+                            item["key"] = default
+                        else:
+                            profiles.insert(0, {"key": default, "name": f"{default} (default)"})
             ais.append({"short_name": data["shortName"], "version": data["version"],
                         "name": data.get("name") or data["shortName"], "profiles": profiles})
         return {"maps": [maps[name] for name in sorted(maps)], "games": sorted(set(games)),
