@@ -801,6 +801,46 @@ def _smoke_load_errors(text: str, players: list[Player]) -> list[str]:
     return errors
 
 
+_CREATE_AI_LINE = re.compile(r"\[EOH::CreateSkirmishAI\(id=(\d+)\)\]")
+_PREINIT_AI_LINE = re.compile(r"\[AIWrapper::PreInit\]\[AI=(\d+)\s+team=(\d+)\]")
+_FETCH_UNKNOWN_AI_LINE = re.compile(
+    r"Error:\s*\[FetchSkirmishAILibrary\]\s*unknown skirmish AI(.*?)specified",
+    re.IGNORECASE,
+)
+
+
+def _smoke_unknown_ai_errors(text: str, players: list[Player]) -> list[str]:
+    last_ai_id: int | None = None
+    last_team: int | None = None
+    unknown_labels: list[str] = []
+    saw_unknown = False
+    for line in text.splitlines():
+        if created := _CREATE_AI_LINE.search(line):
+            last_ai_id = int(created[1])
+            last_team = None
+            continue
+        if preinit := _PREINIT_AI_LINE.search(line):
+            last_ai_id = int(preinit[1])
+            last_team = int(preinit[2])
+            continue
+        if unknown := _FETCH_UNKNOWN_AI_LINE.search(line):
+            saw_unknown = True
+            spec = unknown.group(1).strip()
+            if spec:
+                unknown_labels.append(spec)
+            else:
+                idx = last_team if last_team is not None and 0 <= last_team < len(players) else last_ai_id
+                if idx is not None and 0 <= idx < len(players):
+                    player = players[idx]
+                    unknown_labels.append(f"{player.short_name}:{player.version}")
+    if not saw_unknown:
+        return []
+    if unknown_labels:
+        labels = ", ".join(sorted(set(unknown_labels)))
+        return [f"The engine could not find installed AI version(s): {labels}. Refresh installed content or reinstall the AI."]
+    return ["The engine reported an unknown Skirmish AI ([FetchSkirmishAILibrary]). Refresh installed content or reinstall the AI."]
+
+
 def _match_environment(data: Path, run: Path, local_data: Path) -> dict[str, str]:
     env = {
         **os.environ, "SPRING_DATADIR": str(data), "SPRING_WRITEDIR": str(run),
@@ -875,6 +915,7 @@ def _run_smoke(
         missing = re.findall(r"Error: Skirmish AI (\S+) not found!", log)
         if missing:
             failures.append("The engine could not find: " + ", ".join(sorted(set(missing))))
+        failures.extend(_smoke_unknown_ai_errors(log, players))
         compile_errors = re.findall(
             r"[^\n]{0,40}\(?\d+, \d+\) : ERR[^\n]{0,90}|Fix compilation errors[^\n]{0,60}", log
         )

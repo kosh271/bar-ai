@@ -164,3 +164,57 @@ test("tournament budget breakdown scales full coverage with maps and describes e
         assert.ok(result.description.length > 20, `${kind} should include a descriptive summary`);
     }
 });
+
+test("resolveInstalledAiChoice rebinds stale native AI versions and formatAiChoiceLabel disambiguates duplicates", () => {
+    const context = vm.createContext({});
+    vm.runInContext(source, context);
+    const choices = [
+        JSON.stringify(["Zathras", "1-d5aa2c5d5a9e6d0b", "zathras"]),
+        JSON.stringify(["BARb", "stable", "hard"]),
+    ];
+    context.choices = choices;
+    assert.equal(
+        vm.runInContext(`resolveInstalledAiChoice(${JSON.stringify(["Zathras", "1-02ed7e17a3178610", "zathras"])}, choices)`, context),
+        choices[0],
+    );
+    assert.equal(
+        vm.runInContext(`resolveInstalledAiChoice(${JSON.stringify(JSON.stringify(["Zathras", "1-02ed7e17a3178610", "zathras"]))}, choices)`, context),
+        choices[0],
+    );
+    assert.equal(
+        vm.runInContext(`resolveInstalledAiChoice(${JSON.stringify(["Zathras", "1-02ed7e17a3178610", "missing"])}, choices)`, context),
+        null,
+    );
+
+    // Studio native version resolves unambiguously alongside an unmanaged non-Studio version
+    const multiChoices = [
+        JSON.stringify(["Zathras", "1-d5aa2c5d5a9e6d0b", "zathras"]),
+        JSON.stringify(["Zathras", "custom-fork", "zathras"]),
+    ];
+    context.multiChoices = multiChoices;
+    assert.equal(
+        vm.runInContext(`resolveInstalledAiChoice(${JSON.stringify(["Zathras", "1-02ed7e17a3178610", "zathras"])}, multiChoices)`, context),
+        multiChoices[0],
+    );
+
+    // Ambiguous when two Studio native versions are installed
+    context.ambiguousChoices = [
+        JSON.stringify(["Zathras", "1-d5aa2c5d5a9e6d0b", "zathras"]),
+        JSON.stringify(["Zathras", "1-1111111111111111", "zathras"]),
+    ];
+    assert.equal(
+        vm.runInContext(`resolveInstalledAiChoice(${JSON.stringify(["Zathras", "1-02ed7e17a3178610", "zathras"])}, ambiguousChoices)`, context),
+        null,
+    );
+
+    const counts = vm.runInContext(`countAiShortNames([{short_name: "Zathras"}, {short_name: "Zathras"}, {short_name: "BARb"}])`, context);
+    context.counts = counts;
+    assert.equal(
+        vm.runInContext(`formatAiChoiceLabel({short_name: "Zathras", version: "1-d5aa2c5d5a9e6d0b", name: "Zathras"}, {name: "Zathras"}, counts)`, context),
+        "Zathras (1-d5aa2c5d5a9e6d0b) · Zathras",
+    );
+    assert.equal(
+        vm.runInContext(`formatAiChoiceLabel({short_name: "BARb", version: "stable", name: "BARbarIAn"}, {name: "Hard"}, counts)`, context),
+        "BARbarIAn · Hard",
+    );
+});

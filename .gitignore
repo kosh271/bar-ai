@@ -16,6 +16,10 @@ runtime/
 build/
 dist/
 
+# Rust build outputs and template library lockfiles
+target/
+app/templates/*/Cargo.lock
+
 # Python
 __pycache__/
 *.py[cod]

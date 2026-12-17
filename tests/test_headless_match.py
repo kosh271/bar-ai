@@ -492,6 +492,34 @@ class MultiAIRosterScriptTests(unittest.TestCase):
         self.assertEqual(summary["teams"][0]["profile_loaded"], "default")
         self.assertEqual(summary["teams"][1]["profile_loaded"], "hard")
 
+    def test_smoke_detects_fetch_skirmish_ai_unknown_error(self):
+        players = [
+            Player("Zathras", "1-02ed7e17a3178610", "zathras", "Armada", 0, "Zathras"),
+            Player("BARb", "stable", "hard", "Cortex", 1, "BARbarIAn"),
+        ]
+        log = "\n".join((
+            "[f=-000001] [EOH::CreateSkirmishAI(id=0)]",
+            "[f=-000001] [AIWrapper::PreInit][AI=0 team=0] creating callbacks",
+            "[f=-000001] Error: [FetchSkirmishAILibrary] unknown skirmish AI   specified",
+            "[f=-000001] Skirmish AI <BARbarIAn-stable>: Load script: LuaRules/Configs/BARb/stable/script/hard/main.as",
+        ))
+        errors = headless._smoke_unknown_ai_errors(log, players)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("Zathras:1-02ed7e17a3178610", errors[0])
+        self.assertIn("Refresh installed content", errors[0])
+
+        named_log = "[f=-000001] Error: [FetchSkirmishAILibrary] unknown skirmish AI FooBar-1 specified"
+        self.assertEqual(
+            headless._smoke_unknown_ai_errors(named_log, players),
+            ["The engine could not find installed AI version(s): FooBar-1. Refresh installed content or reinstall the AI."],
+        )
+
+        unmapped_log = "[f=-000001] Error: [FetchSkirmishAILibrary] unknown skirmish AI   specified"
+        self.assertEqual(
+            headless._smoke_unknown_ai_errors(unmapped_log, players),
+            ["The engine reported an unknown Skirmish AI ([FetchSkirmishAILibrary]). Refresh installed content or reinstall the AI."],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -29,7 +29,7 @@ const state = {
         first: "", second: "", faction1: "Armada", faction2: "Cortex",
         side1: [], side2: [], seriesGames: 1, swapSides: false, seriesMaps: [], factionPairs: [],
         minutes: 120, skip: false, startOptions: DEFAULT_START_OPTIONS, snapshot: null, statusError: "", capacity: null,
-        history: [], historyOffset: 0, historyNext: null,
+        history: [], historyOffset: 0, historyNext: null, deletingHistory: false,
         historyFilters: {project: "", profile: "", map: "", checkpoint: ""}, historyError: ""
     }
 };
@@ -3182,20 +3182,69 @@ function renderSeriesScoreboard(container, scores = []) {
         container.append(element("h3", "", heading), grid);
     }
 }
+function updateMatchHistoryDeleteControls() {
+    const deleteAll = $("match-history-delete-all");
+    const m = state.match;
+    const entries = m.history || [];
+    const hasFilters = Object.values(m.historyFilters || {}).some(value => value && value.trim());
+    if (deleteAll) {
+        deleteAll.disabled = !!m.deletingHistory || (!entries.length && m.historyOffset === 0 && !hasFilters);
+    }
+    for (const btn of document.querySelectorAll("#match-history-body button.history-delete-entry")) {
+        btn.disabled = !!m.deletingHistory || btn.dataset.missingId === "true";
+    }
+}
+async function deleteMatchHistory({id = null, all = false} = {}) {
+    const m = state.match;
+    if (m.deletingHistory) return;
+    const feedback = $("match-history-delete-feedback");
+    const setFeedback = (text, isError = false) => {
+        if (!feedback) return;
+        feedback.className = isError ? "inline-error" : "muted";
+        feedback.textContent = text;
+    };
+    if (all && isMatchActive(m.snapshot) && ["match", "experiment"].includes(m.snapshot?.operation)) {
+        setFeedback("Wait for the current match or experiment to finish before deleting all match history.", true);
+        return;
+    }
+    if (!all && !id) return;
+    const promptText = all
+        ? "Permanently delete all match history entries, including entries on other pages? Run logs and replays stay in Artifact storage."
+        : "Permanently delete this match history entry? Run logs and replays stay in Artifact storage.";
+    if (!confirm(promptText)) return;
+    m.deletingHistory = true;
+    updateMatchHistoryDeleteControls();
+    setFeedback("Deleting match history…");
+    try {
+        const result = await api("/api/match/history/delete", all ? {all: true} : {id});
+        await loadMatchHistory(all ? 0 : m.historyOffset);
+        const count = typeof result.removed === "number" ? result.removed : 1;
+        setFeedback(all
+            ? `Deleted ${count} match history ${count === 1 ? "entry" : "entries"}.`
+            : "Match history entry deleted.");
+    } catch (error) {
+        setFeedback("Could not delete match history. " + errorText(error), true);
+    } finally {
+        m.deletingHistory = false;
+        updateMatchHistoryDeleteControls();
+    }
+}
 function renderMatchHistory(container) {
     if (!container) return;
     if (state.match.historyError) {
         container.replaceChildren(notice("Cannot load match history: " + state.match.historyError, true));
+        updateMatchHistoryDeleteControls();
         return;
     }
     const entries = state.match.history || [];
     if (!entries.length) {
         container.replaceChildren(element("p", "muted", "No recorded matches or benchmark series match the current filters."));
+        updateMatchHistoryDeleteControls();
         return;
     }
     const wrap = element("div", "table-wrap"), table = element("table");
     const head = table.createTHead().insertRow(), body = table.createTBody();
-    for (const label of ["When", "Run", "Map(s)", "Matchup", "Outcome", "Duration", "Checkpoint & Sync", "Logs"]) {
+    for (const label of ["When", "Run", "Map(s)", "Matchup", "Outcome", "Duration", "Checkpoint & Sync", "Logs", "Actions"]) {
         head.append(element("th", "", label));
     }
     for (const entry of entries) {
@@ -3240,6 +3289,18 @@ function renderMatchHistory(container) {
         if (entry.sweep_source?.project && entry.sweep_source?.profile) {
             matchup.append(element("div", "muted", `Sweep source ${entry.sweep_source.project} / ${entry.sweep_source.profile}`));
         }
+        const entryId = entry.id || entry.run_dir || "";
+        const actionsCell = element("td");
+        const del = button(
+            "Delete",
+            () => deleteMatchHistory({id: entryId}),
+            "action history-delete-entry",
+            "Remove this entry from Match history. Run logs and replays stay in Artifact storage."
+        );
+        del.setAttribute("aria-label", `Delete match history entry from ${when}`);
+        if (!entryId) del.dataset.missingId = "true";
+        del.disabled = !entryId || !!state.match.deletingHistory;
+        actionsCell.append(del);
         tr.append(
             element("td", "", when),
             element("td", "", kindLabel),
@@ -3247,13 +3308,14 @@ function renderMatchHistory(container) {
             matchup,
             element("td", "", entry.outcome || "—"),
             element("td", "", typeof entry.elapsed_seconds === "number" ? `${entry.elapsed_seconds.toFixed(1)}s` : "—"),
-            syncCell, logs
+            syncCell, logs, actionsCell
         );
         gridData(tr, {0: entry.timestamp || null, 5: entry.elapsed_seconds});
         body.append(tr);
     }
     wrap.append(table);
-    container.replaceChildren(gridTable(table, wrap, "match history", {actions: [7]}).shell);
+    container.replaceChildren(gridTable(table, wrap, "match history", {actions: [7, 8]}).shell);
+    updateMatchHistoryDeleteControls();
 }
 function historyPagination(id, offset, nextOffset, load) {
     const row = element("div", "row");
@@ -3535,16 +3597,41 @@ function matchView(target) {
         } else {
             if (!content.games.includes(m.game)) m.game = content.games[0];
             if (!content.maps.some(map => map.name === m.map)) m.map = content.maps[0].name;
+            const shortNameCounts = countAiShortNames(content.ais);
             const choices = content.ais.flatMap(ai => (ai.profiles.length ? ai.profiles : [{key: "", name: "Default"}])
-                .map(profile => ({value: JSON.stringify([ai.short_name, ai.version, profile.key]), label: `${ai.name} · ${profile.name}`})));
-            if (!choices.some(c => c.value === m.first)) {
+                .map(profile => ({
+                    value: JSON.stringify([ai.short_name, ai.version, profile.key]),
+                    label: formatAiChoiceLabel(ai, profile, shortNameCounts),
+                })));
+            const choiceValues = choices.map(c => c.value);
+            let rebound = false;
+            const resolvedFirst = resolveInstalledAiChoice(m.first, choiceValues);
+            if (resolvedFirst) {
+                if (resolvedFirst !== m.first) rebound = true;
+                m.first = resolvedFirst;
+            } else {
                 m.first = choices.find(c => JSON.parse(c.value)[0] === state.project)?.value || choices[0].value;
             }
-            if (!choices.some(c => c.value === m.second)) m.second = choices[0].value;
-            m.side1 = (Array.isArray(m.side1) ? m.side1 : []).filter(slot => choices.some(c => c.value === slot.ai));
-            m.side2 = (Array.isArray(m.side2) ? m.side2 : []).filter(slot => choices.some(c => c.value === slot.ai));
+            const resolvedSecond = resolveInstalledAiChoice(m.second, choiceValues);
+            if (resolvedSecond) {
+                if (resolvedSecond !== m.second) rebound = true;
+                m.second = resolvedSecond;
+            } else {
+                m.second = choices[0].value;
+            }
+            const rebindRoster = slots => (Array.isArray(slots) ? slots : []).flatMap(slot => {
+                const resolved = resolveInstalledAiChoice(slot?.ai, choiceValues);
+                if (!resolved) return [];
+                if (resolved !== slot.ai) rebound = true;
+                return [{...slot, ai: resolved}];
+            });
+            m.side1 = rebindRoster(m.side1);
+            m.side2 = rebindRoster(m.side2);
             if (!m.side1.length) m.side1 = [{ai: m.first, faction: m.faction1 || "Armada"}];
             if (!m.side2.length) m.side2 = [{ai: m.second, faction: m.faction2 || "Cortex"}];
+            m.first = m.side1[0].ai;
+            m.second = m.side2[0].ai;
+            if (rebound) rememberMatchPreferences();
             const row = element("div", "row");
             const mapField = dropdown("Primary map", content.maps.map(v => [v.name,
                     `${v.name} (${v.width && v.height ? `${v.width / 512} × ${v.height / 512}` : "size unknown"})`
@@ -3802,12 +3889,24 @@ function matchView(target) {
             projFilterInput.value = profFilterInput.value = mapFilterInput.value = ckptFilterInput.value = "";
             loadMatchHistory(0);
         }));
+    const historyActions = element("div", "row");
+    const deleteAll = button(
+        "Delete all history",
+        () => deleteMatchHistory({all: true}),
+        "action",
+        "Remove every saved match history entry, including entries on other pages or hidden by filters. Run logs and replays stay in Artifact storage."
+    );
+    deleteAll.id = "match-history-delete-all";
+    const deleteFeedback = element("p", "muted");
+    deleteFeedback.id = "match-history-delete-feedback";
+    deleteFeedback.setAttribute("role", "status");
+    historyActions.append(deleteAll, deleteFeedback);
     const historyBody = element("div");
     historyBody.id = "match-history-body";
     const pagination = historyPagination("match-history-pagination",
         () => m.historyOffset, () => m.historyNext, loadMatchHistory);
+    historyPanel.append(filterRow, historyActions, historyBody, pagination);
     renderMatchHistory(historyBody);
-    historyPanel.append(filterRow, historyBody, pagination);
     m.artifactStorage ??= artifactStoragePanel();
     target.append(panel, historyPanel, m.artifactStorage);
 }

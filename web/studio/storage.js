@@ -38,6 +38,7 @@ function artifactStoragePanel() {
     });
     const updateControls = () => {
         remove.disabled = busy || !selection.size;
+        removeAll.disabled = busy || !data?.total_runs;
         previous.disabled = busy || offset === 0;
         next.disabled = busy || nextOffset == null;
         refresh.disabled = busy;
@@ -107,13 +108,31 @@ function artifactStoragePanel() {
             await load();
         }, () => refresh);
     });
+    const removeAll = button("Delete all artifacts", () => {
+        if (!data?.total_runs) return;
+        const plural = data.total_runs === 1 ? "run" : "runs";
+        const protectedNote = data.protected_runs > 0
+            ? `\n\nThis includes ${data.protected_runs} protected ${data.protected_runs === 1 ? "run" : "runs"} (runs with replays or pinned runs).`
+            : "";
+        if (!confirm(`Permanently delete artifacts for all ${data.total_runs} ${plural} (${formatStorageBytes(data.total_bytes)})?${protectedNote}`)) return;
+        operate(async () => {
+            const result = await api("/api/storage", {action: "cleanup_all", confirm: true});
+            const removed = result.removed || [];
+            const failures = (result.failed || []).map(item => `${item.id}: ${item.error}`);
+            feedback.textContent = [
+                `Deleted artifacts for ${removed.length} ${removed.length === 1 ? "run" : "runs"}.`,
+                ...failures,
+            ].join(" ");
+            await load(0);
+        }, () => refresh);
+    }, "action", "Delete every run artifact folder in Artifact storage, including runs with replays and pinned runs.");
     const refresh = button("Refresh storage", () => operate(load, () => refresh));
     const previous = button("Previous artifact page", () => operate(() => load(Math.max(0, offset - 25)),
         () => previous.disabled ? next : previous));
     const next = button("Next artifact page", () => operate(() => load(nextOffset),
         () => next.disabled ? previous : next));
-    actions.append(remove, refresh, previous, next);
-    details.append(summary, element("p", "muted", "Pin runs you want to keep. Replays are protected automatically. Cleanup is available when the current operation finishes."),
+    actions.append(remove, removeAll, refresh, previous, next);
+    details.append(summary, element("p", "muted", "Pin runs you want to keep. Replays are protected from selected cleanup, while Delete all artifacts removes every run including replays and pinned runs. Cleanup is available when the current operation finishes."),
         usage, grid.shell, actions, feedback);
     grid.shell.hidden = true;
     details.addEventListener("toggle", () => { if (details.open && !data) operate(load); });

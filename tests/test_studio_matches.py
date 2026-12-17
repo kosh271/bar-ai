@@ -1445,6 +1445,139 @@ class BenchmarkSeriesAndHistoryTests(unittest.TestCase):
             )
             self.assertEqual(self.wait()["state"], "completed")
 
+    def test_cached_content_and_sync_project_ais_prune_stale_native_versions(self):
+        from app.settings import save_content_cache
+        data = self.installation.data
+        engine_dir = self.root / "engine"
+        skirmish_dir = data / "engine" / self.engine / "AI" / "Skirmish"
+        live_ver = "1-d5aa2c5d5a9e6d0b"
+        stale_ver = "1-02ed7e17a3178610"
+        (skirmish_dir / "Zathras" / live_ver).mkdir(parents=True, exist_ok=True)
+        (skirmish_dir / "BARb" / "stable").mkdir(parents=True, exist_ok=True)
+        (engine_dir / "AI" / "Skirmish" / "BARb" / "stable").mkdir(parents=True, exist_ok=True)
+        (engine_dir / "AI" / "Skirmish" / "Zathras" / live_ver).mkdir(parents=True, exist_ok=True)
+
+        cache_path = self.service._content_cache_path(data, self.engine)
+        save_content_cache(cache_path, data, self.engine, {
+            "maps": [{"name": "Map", "width": 512, "height": 512}],
+            "games": ["Game"],
+            "ais": [
+                {"short_name": "Zathras", "version": stale_ver, "name": "Zathras",
+                 "profiles": [{"key": "zathras", "name": "Zathras"}]},
+                {"short_name": "Zathras", "version": live_ver, "name": "Zathras",
+                 "profiles": [{"key": "zathras", "name": "Zathras"}]},
+                {"short_name": "BARb", "version": "stable", "name": "BARbarIAn",
+                 "profiles": [{"key": "hard", "name": "Hard"}]},
+            ],
+            "warnings": [],
+        })
+        cached = self.service.cached_content(self.installation.root, self.engine)
+        self.assertEqual(
+            [(ai["short_name"], ai["version"]) for ai in cached["ais"]],
+            [("Zathras", live_ver), ("BARb", "stable")],
+        )
+
+        # Validation with engine_dir rejects a stale version even if a caller passes stale cached content
+        stale_content = {
+            "maps": [{"name": "Map", "width": 512, "height": 512}],
+            "games": ["Game"],
+            "ais": [
+                {"short_name": "Zathras", "version": stale_ver, "name": "Zathras",
+                 "profiles": [{"key": "zathras", "name": "Zathras"}]},
+                {"short_name": "BARb", "version": "stable", "name": "BARbarIAn",
+                 "profiles": [{"key": "hard", "name": "Hard"}]},
+            ],
+            "warnings": [],
+        }
+        with self.assertRaisesRegex(MatchError, "no longer installed"):
+            self.service._validate_players(
+                [
+                    {"short_name": "Zathras", "version": stale_ver, "profile": "zathras", "faction": "Armada", "ally": 0},
+                    {"short_name": "BARb", "version": "stable", "profile": "hard", "faction": "Cortex", "ally": 1},
+                ],
+                stale_content,
+                engine_dir=engine_dir,
+            )
+
+        # sync_project_ais removes obsolete native versions even when not passed in removed_versions
+        next_ver = "1-aaaaaaaaaaaaaaaa"
+        (skirmish_dir / "Zathras" / live_ver).rmdir()
+        (skirmish_dir / "Zathras" / next_ver).mkdir(parents=True)
+        updated = self.service.sync_project_ais(
+            self.installation.root, self.engine, "Zathras",
+            [{"short_name": "Zathras", "version": next_ver, "name": "Zathras",
+              "profiles": [{"key": "zathras", "name": "Zathras"}]}],
+        )
+        self.assertTrue(updated)
+        refreshed = MatchService(self.root).cached_content(self.installation.root, self.engine)
+        self.assertEqual(
+            [(ai["short_name"], ai["version"]) for ai in refreshed["ais"]],
+            [("Zathras", next_ver), ("BARb", "stable")],
+        )
+
+    def test_delete_history_individual_legacy_and_all_preserves_artifacts(self):
+        matches_dir = self.service.local_data / "matches"
+        matches_dir.mkdir(parents=True)
+        for run_name in ("match-one", "match-two", "match-legacy"):
+            run_dir = matches_dir / run_name
+            run_dir.mkdir()
+            (run_dir / "result.json").write_text(json.dumps({
+                "result": "Winner: side 1.",
+                "timestamp": "2026-12-17T10:00:00+00:00",
+                "game": "Game",
+                "map": "Map",
+                "players": [],
+            }), encoding="utf-8")
+
+        self.service._append_history({
+            "id": "entry-one", "kind": "match", "timestamp": "2026-12-17T11:00:00+00:00",
+            "state": "completed", "engine": "engine", "game": "Game", "map": "Map", "maps": ["Map"],
+            "minutes": 10, "skip_smoke": True, "outcome": "Winner: side 1.", "elapsed_seconds": 5.0,
+            "summary": "Winner: side 1.", "run_dir": "match-one", "players": [], "projects": [], "series": None,
+        })
+        self.service._append_history({
+            "id": "entry-two", "kind": "match", "timestamp": "2026-12-17T12:00:00+00:00",
+            "state": "completed", "engine": "engine", "game": "Game", "map": "Map", "maps": ["Map"],
+            "minutes": 10, "skip_smoke": True, "outcome": "Winner: side 2.", "elapsed_seconds": 6.0,
+            "summary": "Winner: side 2.", "run_dir": "match-two", "players": [], "projects": [], "series": None,
+        })
+
+        self.assertEqual([e["id"] for e in self.service.history()], ["entry-two", "entry-one", "match-legacy"])
+
+        # Delete one indexed entry -> hidden from history (not resurrected as legacy), artifacts stay on disk
+        self.assertEqual(self.service.delete_history("entry-one"), {"removed": 1})
+        self.assertEqual([e["id"] for e in self.service.history()], ["entry-two", "match-legacy"])
+        self.assertTrue((matches_dir / "match-one").is_dir())
+
+        # Deleting the same ID again fails
+        with self.assertRaisesRegex(MatchError, "unavailable"):
+            self.service.delete_history("entry-one")
+
+        # Delete a legacy directory entry
+        self.assertEqual(self.service.delete_history("match-legacy"), {"removed": 1})
+        self.assertEqual([e["id"] for e in self.service.history()], ["entry-two"])
+        self.assertTrue((matches_dir / "match-legacy").is_dir())
+
+        # Reject deleting all while a match or experiment is running
+        self.service._state.update(operation="match", state="running")
+        with self.assertRaisesRegex(MatchError, "Wait for the current match or experiment"):
+            self.service.delete_history()
+        self.service._state.update(operation=None, state="idle")
+
+        # Delete all remaining history
+        self.assertEqual(self.service.delete_history(), {"removed": 1})
+        self.assertEqual(self.service.history(), [])
+        self.assertTrue((matches_dir / "match-two").is_dir())
+
+        # New match history entry appended afterwards appears normally
+        self.service._append_history({
+            "id": "entry-three", "kind": "match", "timestamp": "2026-12-17T13:00:00+00:00",
+            "state": "completed", "engine": "engine", "game": "Game", "map": "Map", "maps": ["Map"],
+            "minutes": 10, "skip_smoke": True, "outcome": "Draw.", "elapsed_seconds": 7.0,
+            "summary": "Draw.", "run_dir": "match-three", "players": [], "projects": [], "series": None,
+        })
+        self.assertEqual([e["id"] for e in self.service.history()], ["entry-three"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -614,6 +614,22 @@ class StudioServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual([entry["run_dir"] for entry in history["history"]], ["match-first"])
 
+        # Add a replay run alongside the pinned run and verify cleanup_all removes both
+        replay_dir = root / "match-replay" / "demos"
+        replay_dir.mkdir(parents=True)
+        (replay_dir / "game.sdfz").write_bytes(b"demo")
+        self.assertEqual(self._request("/api/storage", method="POST", body={"action": "cleanup_all"}, token=False)[0], 401)
+        self.assertEqual(self._request("/api/storage", method="POST", body={"action": "cleanup_all"})[0], 400)
+        self.assertEqual(
+            self._request("/api/storage", method="POST", body={"action": "cleanup_all", "confirm": False})[0],
+            400,
+        )
+        status, cleared, _ = self._request(
+            "/api/storage", method="POST", body={"action": "cleanup_all", "confirm": True},
+        )
+        self.assertEqual((status, cleared), (200, {"removed": ["match-first", "match-replay"], "failed": []}))
+        self.assertEqual(self._request("/api/storage")[1]["total_runs"], 0)
+
     def test_experiment_status_and_history_can_omit_large_game_lists(self):
         service = self.server.match_service
         experiment_id = "e" * 32
@@ -2125,6 +2141,33 @@ class StudioInstallSeriesHistoryTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(len(hist["history"]), 1)
         self.assertEqual(hist["history"][0]["kind"], "series")
+
+    def test_match_history_delete_endpoint(self):
+        service = self.server.match_service
+        first_id = "a" * 32
+        second_id = "b" * 32
+        service._append_history({
+            "id": first_id, "kind": "match", "timestamp": "2026-12-17T01:00:00+00:00",
+            "state": "completed", "engine": "engine", "game": "Game", "map": "Map", "maps": ["Map"],
+            "minutes": 10, "skip_smoke": True, "outcome": "Winner: side 1.", "elapsed_seconds": 3.0,
+            "summary": "Winner: side 1.", "run_dir": None, "players": [], "projects": [], "series": None,
+        })
+        service._append_history({
+            "id": second_id, "kind": "match", "timestamp": "2026-12-17T02:00:00+00:00",
+            "state": "completed", "engine": "engine", "game": "Game", "map": "Map", "maps": ["Map"],
+            "minutes": 10, "skip_smoke": True, "outcome": "Draw.", "elapsed_seconds": 4.0,
+            "summary": "Draw.", "run_dir": None, "players": [], "projects": [], "series": None,
+        })
+        endpoint = "/api/match/history/delete"
+        self.assertEqual(self._request(endpoint, method="POST", body={"all": True}, token=False)[0], 401)
+        for bad in ({"all": False}, {"id": "../escape"}, {"id": "missing"}, {"id": first_id, "all": True}):
+            self.assertEqual(self._request(endpoint, method="POST", body=bad)[0], 400)
+
+        self.assertEqual(self._request(endpoint, method="POST", body={"id": first_id})[:2], (200, {"removed": 1}))
+        self.assertEqual([item["id"] for item in service.history()], [second_id])
+
+        self.assertEqual(self._request(endpoint, method="POST", body={"all": True})[:2], (200, {"removed": 1}))
+        self.assertEqual(service.history(), [])
 
 
 if __name__ == "__main__":

@@ -156,7 +156,16 @@ async function workshop(t, options = {}) {
         }
         if (pathname === "/api/match/cache") return json({content: options.content ?? content});
         if (pathname === "/api/match/status") return json(fixture.snapshot);
-        if (pathname === "/api/match/history") return json({history: records});
+        if (pathname === "/api/match/history") {
+            const entries = fixture.history ??= options.history ?? [...records];
+            return json({history: entries, next_offset: null});
+        }
+        if (pathname === "/api/match/history/delete") {
+            const entries = fixture.history ??= options.history ?? [...records];
+            const removed = data.all ? entries.length : entries.filter(item => (item.id || item.run_dir) === data.id).length;
+            fixture.history = data.all ? [] : entries.filter(item => (item.id || item.run_dir) !== data.id);
+            return json({removed});
+        }
         if (pathname === "/api/experiment/history") {
             const query = new URL(req.url, "http://localhost").searchParams;
             const saved = fixture.savedExperiments ??= options.savedExperiments ?? (options.savedExperiment ? [options.savedExperiment] : []);
@@ -189,6 +198,11 @@ async function workshop(t, options = {}) {
         if (pathname === "/api/storage" && data.action === "cleanup") {
             fixture.runs = fixture.runs.filter(run => !data.ids.includes(run.id));
             return json({removed: data.ids});
+        }
+        if (pathname === "/api/storage" && data.action === "cleanup_all" && data.confirm === true) {
+            const removed = fixture.runs.map(run => run.id);
+            fixture.runs = [];
+            return json({removed, failed: []});
         }
         if (pathname === "/api/sources") return json({error: "Fixture installation could not be inspected."}, 400);
         if (pathname === "/api/match/logs") return json({offset: 0, next_offset: null, ends_with_newline: true,
@@ -1127,6 +1141,16 @@ test("storage sorting and filtering keep cleanup protection attached to the corr
     await page.getByRole("status").filter({hasText: /3 runs.*450 B/}).waitFor();
     assert.deepEqual(requests.find(request => request.pathname === "/api/storage")?.data,
         {action: "cleanup", ids: ["match-expired"]});
+    const removeAll = page.getByRole("button", {name: "Delete all artifacts"});
+    assert.equal(await removeAll.isDisabled(), false);
+    page.once("dialog", dialog => dialog.accept());
+    await removeAll.click();
+    await page.getByRole("status").filter({hasText: /0 runs · 0 B · 0 protected/}).waitFor();
+    assert.equal(await removeAll.isDisabled(), true);
+    assert.deepEqual(
+        requests.filter(request => request.pathname === "/api/storage").map(request => request.data),
+        [{action: "cleanup", ids: ["match-expired"]}, {action: "cleanup_all", confirm: true}],
+    );
 });
 
 test("sweep submits its own starting conditions and an optional schedule seed", async t => {
@@ -1554,4 +1578,91 @@ test("legacy per-profile native project auto-opens migration dialog, supports do
 
     const migrateReq = requests.find(item => item.pathname === "/api/project/migrate-native");
     assert.deepEqual(migrateReq?.data, {project: "legacy", action: "auto_upgrade"});
+});
+
+test("match history supports deleting individual entries and clearing all history", async t => {
+    const historyEntries = [
+        {
+            id: "entry-newer", kind: "match", timestamp: "2026-12-17T12:00:00+00:00",
+            state: "completed", map: "Fixture Map", outcome: "Winner: side 1.",
+            elapsed_seconds: 12.3, run_dir: "match-newer", players: [], projects: [],
+        },
+        {
+            id: "entry-older", kind: "match", timestamp: "2026-12-17T11:00:00+00:00",
+            state: "failed", map: "Second Map", outcome: "Smoke test failed.",
+            elapsed_seconds: 4.5, run_dir: "match-older", players: [], projects: [],
+        },
+    ];
+    const {page, requests} = await workshop(t, {history: historyEntries});
+    await nav(page, "Test match").click();
+    const panel = page.locator("#match-history-panel");
+    await panel.getByText("Second Map").waitFor();
+
+    const olderRow = panel.locator("tbody tr", {hasText: "Second Map"});
+    page.once("dialog", dialog => dialog.accept());
+    await olderRow.getByRole("button", {name: "Delete"}).click();
+    await olderRow.waitFor({state: "detached"});
+    await panel.getByText("Fixture Map").waitFor();
+
+    page.once("dialog", dialog => dialog.accept());
+    await page.locator("#match-history-delete-all").click();
+    await panel.getByText("No recorded matches or benchmark series match the current filters.").waitFor();
+    assert.equal(await page.locator("#match-history-delete-all").isDisabled(), true);
+
+    assert.deepEqual(
+        requests.filter(request => request.pathname === "/api/match/history/delete").map(request => request.data),
+        [{id: "entry-older"}, {all: true}],
+    );
+});
+
+test("test match auto-rebinds a multi-slot roster across native AI version hash changes", async t => {
+    const staleVersion = "1-02ed7e17a3178610";
+    const freshVersion = "1-d5aa2c5d5a9e6d0b";
+    const customContent = {
+        games: ["Fixture BAR"],
+        maps: [{name: "Fixture Map", width: 512, height: 512}],
+        ais: [
+            {short_name: "Zathras", name: "Zathras", version: freshVersion,
+                profiles: [{key: "zathras", name: "Zathras"}]},
+            {short_name: "BARb", name: "BARbarIAn", version: "stable",
+                profiles: [{key: "hard", name: "Hard"}]},
+        ],
+        warnings: [],
+    };
+    const oldSlot = ["Zathras", staleVersion, "zathras"];
+    const oppSlot = ["BARb", "stable", "hard"];
+    const {page, requests} = await workshop(t, {
+        content: customContent,
+        preferences: {
+            match: {
+                game: "Fixture BAR",
+                map: "Fixture Map",
+                first: oldSlot,
+                second: oppSlot,
+                faction1: "Armada",
+                faction2: "Cortex",
+                minutes: 60,
+                skip_smoke: false,
+                rosters: [
+                    [
+                        {ai: oldSlot, faction: "Armada"},
+                        {ai: oldSlot, faction: "Cortex"},
+                        {ai: oldSlot, faction: "Legion"},
+                        {ai: oldSlot, faction: "Armada"},
+                    ],
+                    [{ai: oppSlot, faction: "Cortex"}],
+                ],
+            },
+        },
+    });
+    await nav(page, "Test match").click();
+    await page.getByRole("heading", {name: "Side 1 · Your team (4)"}).waitFor();
+    const expectedChoice = JSON.stringify(["Zathras", freshVersion, "zathras"]);
+    for (let i = 1; i <= 4; i++) {
+        assert.equal(await page.locator(`#match-roster-1-${i}`).inputValue(), expectedChoice);
+    }
+    const prefSave = requests.find(item => item.pathname === "/api/preferences" && item.data?.match);
+    assert.ok(prefSave, "expected rebound match preferences to be persisted");
+    assert.equal(prefSave.data.match.rosters[0].length, 4);
+    assert.deepEqual(prefSave.data.match.first, ["Zathras", freshVersion, "zathras"]);
 });

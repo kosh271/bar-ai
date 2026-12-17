@@ -345,10 +345,19 @@ class ReplayAnalysisTests(unittest.TestCase):
     def test_search_match_logs_presets_dedupe_and_cli(self):
         self._write_studio_match("match-err1", ai_script_errors=1)
         self._write_studio_match("match-err2", ai_script_errors=1)
+        self._write_studio_match("match-err3", ai_script_errors=0)
+        infolog3 = self.repo / "data" / "studio-matches" / "matches" / "match-err3" / "infolog.txt"
+        infolog3.write_text(
+            "[f=-000001] Error: [FetchSkirmishAILibrary] unknown skirmish AI   specified\n",
+            encoding="utf-8",
+        )
 
         logs = replay_analysis.search_match_logs(self.repo, preset="ai_errors", max_runs=10)
-        self.assertEqual(logs["runs_scanned"], 2)
-        self.assertEqual(logs["runs_with_hits"], 2)
+        self.assertEqual(logs["runs_scanned"], 3)
+        self.assertEqual(logs["runs_with_hits"], 3)
+        self.assertTrue(any(
+            "FetchSkirmishAILibrary" in item["message"] for item in logs["grouped_matches"]
+        ))
         self.assertEqual(logs["grouped_matches"][0]["runs_affected"], 2)
         self.assertIn("Null pointer access", logs["grouped_matches"][0]["message"])
 

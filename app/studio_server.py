@@ -591,7 +591,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             "/api/install", "/api/remove", "/api/installations/managed", "/api/settings",
             "/api/match/cache", "/api/match/scan",
             "/api/catalog/start", "/api/catalog/cancel",
-            "/api/match/start", "/api/match/cancel", "/api/match/cancel-game", "/api/match/replay/copy", "/api/match/parallel",
+            "/api/match/start", "/api/match/cancel", "/api/match/cancel-game", "/api/match/replay/copy",
+            "/api/match/parallel", "/api/match/history/delete",
             "/api/experiment/literal",
             "/api/experiment/start", "/api/experiment/pause", "/api/experiment/promote", "/api/storage",
             "/api/experiment/delete",
@@ -659,6 +660,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     return self._json(200, self.server.match_service.pin_run(payload["id"], payload["pinned"]))
                 if payload.get("action") == "cleanup" and set(payload) == {"action", "ids"}:
                     return self._json(200, self.server.match_service.cleanup_runs(payload["ids"]))
+                if payload.get("action") == "cleanup_all" and set(payload) == {"action", "confirm"} and payload["confirm"] is True:
+                    return self._json(200, self.server.match_service.cleanup_all_runs())
                 raise ValueError("Choose a valid artifact storage action.")
             if parsed.path in {"/api/client/heartbeat", "/api/client/close"}:
                 self._require_fields(payload, ("client_id",))
@@ -855,6 +858,14 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         self._string(payload["id"], "id"), self._string(payload["candidate_id"], "candidate_id"),
                         self._string(payload["name"], "name"),
                     ))
+            if parsed.path == "/api/match/history/delete":
+                if set(payload) == {"all"} and payload["all"] is True:
+                    return self._json(200, self.server.match_service.delete_history())
+                if set(payload) == {"id"}:
+                    return self._json(200, self.server.match_service.delete_history(
+                        self._string(payload["id"], "id"),
+                    ))
+                raise ValueError("Choose one match history ID or request deletion of all match history.")
             if parsed.path == "/api/experiment/delete":
                 if set(payload) == {"all"} and payload["all"] is True:
                     return self._json(200, self.server.match_service.delete_experiments())
@@ -1714,12 +1725,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         short_name, _name, _default = installation._metadata(project_dir)
         cache_updated = False
         try:
-            for version in result.removed_versions:
-                cache_updated |= self.server.match_service.sync_removed_ai(bar_root, engine, short_name, version)
-            for entry in result.entries:
-                cache_updated |= self.server.match_service.sync_installed_ai(
-                    bar_root, engine, entry["short_name"], entry["version"], entry["name"], entry["profiles"],
-                )
+            cache_updated = self.server.match_service.sync_project_ais(
+                bar_root, engine, short_name, result.entries, result.removed_versions,
+            )
         except (MatchError, SettingsError, installation.InstallationError):
             cache_updated = False
         return {

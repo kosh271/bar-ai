@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .headless import MatchError
-from .installation import _check_links, _link
+from .installation import InstallationError, _check_links, _link
 
 
 _PIN = ".studio-pinned"
@@ -110,12 +110,23 @@ def set_pin(run: Path, pinned: bool) -> None:
         marker.unlink(missing_ok=True)
 
 
-def cleanup(runs: list[Path]) -> dict:
-    for run in runs:
-        if inspect_run(run)["protected"]:
-            raise MatchError(f"Run {run.name} is protected from cleanup.")
+def cleanup(runs: list[Path], *, force: bool = False) -> dict:
+    if not force:
+        for run in runs:
+            if inspect_run(run)["protected"]:
+                raise MatchError(f"Run {run.name} is protected from cleanup.")
     removed, failed = [], []
     for run in runs:
+        if force:
+            try:
+                _check_links(run.parent, run)
+                unreadable = inspect_run(run)["unreadable"]
+            except (OSError, InstallationError) as error:
+                failed.append({"id": run.name, "error": str(error)})
+                continue
+            if unreadable:
+                failed.append({"id": run.name, "error": "Run contains symbolic links or unreadable files."})
+                continue
         try:
             shutil.rmtree(run)
         except OSError as error:

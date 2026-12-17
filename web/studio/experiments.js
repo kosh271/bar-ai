@@ -25,12 +25,69 @@ function experimentNumber(label, value, min, max) {
     return [wrap, input];
 }
 
+function countAiShortNames(ais) {
+    const counts = new Map();
+    for (const ai of ais) counts.set(ai.short_name, (counts.get(ai.short_name) || 0) + 1);
+    return counts;
+}
+
+function formatAiChoiceLabel(ai, profile, shortNameCounts) {
+    return (shortNameCounts.get(ai.short_name) || 0) > 1
+        ? `${ai.name} (${ai.version}) · ${profile.name}`
+        : `${ai.name} · ${profile.name}`;
+}
+
+function resolveInstalledAiChoice(savedValue, choiceValues) {
+    let key = "";
+    if (typeof savedValue === "string") {
+        key = savedValue;
+    } else if (Array.isArray(savedValue) && savedValue.length === 3 &&
+        savedValue.every(item => typeof item === "string")) {
+        key = JSON.stringify(savedValue);
+    } else {
+        return null;
+    }
+    if (choiceValues.includes(key)) return key;
+    let parsed;
+    try {
+        parsed = JSON.parse(key);
+    } catch (_) {
+        return null;
+    }
+    if (!Array.isArray(parsed) || parsed.length !== 3 ||
+        !parsed.every(item => typeof item === "string") || !parsed[0]) {
+        return null;
+    }
+    const [shortName, oldVersion, profile] = parsed;
+    const matches = [];
+    for (const value of choiceValues) {
+        try {
+            const candidate = JSON.parse(value);
+            if (Array.isArray(candidate) && candidate.length === 3 &&
+                candidate[0] === shortName && candidate[2] === profile) {
+                matches.push([value, candidate[1]]);
+            }
+        } catch (_) {
+            // Ignore malformed choice entries.
+        }
+    }
+    if (matches.length === 1) return matches[0][0];
+    if (matches.length > 1 && /^1(?:-[0-9a-f]{16})?$/.test(oldVersion)) {
+        const studioMatches = matches.filter(([, version]) => /^1(?:-[0-9a-f]{16})?$/.test(version));
+        if (studioMatches.length === 1) return studioMatches[0][0];
+    }
+    return null;
+}
+
 function tournamentProfiles(choices, savedPlayers, changed) {
     const details = element("details", "experiment-choices");
     details.open = true;
-    const options = new Map(choices);
-    const selected = new Map(savedPlayers.map(({ai, faction}) => [JSON.stringify(ai), faction])
-        .filter(([key]) => options.has(key)));
+    const choiceValues = choices.map(([key]) => key);
+    const selected = new Map();
+    for (const entry of savedPlayers || []) {
+        const resolved = resolveInstalledAiChoice(entry?.ai, choiceValues);
+        if (resolved && !selected.has(resolved)) selected.set(resolved, entry.faction);
+    }
     const summary = describeControl(element("summary"), "Show the installed profiles available for this tournament. Each added profile introduces more matchups.");
     const list = element("div", "tournament-profiles");
     const checks = [];
@@ -310,8 +367,9 @@ function experimentForm(content) {
     const installedMaps = new Set(content.maps.map(map => map.name));
     const sweepSelection = drafts.sweep?.maps?.filter(map => installedMaps.has(map)) ?? [primaryMap.name];
     const [sweepPicker, sweepMaps] = experimentMapPicker(content.maps, sweepSelection, saveDraft);
+    const shortNameCounts = countAiShortNames(content.ais);
     const choices = content.ais.flatMap(ai => (ai.profiles.length ? ai.profiles : [{key: "", name: "Default"}]).map(
-        profile => [JSON.stringify([ai.short_name, ai.version, profile.key]), `${ai.name} · ${profile.name}`]
+        profile => [JSON.stringify([ai.short_name, ai.version, profile.key]), formatAiChoiceLabel(ai, profile, shortNameCounts)]
     ));
     const [candidateList, candidates, setFactionMode] = tournamentProfiles(choices, saved?.players || [], saveDraft);
     const [minutesLabel, minutes] = experimentNumber("Game time limit (minutes)", setups.tournament.minutes, 1, 1193046);
@@ -425,8 +483,7 @@ function experimentForm(content) {
     const previousSource = drafts.sweepSources.get(sourceKey);
     const savedSource = files.some(file => file.path === previousSource?.path) ? previousSource : null;
     let path = savedSource?.path ?? files[0]?.path ?? "";
-    const savedBaseline = JSON.stringify(setups.sweep.baseline);
-    let baseline = choices.some(([key]) => key === savedBaseline) ? savedBaseline : choices[0]?.[0] || "";
+    let baseline = resolveInstalledAiChoice(setups.sweep.baseline, choices.map(([key]) => key)) || choices[0]?.[0] || "";
     const [lineLabel, line] = experimentNumber("Literal line", savedSource?.line ?? 1, 1, 1000000);
     const [columnLabel, column] = experimentNumber("Literal column", savedSource?.column ?? 1, 1, 1000000);
     const [valuesLabel, values] = textInput("Candidate values (2–16)", setups.sweep.values ?? "", "For example, 0.5, 1, 2");

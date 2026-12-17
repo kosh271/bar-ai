@@ -49,6 +49,7 @@ _MAX_FACTION_PAIRING_GAMES = 12_000
 _EXPERIMENT_RECORD_BYTES = 384 * 1024 * 1024
 _LOG_FILES = {"infolog.txt", "stdout.txt", "result.json"}
 _RUN_ID = re.compile(r"(?:match|smoke)-[a-zA-Z0-9_-]{1,64}")
+_NATIVE_VERSION = re.compile(r"^1-[0-9a-f]{16}$")
 _REPLAY_PATH = re.compile(r"demos/([^/\\:\x00-\x1f]+\.sdfz)", re.IGNORECASE)
 _VALID_FACTIONS = settings.FACTIONS
 _FAILURE_MARKERS = (
@@ -490,6 +491,30 @@ class MatchService:
             paths = [studio_storage.run_directory(folder, run_id) for run_id in run_ids]
             return studio_storage.cleanup(paths)
 
+    def cleanup_all_runs(self) -> dict:
+        """Delete every run artifact directory, including runs with replays and pinned runs."""
+        with (self._submission_lock, self._acquire_operation_lease(),
+              studio_storage.artifact_mutation_lease(self.root, self.local_data), self._artifact_lock):
+            if self.is_busy():
+                raise headless.MatchError("Wait for the current operation to finish before deleting artifacts.")
+            folder = self._matches_dir()
+            if not folder.is_dir():
+                return {"removed": [], "failed": []}
+            resolved_folder = folder.resolve()
+            paths = [
+                child for child in sorted(folder.iterdir(), key=lambda path: path.name)
+                if _RUN_ID.fullmatch(child.name)
+                and not installation._link(child)
+                and child.is_dir()
+                and child.resolve().parent == resolved_folder
+            ]
+            result = studio_storage.cleanup(paths, force=True)
+            if result["removed"]:
+                with self._history_lock:
+                    for run_id in result["removed"]:
+                        self._legacy_run_index.pop(folder / run_id, None)
+            return result
+
     def read_log(self, run_id: str, filename: str, offset: int = 0) -> dict:
         run_id = self._run_id(run_id)
         if (not isinstance(filename, str) or filename not in _LOG_FILES
@@ -591,6 +616,36 @@ class MatchService:
                     temporary.unlink(missing_ok=True)
         return {"path": str(target)}
 
+    @staticmethod
+    def _is_stale_ai_on_disk(skirmish_root: Path, short_name: str, version: str) -> bool:
+        if any(not part or part in (".", "..") or any(char in part for char in "/\\:\x00")
+               for part in (short_name, version)):
+            return False
+        if installation._link(skirmish_root) or not skirmish_root.is_dir():
+            return False
+        parent = skirmish_root / short_name
+        target = parent / version
+        if installation._link(parent) or installation._link(target):
+            return False
+        return (parent.is_dir() and not target.is_dir()) or (
+            bool(_NATIVE_VERSION.fullmatch(version)) and not target.is_dir()
+        )
+
+    @classmethod
+    def _prune_stale_cached_ais(cls, content: dict, data: Path, engine: str) -> bool:
+        skirmish_root = data / "engine" / engine / "AI" / "Skirmish"
+        ais = content.get("ais")
+        if not isinstance(ais, list):
+            return False
+        kept = [
+            ai for ai in ais
+            if not cls._is_stale_ai_on_disk(skirmish_root, ai.get("short_name", ""), ai.get("version", ""))
+        ]
+        if len(kept) == len(ais):
+            return False
+        content["ais"] = kept
+        return True
+
     def cached_content(self, bar_root: str | Path, engine: str) -> dict | None:
         if not isinstance(bar_root, (str, Path)) or not str(bar_root).strip():
             raise headless.MatchError("BAR root is required.")
@@ -600,12 +655,24 @@ class MatchService:
         with self._lock:
             if (root, engine) in self._invalidated_scans:
                 return None
-            if self._scan_key == (root, engine) and self._content is not None:
-                return copy.deepcopy(self._content)
             data = root / "data"
             path = self._content_cache_path(data, engine)
             installation._check_links(self.root, path)
-            return settings.load_content_cache(path, data, engine)
+            current_scan = self._scan_key == (root, engine) and self._content is not None
+            content = copy.deepcopy(self._content) if current_scan else settings.load_content_cache(path, data, engine)
+            if content is None:
+                return None
+            if self._prune_stale_cached_ais(content, data, engine):
+                if current_scan:
+                    self._content = copy.deepcopy(content)
+                    scan_result = self._state["result"] if self._state["operation"] == "scan" else None
+                    if scan_result and "content" in scan_result:
+                        scan_result["content"] = copy.deepcopy(content)
+                try:
+                    settings.save_content_cache(path, data, engine, content)
+                except settings.SettingsError:
+                    pass
+            return copy.deepcopy(content) if current_scan else content
 
     def sync_installed_ai(
         self, bar_root: str | Path, engine: str, short_name: str,
@@ -619,9 +686,61 @@ class MatchService:
     def sync_removed_ai(self, bar_root: str | Path, engine: str, short_name: str, version: str) -> bool:
         return self._sync_ai(bar_root, engine, short_name, version, None)
 
+    def sync_project_ais(
+        self, bar_root: str | Path, engine: str, short_name: str,
+        entries: tuple[dict, ...] | list[dict],
+        removed_versions: tuple[str, ...] | list[str] = (),
+    ) -> bool:
+        """Synchronize all installed AI versions for a project and prune stale versions from cache."""
+        removed = set(removed_versions)
+        wanted = {entry["version"] for entry in entries}
+
+        def mutate(content: dict, data: Path) -> bool:
+            ais = content["ais"]
+            skirmish_root = data / "engine" / engine / "AI" / "Skirmish"
+            matches = [
+                index for index, ai in enumerate(ais)
+                if ai["short_name"] == short_name and (
+                    ai["version"] in removed
+                    or ai["version"] in wanted
+                    or (
+                        installation._VERSION.fullmatch(ai["version"])
+                        and ai["version"] not in wanted
+                        and not (skirmish_root / short_name / ai["version"]).is_dir()
+                    )
+                )
+            ]
+            insert_at = matches[0] if matches else len(ais)
+            for index in reversed(matches):
+                del ais[index]
+            for offset, entry in enumerate(entries):
+                ais.insert(insert_at + offset, copy.deepcopy(entry))
+            self._prune_stale_cached_ais(content, data, engine)
+            return True
+
+        return self._mutate_cached_content(bar_root, engine, mutate)
+
     def _sync_ai(
         self, bar_root: str | Path, engine: str, short_name: str, version: str,
         installed: dict | None,
+    ) -> bool:
+        def mutate(content: dict, _data: Path) -> bool:
+            ais = content["ais"]
+            matches = [index for index, ai in enumerate(ais)
+                       if (ai["short_name"], ai["version"]) == (short_name, version)]
+            if installed is None and not matches:
+                return False
+            if matches:
+                for index in reversed(matches):
+                    del ais[index]
+            if installed is not None:
+                ais.insert(matches[0] if matches else len(ais), copy.deepcopy(installed))
+            return True
+
+        return self._mutate_cached_content(bar_root, engine, mutate)
+
+    def _mutate_cached_content(
+        self, bar_root: str | Path, engine: str, mutate: Callable[[dict, Path], bool],
     ) -> bool:
         if not isinstance(bar_root, (str, Path)) or not str(bar_root).strip():
             raise headless.MatchError("BAR root is required.")
@@ -642,16 +761,8 @@ class MatchService:
                 content = settings.load_content_cache(cache_path, data, engine)
             if content is None:
                 return False
-            ais = content["ais"]
-            matches = [index for index, ai in enumerate(ais)
-                       if (ai["short_name"], ai["version"]) == (short_name, version)]
-            if installed is None and not matches:
+            if not mutate(content, data):
                 return False
-            if matches:
-                for index in reversed(matches):
-                    del ais[index]
-            if installed is not None:
-                ais.insert(matches[0] if matches else len(ais), copy.deepcopy(installed))
             if not settings._content_valid(content):
                 raise headless.MatchError("Updated AI profile metadata is invalid.")
             scan_result = self._state["result"] if current_scan and self._state["operation"] == "scan" else None
@@ -766,11 +877,15 @@ class MatchService:
 
         return self._launch("catalog", work)
 
-    def _validate_players(self, players: object, content: dict, *, require_both_sides: bool = True) -> list[headless.Player]:
+    def _validate_players(
+        self, players: object, content: dict, *, require_both_sides: bool = True,
+        engine_dir: Path | None = None,
+    ) -> list[headless.Player]:
         minimum = 2 if require_both_sides else 1
         if not isinstance(players, list) or not minimum <= len(players) <= 16:
             raise headless.MatchError(f"Players must be a list of {minimum} to 16 entries.")
         match_players = []
+        skirmish_root = engine_dir / "AI" / "Skirmish" if engine_dir is not None else None
         for player in players:
             if not isinstance(player, dict):
                 raise headless.MatchError("Each player must be an object.")
@@ -784,6 +899,11 @@ class MatchService:
             ais = [ai for ai in content["ais"] if ai["short_name"] == short_name and ai["version"] == version]
             if len(ais) != 1:
                 raise headless.MatchError(f"AI {short_name}:{version} is not uniquely installed.")
+            if skirmish_root is not None and self._is_stale_ai_on_disk(skirmish_root, short_name, version):
+                raise headless.MatchError(
+                    f"AI {short_name}:{version} is no longer installed in {engine_dir.name}. "
+                    "Refresh installed content or reinstall the AI."
+                )
             profiles = ais[0]["profiles"]
             if profile not in [item["key"] for item in profiles] and (profile or profiles):
                 raise headless.MatchError(f"Profile {profile!r} is not installed for {short_name}:{version}.")
@@ -928,38 +1048,91 @@ class MatchService:
             return f"Could not annotate result for {path.name}: {error}"
         return None
 
-    def _load_history_entries_unlocked(self) -> list[dict]:
+    @staticmethod
+    def _entry_run_dirs(entry: dict) -> set[str]:
+        runs: set[str] = set()
+        run_dir = entry.get("run_dir")
+        if isinstance(run_dir, str) and _RUN_ID.fullmatch(run_dir):
+            runs.add(run_dir)
+        series_info = entry.get("series")
+        if isinstance(series_info, dict):
+            for game_item in series_info.get("games", []):
+                if isinstance(game_item, dict):
+                    game_run = game_item.get("run_dir")
+                    if isinstance(game_run, str) and _RUN_ID.fullmatch(game_run):
+                        runs.add(game_run)
+        return runs
+
+    def _disk_result_runs_unlocked(self, matches_dir: Path) -> set[str]:
+        runs: set[str] = set()
+        if not matches_dir.is_dir():
+            return runs
+        resolved_matches = matches_dir.resolve()
+        for child in sorted(matches_dir.iterdir()):
+            if not _RUN_ID.fullmatch(child.name):
+                continue
+            installation._check_links(matches_dir, child)
+            if not child.is_dir() or not child.resolve().is_relative_to(resolved_matches):
+                continue
+            try:
+                headless.artifact_stat(child, "result.json")
+            except (OSError, headless.MatchError):
+                continue
+            runs.add(child.name)
+        return runs
+
+    def _load_history_data_unlocked(self) -> tuple[list[dict], set[str]]:
         matches_dir = self._matches_dir()
         history_path = matches_dir / "history.json"
         installation._check_links(self.root, history_path)
         try:
             data = json.loads(history_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            return []
+            return [], set()
         except (OSError, UnicodeError, json.JSONDecodeError) as error:
             raise headless.MatchError(f"Cannot read match history {history_path}: {error}") from error
+        hidden = data.get("hidden_runs", []) if isinstance(data, dict) else None
         if (not isinstance(data, dict) or data.get("version", 1) != 1 or not isinstance(data.get("entries"), list)
-                or any(not isinstance(entry, dict) for entry in data["entries"])):
+                or any(not isinstance(entry, dict) for entry in data["entries"])
+                or not isinstance(hidden, list)
+                or any(not isinstance(item, str) or not _RUN_ID.fullmatch(item) for item in hidden)):
             raise headless.MatchError(f"Invalid match history format in {history_path}.")
-        return data["entries"]
+        return data["entries"], set(hidden)
+
+    def _load_history_entries_unlocked(self) -> list[dict]:
+        return self._load_history_data_unlocked()[0]
+
+    def _save_history_data_unlocked(self, entries: list[dict], hidden_runs: set[str]) -> None:
+        matches_dir = self._matches_dir()
+        self.local_data.mkdir(parents=True, exist_ok=True)
+        matches_dir.mkdir(exist_ok=True)
+        history_path = matches_dir / "history.json"
+        installation._check_links(self.root, history_path)
+        active_hidden = sorted(
+            run_id for run_id in hidden_runs
+            if _RUN_ID.fullmatch(run_id)
+            and not installation._link(matches_dir / run_id)
+            and (matches_dir / run_id).is_dir()
+        )
+        payload: dict = {"version": 1, "entries": entries}
+        if active_hidden:
+            payload["hidden_runs"] = active_hidden
+        descriptor, temp_name = tempfile.mkstemp(prefix=".history-", dir=matches_dir)
+        temporary = Path(temp_name)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+                json.dump(payload, output, indent=2, ensure_ascii=False)
+                output.write("\n")
+            os.replace(temporary, history_path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def _append_history(self, entry: dict) -> None:
         with self._history_lock:
-            matches_dir = self._matches_dir()
-            self.local_data.mkdir(parents=True, exist_ok=True)
-            matches_dir.mkdir(exist_ok=True)
-            history_path = matches_dir / "history.json"
-            entries = self._load_history_entries_unlocked()
+            entries, hidden_runs = self._load_history_data_unlocked()
             entries.insert(0, entry)
-            descriptor, temp_name = tempfile.mkstemp(prefix=".history-", dir=matches_dir)
-            temporary = Path(temp_name)
-            try:
-                with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-                    json.dump({"version": 1, "entries": entries}, output, indent=2, ensure_ascii=False)
-                    output.write("\n")
-                os.replace(temporary, history_path)
-            finally:
-                temporary.unlink(missing_ok=True)
+            hidden_runs -= self._entry_run_dirs(entry)
+            self._save_history_data_unlocked(entries, hidden_runs)
 
     @staticmethod
     def _parse_legacy_script(script_path: Path) -> tuple[str, str, list[dict]]:
@@ -1085,18 +1258,12 @@ class MatchService:
         if offset is not None:
             studio_storage.check_page(offset, limit, maximum=500)
         with self._history_lock:
-            entries = self._load_history_entries_unlocked()
+            entries, hidden_runs = self._load_history_data_unlocked()
             matches_dir = self._matches_dir()
             legacy_index: dict[Path, tuple[tuple, dict]] = {}
-            indexed_dirs: set[str] = set()
+            indexed_dirs: set[str] = set(hidden_runs)
             for entry in entries:
-                if isinstance(entry.get("run_dir"), str) and entry["run_dir"]:
-                    indexed_dirs.add(entry["run_dir"])
-                series_info = entry.get("series")
-                if isinstance(series_info, dict):
-                    for game_item in series_info.get("games", []):
-                        if isinstance(game_item, dict) and isinstance(game_item.get("run_dir"), str):
-                            indexed_dirs.add(game_item["run_dir"])
+                indexed_dirs.update(self._entry_run_dirs(entry))
             if matches_dir.is_dir():
                 resolved_matches = matches_dir.resolve()
                 for child in sorted(matches_dir.iterdir()):
@@ -1160,6 +1327,61 @@ class MatchService:
         end = offset + limit
         return {"history": copy.deepcopy(filtered[offset:end]),
                 "next_offset": end if end < len(filtered) else None}
+
+    def delete_history(self, entry_id: str | None = None) -> dict:
+        """Delete one saved match history entry or clear all match history without deleting run artifacts."""
+        if entry_id is not None and (
+            not isinstance(entry_id, str)
+            or not entry_id
+            or len(entry_id) > 128
+            or entry_id in (".", "..")
+            or any(ch in entry_id for ch in "/\\:\x00")
+        ):
+            raise headless.MatchError("Invalid match history ID.")
+        with self._lock, ExitStack() as stack:
+            busy = self._state["state"] in ("running", "cancelling")
+            if entry_id is None and busy and self._state["operation"] in ("match", "experiment"):
+                raise headless.MatchError(
+                    "Wait for the current match or experiment to finish before deleting all match history."
+                )
+            if entry_id is not None and busy and any(batch.id == entry_id for batch in self._batches):
+                raise headless.MatchError("Wait for the current match to finish before deleting its history.")
+            if not busy:
+                stack.enter_context(studio_storage.operation_lease(self.root, self.local_data))
+            stack.enter_context(self._history_lock)
+            matches_dir = self._matches_dir()
+            entries, hidden_runs = self._load_history_data_unlocked()
+            disk_runs = self._disk_result_runs_unlocked(matches_dir)
+            if entry_id is None:
+                indexed = set(hidden_runs)
+                for entry in entries:
+                    indexed.update(self._entry_run_dirs(entry))
+                legacy_visible = disk_runs - indexed
+                removed = len(entries) + len(legacy_visible)
+                self._save_history_data_unlocked([], set(disk_runs))
+                self._legacy_run_index.clear()
+                return {"removed": removed}
+            matched = [entry for entry in entries if entry.get("id") == entry_id]
+            remaining = [entry for entry in entries if entry.get("id") != entry_id]
+            if matched:
+                still_referenced: set[str] = set()
+                for entry in remaining:
+                    still_referenced.update(self._entry_run_dirs(entry))
+                for entry in matched:
+                    hidden_runs.update((self._entry_run_dirs(entry) & disk_runs) - still_referenced)
+                self._save_history_data_unlocked(remaining, hidden_runs)
+                return {"removed": len(matched)}
+            if _RUN_ID.fullmatch(entry_id) and entry_id in disk_runs:
+                indexed = set(hidden_runs)
+                for entry in entries:
+                    indexed.update(self._entry_run_dirs(entry))
+                if entry_id in indexed:
+                    raise headless.MatchError("The saved match history entry is unavailable.")
+                hidden_runs.add(entry_id)
+                self._save_history_data_unlocked(entries, hidden_runs)
+                self._legacy_run_index.pop(matches_dir / entry_id, None)
+                return {"removed": 1}
+            raise headless.MatchError("The saved match history entry is unavailable.")
 
     def _classify_game_outcome(
         self, summary: str, path: Path | None, timed_out: bool,
@@ -1709,7 +1931,9 @@ class MatchService:
                             or source.get("faction") not in _VALID_FACTIONS
                             or type(source.get("ally")) is not int or source["ally"] not in (0, 1)):
                         raise headless.MatchError("Choose the saved AI project, profile, and faction to sweep.")
-                    opponent = self._validate_players(players[1:], content, require_both_sides=False)[0]
+                    opponent = self._validate_players(
+                        players[1:], content, require_both_sides=False, engine_dir=engine_dir,
+                    )[0]
                     selected_players = [headless.Player(project, installation.VERSION, profile,
                                                        source["faction"], source["ally"], project), opponent]
                 else:
@@ -1719,7 +1943,9 @@ class MatchService:
                         if isinstance(player, dict) and player.get("faction") in ("Rotate", "Random") else player
                         for player in players
                     ]
-                    selected_players = self._validate_players(validation_players, content, require_both_sides=False)
+                    selected_players = self._validate_players(
+                        validation_players, content, require_both_sides=False, engine_dir=engine_dir,
+                    )
                     faction_choices = [player["faction"] for player in players]
                     if all_factions:
                         faction_choices = ["All factions"] * len(selected_players)
@@ -1977,7 +2203,7 @@ class MatchService:
             raise headless.MatchError("Select an installed map.")
         if type(minutes) is not int or type(skip_smoke) is not bool:
             raise headless.MatchError("Minutes must be an integer and skip_smoke must be a boolean.")
-        roster = self._validate_players(players, content)
+        roster = self._validate_players(players, content, engine_dir=engine_dir)
         series = self._validate_series(series, map_name, content)
         self._prepare_storage(engine_dir, selected.data)
         projects = self._capture_project_snapshots(roster, selected.data, engine)

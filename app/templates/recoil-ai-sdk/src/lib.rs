@@ -41,7 +41,11 @@ unsafe impl Send for Callback {}
 
 impl Callback {
     /// Wrap a raw `SSkirmishAICallback` pointer for `skirmish_ai_id`.
-    pub fn new(skirmish_ai_id: c_int, ptr: *const sys::SSkirmishAICallback) -> Self {
+    ///
+    /// # Safety
+    /// `ptr` must be null or point to a valid, engine-owned `SSkirmishAICallback` table
+    /// whose function pointers remain valid for the lifetime of this `Callback`.
+    pub unsafe fn new(skirmish_ai_id: c_int, ptr: *const sys::SSkirmishAICallback) -> Self {
         Self {
             skirmish_ai_id,
             ptr,
@@ -52,8 +56,15 @@ impl Callback {
         self.skirmish_ai_id
     }
 
-    /// Borrow the underlying Recoil C callback table.
-    pub fn raw(&self) -> Option<&sys::SSkirmishAICallback> {
+    pub fn is_valid(&self) -> bool {
+        !self.ptr.is_null()
+    }
+
+    pub fn has_unit_pos(&self) -> bool {
+        self.raw().and_then(|cb| cb.Unit_getPos).is_some()
+    }
+
+    pub(crate) fn raw(&self) -> Option<&sys::SSkirmishAICallback> {
         unsafe { self.ptr.as_ref() }
     }
 
@@ -326,17 +337,9 @@ impl Callback {
         let Some(get_feats) = self.raw().and_then(|cb| cb.getFeatures) else {
             return Vec::new();
         };
-        let count = unsafe { get_feats(self.skirmish_ai_id, std::ptr::null_mut(), -1) };
-        if count <= 0 {
-            return Vec::new();
-        }
-        let mut buf = vec![0 as c_int; count as usize];
-        let written = unsafe { get_feats(self.skirmish_ai_id, buf.as_mut_ptr(), count) };
-        if written <= 0 {
-            return Vec::new();
-        }
-        buf.truncate((written as usize).min(buf.len()));
-        buf
+        Self::query_vec_with_probe(8192, |ptr, len| unsafe {
+            get_feats(self.skirmish_ai_id, ptr, len)
+        })
     }
 
     pub fn unit_def_extracts_resource(&self, unit_def_id: c_int, res_id: c_int) -> f32 {
@@ -383,6 +386,1495 @@ impl Callback {
         self.raw()
             .and_then(|cb| cb.FeatureDef_getZSize)
             .map_or(0, |f| unsafe { f(self.skirmish_ai_id, fdef_id) })
+    }
+
+    // --- Mod / Game / Team queries ---
+
+    pub fn mod_hash(&self) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.Mod_getHash)
+            .map_or(0, |f| unsafe { f(self.skirmish_ai_id) })
+    }
+
+    pub fn mod_reclaim_unit_efficiency(&self) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Mod_getReclaimUnitEfficiency)
+            .map_or(1.0, |f| unsafe { f(self.skirmish_ai_id) })
+    }
+
+    pub fn map_checksum(&self) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.Map_getChecksum)
+            .map_or(0, |f| unsafe { f(self.skirmish_ai_id) })
+    }
+
+    pub fn game_is_debug_mode(&self) -> bool {
+        self.raw()
+            .and_then(|cb| cb.Game_isDebugModeEnabled)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id) })
+    }
+
+    pub fn teams_count(&self) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.Game_getTeams)
+            .map_or(0, |f| unsafe { f(self.skirmish_ai_id) })
+    }
+
+    pub fn team_ally_team(&self, other_team_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.Game_getTeamAllyTeam)
+            .map_or(-1, |f| unsafe { f(self.skirmish_ai_id, other_team_id) })
+    }
+
+    pub fn allied_teams(&self) -> Vec<c_int> {
+        let Some(f) = self.raw().and_then(|cb| cb.getAlliedTeams) else {
+            return Vec::new();
+        };
+        Self::query_vec_with_probe(256, |ptr, len| unsafe {
+            f(self.skirmish_ai_id, ptr, len)
+        })
+    }
+
+    pub fn enemy_teams(&self) -> Vec<c_int> {
+        let Some(f) = self.raw().and_then(|cb| cb.getEnemyTeams) else {
+            return Vec::new();
+        };
+        Self::query_vec_with_probe(256, |ptr, len| unsafe {
+            f(self.skirmish_ai_id, ptr, len)
+        })
+    }
+
+    pub fn team_resource_current(&self, team_id: c_int, res_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Game_getTeamResourceCurrent)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, team_id, res_id) })
+    }
+
+    pub fn team_resource_income(&self, team_id: c_int, res_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Game_getTeamResourceIncome)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, team_id, res_id) })
+    }
+
+    pub fn team_resource_usage(&self, team_id: c_int, res_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Game_getTeamResourceUsage)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, team_id, res_id) })
+    }
+
+    pub fn team_resource_storage(&self, team_id: c_int, res_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Game_getTeamResourceStorage)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, team_id, res_id) })
+    }
+
+    pub fn team_resource_pull(&self, team_id: c_int, res_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Game_getTeamResourcePull)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, team_id, res_id) })
+    }
+
+    pub fn min_wind(&self) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Map_getMinWind)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id) })
+    }
+
+    pub fn max_wind(&self) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Map_getMaxWind)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id) })
+    }
+
+    pub fn cur_wind(&self) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Map_getCurWind)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id) })
+    }
+
+    pub fn tidal_strength(&self) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Map_getTidalStrength)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id) })
+    }
+
+    pub fn gravity(&self) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Map_getGravity)
+            .map_or(120.0, |f| unsafe { f(self.skirmish_ai_id) })
+    }
+
+    pub fn elevation_at(&self, x: f32, z: f32) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Map_getElevationAt)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, x, z) })
+    }
+
+    // --- Economy queries ---
+
+    pub fn economy_current(&self, res_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Economy_getCurrent)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, res_id) })
+    }
+
+    pub fn economy_income(&self, res_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Economy_getIncome)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, res_id) })
+    }
+
+    pub fn economy_usage(&self, res_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Economy_getUsage)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, res_id) })
+    }
+
+    pub fn economy_storage(&self, res_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Economy_getStorage)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, res_id) })
+    }
+
+    pub fn economy_pull(&self, res_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Economy_getPull)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, res_id) })
+    }
+
+    pub fn economy_share(&self, res_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Economy_getShare)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, res_id) })
+    }
+
+    pub fn economy_excess(&self, res_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Economy_getExcess)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, res_id) })
+    }
+
+    // --- UnitDef / MoveData / WeaponDef queries ---
+
+    pub fn unit_def_by_name(&self, name: &str) -> Option<c_int> {
+        let getter = self.raw()?.getUnitDefByName?;
+        let c_name = CString::new(name).ok()?;
+        let id = unsafe { getter(self.skirmish_ai_id, c_name.as_ptr()) };
+        if id >= 0 { Some(id) } else { None }
+    }
+
+    pub fn unit_def_name(&self, unit_def_id: c_int) -> Option<String> {
+        let getter = self.raw()?.UnitDef_getName?;
+        unsafe { read_c_str(getter(self.skirmish_ai_id, unit_def_id)) }
+    }
+
+    pub fn unit_def_human_name(&self, unit_def_id: c_int) -> Option<String> {
+        let getter = self.raw()?.UnitDef_getHumanName?;
+        unsafe { read_c_str(getter(self.skirmish_ai_id, unit_def_id)) }
+    }
+
+    pub fn unit_def_cost(&self, unit_def_id: c_int, res_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getCost)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id, res_id) })
+    }
+
+    pub fn unit_def_build_time(&self, unit_def_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getBuildTime)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_health(&self, unit_def_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getHealth)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_speed(&self, unit_def_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getSpeed)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_category(&self, unit_def_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getCategory)
+            .map_or(0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_category_string(&self, unit_def_id: c_int) -> String {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getCategoryString)
+            .map_or_else(String::new, |f| unsafe {
+                read_c_str_allow_empty(f(self.skirmish_ai_id, unit_def_id))
+            })
+    }
+
+    pub fn unit_def_build_speed(&self, unit_def_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getBuildSpeed)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_build_distance(&self, unit_def_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getBuildDistance)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_build_options(&self, unit_def_id: c_int) -> Vec<c_int> {
+        let Some(f) = self.raw().and_then(|cb| cb.UnitDef_getBuildOptions) else {
+            return Vec::new();
+        };
+        Self::query_vec_with_probe(256, |ptr, len| unsafe {
+            f(self.skirmish_ai_id, unit_def_id, ptr, len)
+        })
+    }
+
+    pub fn unit_def_custom_params(&self, unit_def_id: c_int) -> Vec<(String, String)> {
+        const MAX_CUSTOM_PARAMS: c_int = 8192;
+        let Some(f) = self.raw().and_then(|cb| cb.UnitDef_getCustomParams) else {
+            return Vec::new();
+        };
+        let count = unsafe { f(self.skirmish_ai_id, unit_def_id, std::ptr::null_mut(), std::ptr::null_mut()) };
+        if count <= 0 || count > MAX_CUSTOM_PARAMS {
+            return Vec::new();
+        }
+        let n = count as usize;
+        let mut keys: Vec<*const c_char> = vec![std::ptr::null(); n];
+        let mut vals: Vec<*const c_char> = vec![std::ptr::null(); n];
+        let written = unsafe { f(self.skirmish_ai_id, unit_def_id, keys.as_mut_ptr(), vals.as_mut_ptr()) };
+        if written <= 0 {
+            return Vec::new();
+        }
+        let actual = (written as usize).min(n);
+        let mut out = Vec::with_capacity(actual);
+        for i in 0..actual {
+            let k = unsafe { read_c_str_allow_empty(keys[i]) };
+            let v = unsafe { read_c_str_allow_empty(vals[i]) };
+            if !k.is_empty() {
+                out.push((k, v));
+            }
+        }
+        out
+    }
+
+    pub fn unit_def_x_size(&self, unit_def_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getXSize)
+            .map_or(0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_z_size(&self, unit_def_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getZSize)
+            .map_or(0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_wind_gen(&self, unit_def_id: c_int, res_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getWindResourceGenerator)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id, res_id) })
+    }
+
+    pub fn unit_def_tidal_gen(&self, unit_def_id: c_int, res_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getTidalResourceGenerator)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id, res_id) })
+    }
+
+    pub fn unit_def_resource_make(&self, unit_def_id: c_int, res_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getResourceMake)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id, res_id) })
+    }
+
+    pub fn unit_def_makes_resource(&self, unit_def_id: c_int, res_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getMakesResource)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id, res_id) })
+    }
+
+    pub fn unit_def_upkeep(&self, unit_def_id: c_int, res_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getUpkeep)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id, res_id) })
+    }
+
+    pub fn unit_def_storage(&self, unit_def_id: c_int, res_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getStorage)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id, res_id) })
+    }
+
+    pub fn unit_def_is_need_geo(&self, unit_def_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_isNeedGeo)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_can_manual_fire(&self, unit_def_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_canManualFire)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_can_resurrect(&self, unit_def_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_isAbleToResurrect)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_can_capture(&self, unit_def_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_isAbleToCapture)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_is_targeting_facility(&self, unit_def_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_isTargetingFacility)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_shield_def(&self, unit_def_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getShieldDef)
+            .map_or(-1, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_stockpile_def(&self, unit_def_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getStockpileDef)
+            .map_or(-1, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_death_explosion_weapon_def(&self, unit_def_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getDeathExplosion)
+            .map_or(-1, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_self_d_explosion_weapon_def(&self, unit_def_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getSelfDExplosion)
+            .map_or(-1, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_self_d_countdown(&self, unit_def_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getSelfDCountdown)
+            .map_or(0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_transport_capacity(&self, unit_def_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getTransportCapacity)
+            .map_or(0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_transport_mass(&self, unit_def_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getTransportMass)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_transport_size(&self, unit_def_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getTransportSize)
+            .map_or(0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_is_not_transportable(&self, unit_def_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_isNotTransportable)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_is_transport_by_enemy(&self, unit_def_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_isTransportByEnemy)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_los_radius(&self, unit_def_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getLosRadius)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_radar_radius(&self, unit_def_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getRadarRadius)
+            .map_or(0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_sonar_radius(&self, unit_def_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getSonarRadius)
+            .map_or(0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_jammer_radius(&self, unit_def_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getJammerRadius)
+            .map_or(0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_can_cloak(&self, unit_def_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_isAbleToCloak)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_cloak_cost(&self, unit_def_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getCloakCost)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_cloak_cost_moving(&self, unit_def_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getCloakCostMoving)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_is_kamikaze(&self, unit_def_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_isAbleToKamikaze)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_is_fly(&self, unit_def_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_isAbleToFly)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_is_move(&self, unit_def_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_isAbleToMove)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_is_hover(&self, unit_def_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_isAbleToHover)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_is_floater(&self, unit_def_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_isFloater)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_is_builder(&self, unit_def_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_isBuilder)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_is_hover_attack(&self, unit_def_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_isHoverAttack)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_wanted_height(&self, unit_def_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getWantedHeight)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_max_weapon_range(&self, unit_def_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getMaxWeaponRange)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_move_data_available(&self, unit_def_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_isMoveDataAvailable)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_move_data_max_slope(&self, unit_def_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_MoveData_getMaxSlope)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_move_data_depth(&self, unit_def_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_MoveData_getDepth)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_move_data_speed_mod_class(&self, unit_def_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_MoveData_getSpeedModClass)
+            .map_or(0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_move_data_is_submarine(&self, unit_def_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_MoveData_isSubMarine)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_weapon_mounts(&self, unit_def_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getWeaponMounts)
+            .map_or(0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
+    pub fn unit_def_weapon_mount_def(&self, unit_def_id: c_int, mount_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_WeaponMount_getWeaponDef)
+            .map_or(-1, |f| unsafe { f(self.skirmish_ai_id, unit_def_id, mount_id) })
+    }
+
+    pub fn unit_def_weapon_mount_only_target_category(&self, unit_def_id: c_int, mount_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_WeaponMount_getOnlyTargetCategory)
+            .map_or(-1, |f| unsafe { f(self.skirmish_ai_id, unit_def_id, mount_id) })
+    }
+
+    pub fn unit_def_weapon_mount_bad_target_category(&self, unit_def_id: c_int, mount_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_WeaponMount_getBadTargetCategory)
+            .map_or(0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id, mount_id) })
+    }
+
+    pub fn unit_def_weapon_mount_max_angle_dif(&self, unit_def_id: c_int, mount_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_WeaponMount_getMaxAngleDif)
+            .map_or(-1.0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id, mount_id) })
+    }
+
+    pub fn weapon_def_range(&self, wdef_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.WeaponDef_getRange)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, wdef_id) })
+    }
+
+    pub fn weapon_def_aoe(&self, wdef_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.WeaponDef_getAreaOfEffect)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, wdef_id) })
+    }
+
+    pub fn weapon_def_reload(&self, wdef_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.WeaponDef_getReload)
+            .map_or(1.0, |f| unsafe { f(self.skirmish_ai_id, wdef_id) })
+    }
+
+    pub fn weapon_def_salvo_size(&self, wdef_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.WeaponDef_getSalvoSize)
+            .map_or(1, |f| unsafe { f(self.skirmish_ai_id, wdef_id) })
+    }
+
+    pub fn weapon_def_projectiles_per_shot(&self, wdef_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.WeaponDef_getProjectilesPerShot)
+            .map_or(1, |f| unsafe { f(self.skirmish_ai_id, wdef_id) })
+    }
+
+    pub fn weapon_def_projectile_speed(&self, wdef_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.WeaponDef_getProjectileSpeed)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, wdef_id) })
+    }
+
+    pub fn weapon_def_damage_types(&self, wdef_id: c_int) -> Vec<f32> {
+        let Some(f) = self.raw().and_then(|cb| cb.WeaponDef_Damage_getTypes) else {
+            return Vec::new();
+        };
+        Self::query_vec_with_probe(64, |ptr, len| unsafe {
+            f(self.skirmish_ai_id, wdef_id, ptr, len)
+        })
+    }
+
+    pub fn weapon_def_cost(&self, wdef_id: c_int, res_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.WeaponDef_getCost)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, wdef_id, res_id) })
+    }
+
+    pub fn weapon_def_is_paralyzer(&self, wdef_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.WeaponDef_isParalyzer)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, wdef_id) })
+    }
+
+    pub fn weapon_def_is_shield(&self, wdef_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.WeaponDef_isShield)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, wdef_id) })
+    }
+
+    pub fn weapon_def_is_dropped(&self, wdef_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.WeaponDef_isDropped)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, wdef_id) })
+    }
+
+    pub fn weapon_def_is_water_weapon(&self, wdef_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.WeaponDef_isWaterWeapon)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, wdef_id) })
+    }
+
+    pub fn weapon_def_is_tracks(&self, wdef_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.WeaponDef_isTracks)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, wdef_id) })
+    }
+
+    pub fn weapon_def_is_large_beam_laser(&self, wdef_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.WeaponDef_isLargeBeamLaser)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, wdef_id) })
+    }
+
+    pub fn weapon_def_beam_time(&self, wdef_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.WeaponDef_getBeamTime)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, wdef_id) })
+    }
+
+    pub fn weapon_def_interceptor(&self, wdef_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.WeaponDef_getInterceptor)
+            .map_or(0, |f| unsafe { f(self.skirmish_ai_id, wdef_id) })
+    }
+
+    pub fn weapon_def_targetable(&self, wdef_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.WeaponDef_getTargetable)
+            .map_or(0, |f| unsafe { f(self.skirmish_ai_id, wdef_id) })
+    }
+
+    pub fn weapon_def_coverage_range(&self, wdef_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.WeaponDef_getCoverageRange)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, wdef_id) })
+    }
+
+    pub fn weapon_def_height_boost_factor(&self, wdef_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.WeaponDef_getHeightBoostFactor)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, wdef_id) })
+    }
+
+    pub fn weapon_def_shield_radius(&self, wdef_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.WeaponDef_Shield_getRadius)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, wdef_id) })
+    }
+
+    pub fn weapon_def_shield_power(&self, wdef_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.WeaponDef_Shield_getPower)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, wdef_id) })
+    }
+
+    pub fn weapon_def_intercepted_by_shield_type(&self, wdef_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.WeaponDef_getInterceptedByShieldType)
+            .map_or(0, |f| unsafe { f(self.skirmish_ai_id, wdef_id) })
+    }
+
+    // --- Live Unit / Feature / Map queries ---
+
+    fn query_vec_with_probe<T: Copy + Default>(
+        fallback_cap: usize,
+        mut call: impl FnMut(*mut T, c_int) -> c_int,
+    ) -> Vec<T> {
+        let count = call(std::ptr::null_mut(), -1);
+        let cap = if count > 0 {
+            count as usize
+        } else if fallback_cap > 0 {
+            fallback_cap
+        } else {
+            return Vec::new();
+        };
+        Self::query_vec_direct(cap, call)
+    }
+
+    fn query_vec_direct<T: Copy + Default>(
+        cap: usize,
+        mut call: impl FnMut(*mut T, c_int) -> c_int,
+    ) -> Vec<T> {
+        if cap == 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![T::default(); cap];
+        let written = call(buf.as_mut_ptr(), cap as c_int);
+        if written <= 0 {
+            return Vec::new();
+        }
+        buf.truncate((written as usize).min(buf.len()));
+        buf
+    }
+
+    pub fn unit_max(&self) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.Unit_getMax)
+            .map_or(0, |f| unsafe { f(self.skirmish_ai_id) })
+    }
+
+    pub fn unit_limit(&self) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.Unit_getLimit)
+            .map_or(0, |f| unsafe { f(self.skirmish_ai_id) })
+    }
+
+    pub fn team_units(&self) -> Vec<c_int> {
+        let Some(f) = self.raw().and_then(|cb| cb.getTeamUnits) else {
+            return Vec::new();
+        };
+        let cap = self.unit_max().clamp(2048, 65536) as usize;
+        Self::query_vec_direct(cap, |ptr, len| unsafe {
+            f(self.skirmish_ai_id, ptr, len)
+        })
+    }
+
+    pub fn friendly_units(&self) -> Vec<c_int> {
+        let Some(f) = self.raw().and_then(|cb| cb.getFriendlyUnits) else {
+            return Vec::new();
+        };
+        let cap = self.unit_max().clamp(2048, 65536) as usize;
+        Self::query_vec_direct(cap, |ptr, len| unsafe {
+            f(self.skirmish_ai_id, ptr, len)
+        })
+    }
+
+    pub fn enemy_units_in_radar_and_los(&self) -> Vec<c_int> {
+        let Some(f) = self.raw().and_then(|cb| cb.getEnemyUnitsInRadarAndLos) else {
+            return Vec::new();
+        };
+        let cap = self.unit_max().clamp(2048, 65536) as usize;
+        Self::query_vec_direct(cap, |ptr, len| unsafe {
+            f(self.skirmish_ai_id, ptr, len)
+        })
+    }
+
+    pub fn unit_def(&self, unit_id: c_int) -> Option<c_int> {
+        let getter = self.raw()?.Unit_getDef?;
+        let id = unsafe { getter(self.skirmish_ai_id, unit_id) };
+        if id >= 0 { Some(id) } else { None }
+    }
+
+    pub fn unit_team(&self, unit_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.Unit_getTeam)
+            .map_or(-1, |f| unsafe { f(self.skirmish_ai_id, unit_id) })
+    }
+
+    pub fn unit_ally_team(&self, unit_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.Unit_getAllyTeam)
+            .map_or(-1, |f| unsafe { f(self.skirmish_ai_id, unit_id) })
+    }
+
+    pub fn unit_vel(&self, unit_id: c_int) -> [f32; 3] {
+        let mut out = [0.0f32; 3];
+        if let Some(f) = self.raw().and_then(|cb| cb.Unit_getVel) {
+            unsafe { f(self.skirmish_ai_id, unit_id, out.as_mut_ptr()) };
+        }
+        out
+    }
+
+    pub fn unit_health(&self, unit_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Unit_getHealth)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_id) })
+    }
+
+    pub fn unit_max_health(&self, unit_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Unit_getMaxHealth)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_id) })
+    }
+
+    pub fn unit_build_progress(&self, unit_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Unit_getBuildProgress)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_id) })
+    }
+
+    pub fn unit_is_being_built(&self, unit_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.Unit_isBeingBuilt)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, unit_id) })
+    }
+
+    pub fn unit_is_cloaked(&self, unit_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.Unit_isCloaked)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, unit_id) })
+    }
+
+    pub fn unit_is_paralyzed(&self, unit_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.Unit_isParalyzed)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, unit_id) })
+    }
+
+    pub fn unit_paralyze_damage(&self, unit_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Unit_getParalyzeDamage)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_id) })
+    }
+
+    pub fn unit_experience(&self, unit_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Unit_getExperience)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_id) })
+    }
+
+    pub fn unit_stockpile(&self, unit_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.Unit_getStockpile)
+            .map_or(0, |f| unsafe { f(self.skirmish_ai_id, unit_id) })
+    }
+
+    pub fn unit_stockpile_queued(&self, unit_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.Unit_getStockpileQueued)
+            .map_or(0, |f| unsafe { f(self.skirmish_ai_id, unit_id) })
+    }
+
+    pub fn unit_current_commands_count(&self, unit_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.Unit_getCurrentCommands)
+            .map_or(0, |f| unsafe { f(self.skirmish_ai_id, unit_id) })
+    }
+
+    pub fn unit_weapons_count(&self, unit_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.Unit_getWeapons)
+            .map_or(0, |f| unsafe { f(self.skirmish_ai_id, unit_id) })
+    }
+
+    pub fn unit_weapon_reload_frame(&self, unit_id: c_int, weapon_id: c_int) -> c_int {
+        self.raw()
+            .and_then(|cb| cb.Unit_Weapon_getReloadFrame)
+            .map_or(0, |f| unsafe { f(self.skirmish_ai_id, unit_id, weapon_id) })
+    }
+
+    pub fn unit_weapon_range(&self, unit_id: c_int, weapon_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Unit_Weapon_getRange)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_id, weapon_id) })
+    }
+
+    pub fn unit_weapon_shield_power(&self, unit_id: c_int, weapon_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Unit_Weapon_getShieldPower)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_id, weapon_id) })
+    }
+
+    pub fn los_map(&self) -> Vec<c_int> {
+        let Some(f) = self.raw().and_then(|cb| cb.Map_getLosMap) else {
+            return Vec::new();
+        };
+        let size = unsafe { f(self.skirmish_ai_id, std::ptr::null_mut(), -1) };
+        if size <= 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0 as c_int; size as usize];
+        let written = unsafe { f(self.skirmish_ai_id, buf.as_mut_ptr(), size) };
+        if written <= 0 {
+            return Vec::new();
+        }
+        buf.truncate((written as usize).min(buf.len()));
+        buf
+    }
+
+    pub fn radar_map(&self) -> Vec<c_int> {
+        let Some(f) = self.raw().and_then(|cb| cb.Map_getRadarMap) else {
+            return Vec::new();
+        };
+        let size = unsafe { f(self.skirmish_ai_id, std::ptr::null_mut(), -1) };
+        if size <= 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0 as c_int; size as usize];
+        let written = unsafe { f(self.skirmish_ai_id, buf.as_mut_ptr(), size) };
+        if written <= 0 {
+            return Vec::new();
+        }
+        buf.truncate((written as usize).min(buf.len()));
+        buf
+    }
+
+    pub fn sonar_map(&self) -> Vec<c_int> {
+        let Some(f) = self.raw().and_then(|cb| cb.Map_getSonarMap) else {
+            return Vec::new();
+        };
+        let size = unsafe { f(self.skirmish_ai_id, std::ptr::null_mut(), -1) };
+        if size <= 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0 as c_int; size as usize];
+        let written = unsafe { f(self.skirmish_ai_id, buf.as_mut_ptr(), size) };
+        if written <= 0 {
+            return Vec::new();
+        }
+        buf.truncate((written as usize).min(buf.len()));
+        buf
+    }
+
+    pub fn jammer_map(&self) -> Vec<c_int> {
+        let Some(f) = self.raw().and_then(|cb| cb.Map_getJammerMap) else {
+            return Vec::new();
+        };
+        let size = unsafe { f(self.skirmish_ai_id, std::ptr::null_mut(), -1) };
+        if size <= 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0 as c_int; size as usize];
+        let written = unsafe { f(self.skirmish_ai_id, buf.as_mut_ptr(), size) };
+        if written <= 0 {
+            return Vec::new();
+        }
+        buf.truncate((written as usize).min(buf.len()));
+        buf
+    }
+
+    pub fn speed_mod_map(&self, speed_mod_class: c_int) -> Vec<f32> {
+        let Some(f) = self.raw().and_then(|cb| cb.Map_getSpeedModMap) else {
+            return Vec::new();
+        };
+        let size = unsafe { f(self.skirmish_ai_id, speed_mod_class, std::ptr::null_mut(), -1) };
+        if size <= 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0.0f32; size as usize];
+        let written = unsafe { f(self.skirmish_ai_id, speed_mod_class, buf.as_mut_ptr(), size) };
+        if written <= 0 {
+            return Vec::new();
+        }
+        buf.truncate((written as usize).min(buf.len()));
+        buf
+    }
+
+    pub fn is_possible_to_build_at(&self, unit_def_id: c_int, mut pos: [f32; 3], facing: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.Map_isPossibleToBuildAt)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, unit_def_id, pos.as_mut_ptr(), facing) })
+    }
+
+    pub fn find_closest_build_site(
+        &self,
+        unit_def_id: c_int,
+        mut pos: [f32; 3],
+        search_radius: f32,
+        min_dist: c_int,
+        facing: c_int,
+    ) -> [f32; 3] {
+        let mut out = [-1.0f32; 3];
+        if let Some(f) = self.raw().and_then(|cb| cb.Map_findClosestBuildSite) {
+            unsafe {
+                f(
+                    self.skirmish_ai_id,
+                    unit_def_id,
+                    pos.as_mut_ptr(),
+                    search_radius,
+                    min_dist,
+                    facing,
+                    out.as_mut_ptr(),
+                )
+            };
+        }
+        out
+    }
+
+    pub fn map_points(&self, include_allies: bool) -> Vec<([f32; 3], String)> {
+        let Some(cb) = self.raw() else {
+            return Vec::new();
+        };
+        let Some(get_points) = cb.Map_getPoints else {
+            return Vec::new();
+        };
+        let count = unsafe { get_points(self.skirmish_ai_id, include_allies) };
+        if count <= 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity((count as usize).min(512));
+        for i in 0..count.min(512) {
+            let mut pos = [0.0f32; 3];
+            if let Some(gp) = cb.Map_Point_getPosition {
+                unsafe { gp(self.skirmish_ai_id, i, pos.as_mut_ptr()) };
+            }
+            let label = cb
+                .Map_Point_getLabel
+                .map_or_else(String::new, |gl| unsafe {
+                    read_c_str_allow_empty(gl(self.skirmish_ai_id, i))
+                });
+            out.push((pos, label));
+        }
+        out
+    }
+
+    pub fn map_lines(&self, include_allies: bool) -> Vec<([f32; 3], [f32; 3])> {
+        let Some(cb) = self.raw() else {
+            return Vec::new();
+        };
+        let Some(get_lines) = cb.Map_getLines else {
+            return Vec::new();
+        };
+        let count = unsafe { get_lines(self.skirmish_ai_id, include_allies) };
+        if count <= 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity((count as usize).min(1024));
+        for i in 0..count.min(1024) {
+            let mut p1 = [0.0f32; 3];
+            let mut p2 = [0.0f32; 3];
+            if let Some(g1) = cb.Map_Line_getFirstPosition {
+                unsafe { g1(self.skirmish_ai_id, i, p1.as_mut_ptr()) };
+            }
+            if let Some(g2) = cb.Map_Line_getSecondPosition {
+                unsafe { g2(self.skirmish_ai_id, i, p2.as_mut_ptr()) };
+            }
+            out.push((p1, p2));
+        }
+        out
+    }
+
+    pub fn feature_reclaim_left(&self, feature_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.Feature_getReclaimLeft)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, feature_id) })
+    }
+
+    pub fn feature_resurrect_def(&self, feature_id: c_int) -> Option<c_int> {
+        let getter = self.raw()?.Feature_getResurrectDef?;
+        let id = unsafe { getter(self.skirmish_ai_id, feature_id) };
+        if id >= 0 { Some(id) } else { None }
+    }
+
+    pub fn feature_def_contained_resource(&self, fdef_id: c_int, res_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.FeatureDef_getContainedResource)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, fdef_id, res_id) })
+    }
+
+    pub fn feature_def_is_reclaimable(&self, fdef_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.FeatureDef_isReclaimable)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, fdef_id) })
+    }
+
+    pub fn feature_def_is_geothermal(&self, fdef_id: c_int) -> bool {
+        self.raw()
+            .and_then(|cb| cb.FeatureDef_isGeoThermal)
+            .is_some_and(|f| unsafe { f(self.skirmish_ai_id, fdef_id) })
+    }
+
+    // --- Engine Commands (non-cheat) ---
+
+    fn send_engine_cmd<T>(&self, topic: c_int, cmd: &mut T) -> c_int {
+        let Some(handle_cmd) = self.raw().and_then(|cb| cb.Engine_handleCommand) else {
+            return ERROR_SHIFT + 1;
+        };
+        unsafe {
+            handle_cmd(
+                self.skirmish_ai_id,
+                sys::COMMAND_TO_ID_ENGINE,
+                -1,
+                topic,
+                (cmd as *mut T).cast(),
+            )
+        }
+    }
+
+    pub fn unit_build(
+        &self,
+        unit_id: c_int,
+        to_build_def_id: c_int,
+        mut pos: [f32; 3],
+        facing: c_int,
+        options: c_short,
+        timeout: c_int,
+    ) -> c_int {
+        let mut cmd = sys::SBuildUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+            toBuildUnitDefId: to_build_def_id,
+            buildPos_posF3: pos.as_mut_ptr(),
+            facing,
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_BUILD, &mut cmd)
+    }
+
+    pub fn unit_stop(&self, unit_id: c_int, options: c_short, timeout: c_int) -> c_int {
+        let mut cmd = sys::SStopUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_STOP, &mut cmd)
+    }
+
+    pub fn unit_move(&self, unit_id: c_int, mut pos: [f32; 3], options: c_short, timeout: c_int) -> c_int {
+        let mut cmd = sys::SMoveUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+            toPos_posF3: pos.as_mut_ptr(),
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_MOVE, &mut cmd)
+    }
+
+    pub fn unit_patrol(&self, unit_id: c_int, mut pos: [f32; 3], options: c_short, timeout: c_int) -> c_int {
+        let mut cmd = sys::SPatrolUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+            toPos_posF3: pos.as_mut_ptr(),
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_PATROL, &mut cmd)
+    }
+
+    pub fn unit_fight(&self, unit_id: c_int, mut pos: [f32; 3], options: c_short, timeout: c_int) -> c_int {
+        let mut cmd = sys::SFightUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+            toPos_posF3: pos.as_mut_ptr(),
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_FIGHT, &mut cmd)
+    }
+
+    pub fn unit_attack(&self, unit_id: c_int, target_unit_id: c_int, options: c_short, timeout: c_int) -> c_int {
+        let mut cmd = sys::SAttackUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+            toAttackUnitId: target_unit_id,
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_ATTACK, &mut cmd)
+    }
+
+    pub fn unit_attack_area(
+        &self,
+        unit_id: c_int,
+        mut pos: [f32; 3],
+        radius: f32,
+        options: c_short,
+        timeout: c_int,
+    ) -> c_int {
+        let mut cmd = sys::SAttackAreaUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+            toAttackPos_posF3: pos.as_mut_ptr(),
+            radius,
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_ATTACK_AREA, &mut cmd)
+    }
+
+    pub fn unit_guard(&self, unit_id: c_int, guard_unit_id: c_int, options: c_short, timeout: c_int) -> c_int {
+        let mut cmd = sys::SGuardUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+            toGuardUnitId: guard_unit_id,
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_GUARD, &mut cmd)
+    }
+
+    pub fn unit_repair(&self, unit_id: c_int, repair_unit_id: c_int, options: c_short, timeout: c_int) -> c_int {
+        let mut cmd = sys::SRepairUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+            toRepairUnitId: repair_unit_id,
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_REPAIR, &mut cmd)
+    }
+
+    pub fn unit_reclaim_unit(&self, unit_id: c_int, target_unit_id: c_int, options: c_short, timeout: c_int) -> c_int {
+        let mut cmd = sys::SReclaimUnitUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+            toReclaimUnitId: target_unit_id,
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_RECLAIM_UNIT, &mut cmd)
+    }
+
+    pub fn unit_reclaim_feature(
+        &self,
+        unit_id: c_int,
+        feature_id: c_int,
+        options: c_short,
+        timeout: c_int,
+    ) -> c_int {
+        let mut cmd = sys::SReclaimFeatureUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+            toReclaimFeatureId: feature_id,
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_RECLAIM_FEATURE, &mut cmd)
+    }
+
+    pub fn unit_reclaim_area(
+        &self,
+        unit_id: c_int,
+        mut pos: [f32; 3],
+        radius: f32,
+        options: c_short,
+        timeout: c_int,
+    ) -> c_int {
+        let mut cmd = sys::SReclaimAreaUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+            pos_posF3: pos.as_mut_ptr(),
+            radius,
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_RECLAIM_AREA, &mut cmd)
+    }
+
+    pub fn unit_resurrect(&self, unit_id: c_int, feature_id: c_int, options: c_short, timeout: c_int) -> c_int {
+        let mut cmd = sys::SResurrectUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+            toResurrectFeatureId: feature_id,
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_RESURRECT, &mut cmd)
+    }
+
+    pub fn unit_capture(&self, unit_id: c_int, target_unit_id: c_int, options: c_short, timeout: c_int) -> c_int {
+        let mut cmd = sys::SCaptureUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+            toCaptureUnitId: target_unit_id,
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_CAPTURE, &mut cmd)
+    }
+
+    pub fn unit_cloak(&self, unit_id: c_int, cloak: bool, options: c_short, timeout: c_int) -> c_int {
+        let mut cmd = sys::SCloakUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+            cloak,
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_CLOAK, &mut cmd)
+    }
+
+    pub fn unit_cmd_stockpile(&self, unit_id: c_int, options: c_short, timeout: c_int) -> c_int {
+        let mut cmd = sys::SStockpileUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_STOCKPILE, &mut cmd)
+    }
+
+    pub fn unit_d_gun_pos(&self, unit_id: c_int, mut pos: [f32; 3], options: c_short, timeout: c_int) -> c_int {
+        let mut cmd = sys::SDGunPosUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+            pos_posF3: pos.as_mut_ptr(),
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_D_GUN_POS, &mut cmd)
+    }
+
+    pub fn unit_set_fire_state(&self, unit_id: c_int, fire_state: c_int, options: c_short, timeout: c_int) -> c_int {
+        let mut cmd = sys::SSetFireStateUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+            fireState: fire_state,
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_SET_FIRE_STATE, &mut cmd)
+    }
+
+    pub fn unit_set_move_state(&self, unit_id: c_int, move_state: c_int, options: c_short, timeout: c_int) -> c_int {
+        let mut cmd = sys::SSetMoveStateUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+            moveState: move_state,
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_SET_MOVE_STATE, &mut cmd)
+    }
+
+    pub fn unit_set_trajectory(&self, unit_id: c_int, trajectory: c_int, options: c_short, timeout: c_int) -> c_int {
+        let mut cmd = sys::SSetTrajectoryUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+            trajectory,
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_SET_TRAJECTORY, &mut cmd)
+    }
+
+    pub fn unit_set_on_off(&self, unit_id: c_int, on: bool, options: c_short, timeout: c_int) -> c_int {
+        let mut cmd = sys::SSetOnOffUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+            on,
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_SET_ON_OFF, &mut cmd)
+    }
+
+    pub fn unit_set_repeat(&self, unit_id: c_int, repeat: bool, options: c_short, timeout: c_int) -> c_int {
+        let mut cmd = sys::SSetRepeatUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+            repeat,
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_SET_REPEAT, &mut cmd)
+    }
+
+    pub fn unit_load_units(
+        &self,
+        unit_id: c_int,
+        to_load: &[c_int],
+        options: c_short,
+        timeout: c_int,
+    ) -> c_int {
+        if to_load.is_empty() {
+            return ERROR_SHIFT + 1;
+        }
+        let mut ids = to_load.to_vec();
+        let mut cmd = sys::SLoadUnitsUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+            toLoadUnitIds: ids.as_mut_ptr(),
+            toLoadUnitIds_size: ids.len() as c_int,
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_LOAD_UNITS, &mut cmd)
+    }
+
+    pub fn unit_unload_units_area(
+        &self,
+        unit_id: c_int,
+        mut pos: [f32; 3],
+        radius: f32,
+        options: c_short,
+        timeout: c_int,
+    ) -> c_int {
+        let mut cmd = sys::SUnloadUnitsAreaUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+            toPos_posF3: pos.as_mut_ptr(),
+            radius,
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_UNLOAD_UNITS_AREA, &mut cmd)
+    }
+
+    pub fn unit_self_destroy(&self, unit_id: c_int, options: c_short, timeout: c_int) -> c_int {
+        let mut cmd = sys::SSelfDestroyUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_SELF_DESTROY, &mut cmd)
+    }
+
+    pub fn send_resources(&self, res_id: c_int, amount: f32, receiving_team_id: c_int) -> bool {
+        let mut cmd = sys::SSendResourcesCommand {
+            resourceId: res_id,
+            amount,
+            receivingTeamId: receiving_team_id,
+            ret_isExecuted: false,
+        };
+        let rc = self.send_engine_cmd(sys::COMMAND_SEND_RESOURCES, &mut cmd);
+        rc == 0 && cmd.ret_isExecuted
+    }
+
+    pub fn send_units(&self, unit_ids: &[c_int], receiving_team_id: c_int) -> c_int {
+        if unit_ids.is_empty() {
+            return 0;
+        }
+        let mut ids = unit_ids.to_vec();
+        let mut cmd = sys::SSendUnitsCommand {
+            unitIds: ids.as_mut_ptr(),
+            unitIds_size: ids.len() as c_int,
+            receivingTeamId: receiving_team_id,
+            ret_sentUnits: 0,
+        };
+        let rc = self.send_engine_cmd(sys::COMMAND_SEND_UNITS, &mut cmd);
+        if rc == 0 { cmd.ret_sentUnits } else { 0 }
+    }
+
+    pub fn trace_ray(&self, mut pos: [f32; 3], mut dir: [f32; 3], len: f32, src_unit_id: c_int, flags: c_int) -> c_int {
+        let mut cmd = sys::STraceRayCommand {
+            rayPos_posF3: pos.as_mut_ptr(),
+            rayDir_posF3: dir.as_mut_ptr(),
+            rayLen: len,
+            srcUnitId: src_unit_id,
+            ret_hitUnitId: -1,
+            flags,
+        };
+        let rc = self.send_engine_cmd(sys::COMMAND_TRACE_RAY, &mut cmd);
+        if rc == 0 { cmd.ret_hitUnitId } else { -1 }
+    }
+
+    pub fn drawer_point_add(&self, mut pos: [f32; 3], label: &str) -> c_int {
+        let Ok(c_label) = CString::new(label.replace('\0', " ")) else {
+            return ERROR_SHIFT + 1;
+        };
+        let mut cmd = sys::SAddPointDrawCommand {
+            pos_posF3: pos.as_mut_ptr(),
+            label: c_label.as_ptr(),
+        };
+        self.send_engine_cmd(sys::COMMAND_DRAWER_POINT_ADD, &mut cmd)
+    }
+
+    pub fn drawer_line_add(&self, mut from: [f32; 3], mut to: [f32; 3]) -> c_int {
+        let mut cmd = sys::SAddLineDrawCommand {
+            posFrom_posF3: from.as_mut_ptr(),
+            posTo_posF3: to.as_mut_ptr(),
+        };
+        self.send_engine_cmd(sys::COMMAND_DRAWER_LINE_ADD, &mut cmd)
     }
 }
 
@@ -489,7 +1981,7 @@ mod tests {
         raw.getFeatures = Some(mock_features);
         raw.Engine_handleCommand = Some(mock_handle_cmd);
 
-        let cb = Callback::new(3, &raw);
+        let cb = unsafe { Callback::new(3, &raw) };
         assert_eq!(cb.skirmish_ai_id(), 3);
         cb.log("hello\0world");
         assert_eq!(cb.rules_param_float("k", 10.0), 15.0);
@@ -504,5 +1996,112 @@ mod tests {
         LOGS.with(|v| assert_eq!(&*v.borrow(), &["hello world"]));
         START_CMDS.with(|v| assert_eq!(&*v.borrow(), &[(false, [100.0, 20.0, 300.0])]));
         TEXT_CMDS.with(|v| assert_eq!(&*v.borrow(), &[("/echo hi".to_owned(), 0)]));
+    }
+
+    #[test]
+    fn extended_unit_commands_and_queries_roundtrip() {
+        unsafe extern "C" fn mock_econ_cur(_id: c_int, res: c_int) -> f32 {
+            if res == 0 { 150.0 } else { 800.0 }
+        }
+        unsafe extern "C" fn mock_unit_limit(_id: c_int) -> c_int {
+            2000
+        }
+        unsafe extern "C" fn mock_cmd(
+            _id: c_int,
+            _to: c_int,
+            _cid: c_int,
+            topic: c_int,
+            data: *mut c_void,
+        ) -> c_int {
+            if topic == sys::COMMAND_SEND_RESOURCES && !data.is_null() {
+                let c = unsafe { &mut *(data as *mut sys::SSendResourcesCommand) };
+                c.ret_isExecuted = c.amount > 0.0;
+            } else if topic == sys::COMMAND_SEND_UNITS && !data.is_null() {
+                let c = unsafe { &mut *(data as *mut sys::SSendUnitsCommand) };
+                c.ret_sentUnits = c.unitIds_size;
+            }
+            0
+        }
+
+        let mut raw: sys::SSkirmishAICallback = unsafe { std::mem::zeroed() };
+        raw.Economy_getCurrent = Some(mock_econ_cur);
+        raw.Unit_getLimit = Some(mock_unit_limit);
+        raw.Engine_handleCommand = Some(mock_cmd);
+
+        let cb = unsafe { Callback::new(1, &raw) };
+        assert_eq!(cb.economy_current(0), 150.0);
+        assert_eq!(cb.economy_current(1), 800.0);
+        assert_eq!(cb.unit_limit(), 2000);
+        assert!(cb.send_resources(0, 50.0, 2));
+        assert_eq!(cb.send_units(&[10, 11], 2), 2);
+        assert_eq!(cb.unit_move(10, [100.0, 0.0, 200.0], 0, 1000), 0);
+        assert_eq!(cb.unit_build(10, 5, [120.0, 0.0, 240.0], 0, 0, 1000), 0);
+        assert_eq!(cb.unit_cloak(10, true, 0, 1000), 0);
+        assert_eq!(cb.unit_self_destroy(10, 0, 1000), 0);
+
+        // Verify custom_params oversized count guard prevents out-of-bounds write
+        unsafe extern "C" fn mock_oversized_params(
+            _id: c_int,
+            _ud: c_int,
+            keys: *mut *const c_char,
+            _vals: *mut *const c_char,
+        ) -> c_int {
+            if keys.is_null() { 50_000 } else { panic!("must not write past MAX_CUSTOM_PARAMS") }
+        }
+        raw.UnitDef_getCustomParams = Some(mock_oversized_params);
+        let cb2 = unsafe { Callback::new(1, &raw) };
+        assert!(cb2.unit_def_custom_params(1).is_empty());
+    }
+
+    #[test]
+    fn unit_queries_succeed_when_minus_one_probe_returns_zero() {
+        unsafe extern "C" fn mock_unit_max(_id: c_int) -> c_int {
+            10000
+        }
+        unsafe extern "C" fn mock_team_units(
+            _id: c_int,
+            out: *mut c_int,
+            max_size: c_int,
+        ) -> c_int {
+            if out.is_null() || max_size <= 0 {
+                return 0;
+            }
+            let src = [42, 77];
+            let n = src.len().min(max_size as usize);
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), out, n);
+            }
+            n as c_int
+        }
+        unsafe extern "C" fn mock_build_opts(
+            _id: c_int,
+            _ud: c_int,
+            out: *mut c_int,
+            max_size: c_int,
+        ) -> c_int {
+            if out.is_null() || max_size <= 0 {
+                return 0;
+            }
+            let src = [3, 9, 12];
+            let n = src.len().min(max_size as usize);
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), out, n);
+            }
+            n as c_int
+        }
+
+        let mut raw: sys::SSkirmishAICallback = unsafe { std::mem::zeroed() };
+        raw.Unit_getMax = Some(mock_unit_max);
+        raw.getTeamUnits = Some(mock_team_units);
+        raw.getFriendlyUnits = Some(mock_team_units);
+        raw.getEnemyUnitsInRadarAndLos = Some(mock_team_units);
+        raw.UnitDef_getBuildOptions = Some(mock_build_opts);
+
+        let cb = unsafe { Callback::new(0, &raw) };
+        assert_eq!(cb.unit_max(), 10000);
+        assert_eq!(cb.team_units(), vec![42, 77]);
+        assert_eq!(cb.friendly_units(), vec![42, 77]);
+        assert_eq!(cb.enemy_units_in_radar_and_los(), vec![42, 77]);
+        assert_eq!(cb.unit_def_build_options(1), vec![3, 9, 12]);
     }
 }

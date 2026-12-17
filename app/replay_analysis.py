@@ -59,6 +59,7 @@ _LOG_PRESETS: dict[str, re.Pattern[str]] = {
         r"|script:\s*unable to add section"
         r"|ai script:.*is missing!"
         r"|skirmish ai\s+\S+\s+not found!"
+        r"|\[FetchSkirmishAILibrary\]\s*unknown skirmish ai\b"
         r"|problem with a skirmish ai"
         r"|skirmish\s*ai.*(?:error|exception|crash)"
         r"|(?:null pointer|index out of bounds|exception).*in\s+['\"]?[\w./-]+\.as\b",

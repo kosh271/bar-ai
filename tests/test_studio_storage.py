@@ -68,3 +68,33 @@ class StudioStorageTests(unittest.TestCase):
             self.assertEqual(first["next_offset"], 1)
             self.assertEqual(second["experiments"][0]["id"], "1" * 32)
             self.assertEqual(service.experiment_details("2" * 32)["games"], [{"map": "Example"}])
+
+    def test_cleanup_all_runs_deletes_replays_and_pinned_runs_while_keeping_non_run_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            service = MatchService(Path(temporary))
+            folder = service.local_data / "matches"
+            for name in ("match-a", "match-b", "smoke-c"):
+                run = folder / name
+                run.mkdir(parents=True)
+                (run / "infolog.txt").write_bytes(b"12345")
+            demos = folder / "match-b" / "demos"
+            demos.mkdir()
+            (demos / "winner.sdfz").write_bytes(b"abc")
+            service.pin_run("match-a", True)
+            (folder / "history.json").write_text('{"version":1,"entries":[]}', encoding="utf-8")
+            unrelated = folder / "notes"
+            unrelated.mkdir()
+
+            service._state.update(operation="match", state="running")
+            with self.assertRaisesRegex(MatchError, "Wait for the current operation"):
+                service.cleanup_all_runs()
+            service._state.update(operation=None, state="idle")
+
+            result = service.cleanup_all_runs()
+            self.assertEqual(result, {"removed": ["match-a", "match-b", "smoke-c"], "failed": []})
+            self.assertEqual(service.storage()["total_runs"], 0)
+            self.assertFalse((folder / "match-a").exists())
+            self.assertFalse((folder / "match-b").exists())
+            self.assertFalse((folder / "smoke-c").exists())
+            self.assertTrue((folder / "history.json").is_file())
+            self.assertTrue(unrelated.is_dir())
