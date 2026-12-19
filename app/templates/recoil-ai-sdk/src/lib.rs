@@ -870,6 +870,12 @@ impl Callback {
             .is_some_and(|f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
     }
 
+    pub fn unit_def_min_water_depth(&self, unit_def_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getMinWaterDepth)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
     pub fn unit_def_is_builder(&self, unit_def_id: c_int) -> bool {
         self.raw()
             .and_then(|cb| cb.UnitDef_isBuilder)
@@ -1668,6 +1674,25 @@ impl Callback {
             toResurrectFeatureId: feature_id,
         };
         self.send_engine_cmd(sys::COMMAND_UNIT_RESURRECT, &mut cmd)
+    }
+
+    pub fn unit_resurrect_area(
+        &self,
+        unit_id: c_int,
+        mut pos: [f32; 3],
+        radius: f32,
+        options: c_short,
+        timeout: c_int,
+    ) -> c_int {
+        let mut cmd = sys::SResurrectAreaUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+            pos_posF3: pos.as_mut_ptr(),
+            radius,
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_RESURRECT_AREA, &mut cmd)
     }
 
     pub fn unit_capture(&self, unit_id: c_int, target_unit_id: c_int, options: c_short, timeout: c_int) -> c_int {
