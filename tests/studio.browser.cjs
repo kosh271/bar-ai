@@ -158,13 +158,22 @@ async function workshop(t, options = {}) {
         if (pathname === "/api/match/status") return json(fixture.snapshot);
         if (pathname === "/api/match/history") {
             const entries = fixture.history ??= options.history ?? [...records];
-            return json({history: entries, next_offset: null});
+            const totalBytes = entries.reduce((sum, item) => sum + (item.artifact_bytes || 0), 0);
+            return json({
+                history: entries,
+                next_offset: null,
+                total_entries: entries.length,
+                total_runs: entries.filter(item => item.run_dir).length,
+                total_bytes: totalBytes,
+            });
         }
         if (pathname === "/api/match/history/delete") {
             const entries = fixture.history ??= options.history ?? [...records];
-            const removed = data.all ? entries.length : entries.filter(item => (item.id || item.run_dir) === data.id).length;
+            const targets = data.all ? entries : entries.filter(item => (item.id || item.run_dir) === data.id);
+            const removed = targets.length;
+            const removedArtifacts = targets.map(item => item.run_dir).filter(Boolean);
             fixture.history = data.all ? [] : entries.filter(item => (item.id || item.run_dir) !== data.id);
-            return json({removed});
+            return json({removed, removed_artifacts: removedArtifacts});
         }
         if (pathname === "/api/experiment/history") {
             const query = new URL(req.url, "http://localhost").searchParams;
@@ -186,23 +195,6 @@ async function workshop(t, options = {}) {
         if (pathname === "/api/remove") {
             fixture.installations = [];
             return json({});
-        }
-        if (pathname === "/api/storage" && req.method === "GET") {
-            const runs = fixture.runs ??= [
-                {id: "match-recorded", bytes: 100, pinned: false, has_replay: true, protected: true},
-                {id: "match-expired", bytes: 200, pinned: false, has_replay: false, protected: false}
-            ];
-            return json({runs, total_runs: runs.length, total_bytes: runs.reduce((sum, run) => sum + run.bytes, 0),
-                protected_runs: runs.filter(run => run.protected).length, next_offset: null});
-        }
-        if (pathname === "/api/storage" && data.action === "cleanup") {
-            fixture.runs = fixture.runs.filter(run => !data.ids.includes(run.id));
-            return json({removed: data.ids});
-        }
-        if (pathname === "/api/storage" && data.action === "cleanup_all" && data.confirm === true) {
-            const removed = fixture.runs.map(run => run.id);
-            fixture.runs = [];
-            return json({removed, failed: []});
         }
         if (pathname === "/api/sources") return json({error: "Fixture installation could not be inspected."}, 400);
         if (pathname === "/api/match/logs") return json({offset: 0, next_offset: null, ends_with_newline: true,
@@ -1110,49 +1102,6 @@ test("managed installation removal targets the selected engine for a deleted pro
     });
 });
 
-test("storage sorting and filtering keep cleanup protection attached to the correct run", async t => {
-    const {fixture, page, requests} = await workshop(t);
-    fixture.runs = [
-        {id: "match-recorded", bytes: 100, has_replay: true, protected: true},
-        {id: "match-expired", bytes: 200, protected: false},
-        {id: "match-pinned", bytes: 50, pinned: true, protected: true},
-        {id: "match-old", bytes: 300, protected: false},
-    ];
-    await nav(page, "Test match").press("Enter");
-    await page.getByRole("button", {name: "Artifact storage"}).press("Enter");
-    const recorded = page.getByRole("checkbox", {name: "Select match-recorded for cleanup"});
-    const expired = page.getByRole("checkbox", {name: "Select match-expired for cleanup"});
-    assert.equal(await recorded.isDisabled(), true);
-    await page.getByRole("button", {name: "Sort by Size", exact: true}).click();
-    const table = page.getByRole("table", {name: "artifact storage"});
-    assert.equal(await table.locator("tbody th").first().textContent(), "match-pinned");
-    assert.equal(await recorded.isDisabled(), true);
-    const filter = page.getByRole("searchbox", {name: "Filter artifact storage"});
-    await filter.fill("expired");
-    await expired.check();
-    await filter.fill("recorded");
-    const remove = page.getByRole("button", {name: "Delete selected artifacts"});
-    assert.equal(await remove.isDisabled(), true);
-    await filter.fill("expired");
-    assert.equal(await expired.isChecked(), false);
-    await expired.check();
-    page.once("dialog", dialog => dialog.accept());
-    await remove.press("Enter");
-    await page.getByRole("status").filter({hasText: /3 runs.*450 B/}).waitFor();
-    assert.deepEqual(requests.find(request => request.pathname === "/api/storage")?.data,
-        {action: "cleanup", ids: ["match-expired"]});
-    const removeAll = page.getByRole("button", {name: "Delete all artifacts"});
-    assert.equal(await removeAll.isDisabled(), false);
-    page.once("dialog", dialog => dialog.accept());
-    await removeAll.click();
-    await page.getByRole("status").filter({hasText: /0 runs · 0 B · 0 protected/}).waitFor();
-    assert.equal(await removeAll.isDisabled(), true);
-    assert.deepEqual(
-        requests.filter(request => request.pathname === "/api/storage").map(request => request.data),
-        [{action: "cleanup", ids: ["match-expired"]}, {action: "cleanup_all", confirm: true}],
-    );
-});
-
 test("sweep submits its own starting conditions and an optional schedule seed", async t => {
     const {page, requests} = await workshop(t, {files: [{path: "script/tuning.as", text: "const float delay = 150.0f;", sha256: "digest"}]});
     await nav(page, "Tournaments & sweeps").press("Enter");
@@ -1580,17 +1529,35 @@ test("legacy per-profile native project auto-opens migration dialog, supports do
     assert.deepEqual(migrateReq?.data, {project: "legacy", action: "auto_upgrade"});
 });
 
-test("match history supports deleting individual entries and clearing all history", async t => {
+test("match history shows durations, replay copy buttons, integrated storage, and deletes artifacts", async t => {
     const historyEntries = [
         {
             id: "entry-newer", kind: "match", timestamp: "2026-12-17T12:00:00+00:00",
             state: "completed", map: "Fixture Map", outcome: "Winner: side 1.",
-            elapsed_seconds: 12.3, run_dir: "match-newer", players: [], projects: [],
+            simulated_seconds: 1365, elapsed_seconds: 304.2, artifact_bytes: 2048,
+            run_dir: "match-newer", replays: [{path: "demos/newer.sdfz", size_bytes: 512}],
+            players: [], projects: [],
+        },
+        {
+            id: "entry-sim-only", kind: "match", timestamp: "2026-12-17T11:30:00+00:00",
+            state: "completed", map: "Sim Map", outcome: "Winner: side 2.",
+            simulated_seconds: 2600, elapsed_seconds: null, artifact_bytes: 512,
+            run_dir: "match-sim-only", replays: [],
+            players: [], projects: [],
         },
         {
             id: "entry-older", kind: "match", timestamp: "2026-12-17T11:00:00+00:00",
             state: "failed", map: "Second Map", outcome: "Smoke test failed.",
-            elapsed_seconds: 4.5, run_dir: "match-older", players: [], projects: [],
+            elapsed_seconds: 4.5, artifact_bytes: 1024,
+            run_dir: "match-older", replays: [],
+            players: [], projects: [],
+        },
+        {
+            id: "entry-empty", kind: "match", timestamp: "2026-12-17T10:00:00+00:00",
+            state: "failed", map: "Third Map", outcome: "Failed.",
+            artifact_bytes: 256,
+            run_dir: "match-empty", replays: [],
+            players: [], projects: [],
         },
     ];
     const {page, requests} = await workshop(t, {history: historyEntries});
@@ -1598,15 +1565,55 @@ test("match history supports deleting individual entries and clearing all histor
     const panel = page.locator("#match-history-panel");
     await panel.getByText("Second Map").waitFor();
 
+    // Artifact storage panel is removed
+    assert.equal(await page.getByRole("button", {name: "Artifact storage"}).count(), 0);
+    // Run column and noisy "Match (completed)" text are removed
+    const headers = await panel.locator("thead th").allTextContents();
+    assert.equal(headers.some(text => text.includes("Run")), false);
+    assert.equal(await panel.getByText("Match (completed)").count(), 0);
+
+    // Storage summary renders aggregated size
+    await page.locator("#match-history-storage").filter({hasText: /4 runs · 3\.8 KiB on disk/}).waitFor();
+
+    // Duration column displays simulated time, optional wall time, and wall fallback
+    const newerRow = panel.locator("tbody tr", {hasText: "Fixture Map"});
+    assert.equal(await newerRow.locator("td").nth(4).textContent(), "22:455:04 wall");
+    const simOnlyRow = panel.locator("tbody tr", {hasText: "Sim Map"});
+    assert.equal(await simOnlyRow.locator("td").nth(4).textContent(), "43:20");
     const olderRow = panel.locator("tbody tr", {hasText: "Second Map"});
-    page.once("dialog", dialog => dialog.accept());
+    assert.equal(await olderRow.locator("td").nth(4).textContent(), "0:05");
+
+    // Sort by Size numerically ascending
+    await panel.getByRole("button", {name: "Sort by Size", exact: true}).click();
+    assert.match(await panel.locator("tbody tr").first().textContent(), /Third Map/);
+
+    // Copy to BAR demos button appears only on the row with a replay
+    const copyButtons = panel.getByRole("button", {name: "Copy to BAR demos", exact: true});
+    assert.equal(await copyButtons.count(), 1);
+    const copied = page.waitForResponse(response => response.url().endsWith("/api/match/replay/copy"));
+    await copyButtons.first().click();
+    assert.equal((await copied).status(), 200);
+    await newerRow.getByText("Copied to BAR demos", {exact: true}).waitFor();
+    assert.deepEqual(
+        requests.find(item => item.pathname === "/api/match/replay/copy")?.data,
+        {run_id: "match-newer", path: "demos/newer.sdfz"},
+    );
+
+    // Single delete prompt mentions logs and replays and updates storage summary
+    let singlePrompt = "";
+    page.once("dialog", dialog => { singlePrompt = dialog.message(); return dialog.accept(); });
     await olderRow.getByRole("button", {name: "Delete"}).click();
     await olderRow.waitFor({state: "detached"});
-    await panel.getByText("Fixture Map").waitFor();
+    assert.match(singlePrompt, /logs and replays/i);
+    await page.locator("#match-history-storage").filter({hasText: /3 runs · 2\.8 KiB on disk/}).waitFor();
 
-    page.once("dialog", dialog => dialog.accept());
+    // Delete all prompt mentions logs and replays and clears rows and storage summary
+    let allPrompt = "";
+    page.once("dialog", dialog => { allPrompt = dialog.message(); return dialog.accept(); });
     await page.locator("#match-history-delete-all").click();
     await panel.getByText("No recorded matches or benchmark series match the current filters.").waitFor();
+    assert.match(allPrompt, /logs and replays/i);
+    await page.locator("#match-history-storage").filter({hasText: /0 runs · 0 B on disk/}).waitFor();
     assert.equal(await page.locator("#match-history-delete-all").isDisabled(), true);
 
     assert.deepEqual(

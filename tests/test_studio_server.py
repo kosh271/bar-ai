@@ -599,36 +599,38 @@ class StudioServerTests(unittest.TestCase):
         for name in ("match-first", "match-second"):
             run = root / name
             run.mkdir(parents=True)
-            (run / "result.json").write_text('{"result":"Draw."}', encoding="utf-8")
-        self.assertEqual(self._request("/api/storage", token=False)[0], 401)
-        status, page, _ = self._request("/api/storage?offset=0&limit=1")
-        self.assertEqual((status, page["total_runs"], page["next_offset"]), (200, 2, 1))
-        self.assertEqual(self._request("/api/match/history?offset=0&limit=1")[1]["next_offset"], 1)
-        pin = {"action": "pin", "id": "match-first", "pinned": True}
-        self.assertEqual(self._request("/api/storage", method="POST", body=pin)[0], 200)
-        cleanup = {"action": "cleanup", "ids": ["match-first"]}
-        self.assertEqual(self._request("/api/storage", method="POST", body=cleanup)[0], 400)
-        cleanup["ids"] = ["match-second"]
-        self.assertEqual(self._request("/api/storage", method="POST", body=cleanup)[1]["removed"], ["match-second"])
+            payload = {"result": "Draw.", "telemetry": {"end_frame": 1800, "duration": "01:00"}}
+            if name == "match-first":
+                demos = run / "demos"
+                demos.mkdir()
+                (demos / "game.sdfz").write_bytes(b"demo")
+                payload["replays"] = [{"path": "demos/game.sdfz", "size_bytes": 4}]
+            (run / "result.json").write_text(json.dumps(payload), encoding="utf-8")
+
+        self.assertEqual(self._request("/api/storage")[0], 404)
+        self.assertEqual(self._request("/api/storage", method="POST", body={"action": "cleanup_all", "confirm": True})[0], 404)
+
         status, history, _ = self._request("/api/match/history?offset=0&limit=1")
         self.assertEqual(status, 200)
-        self.assertEqual([entry["run_dir"] for entry in history["history"]], ["match-first"])
+        self.assertEqual((history["total_entries"], history["total_runs"], history["next_offset"]), (2, 2, 1))
+        self.assertGreater(history["total_bytes"], 0)
+        first = history["history"][0]
+        self.assertEqual(first["run_dir"], "match-first")
+        self.assertEqual(first["simulated_seconds"], 60.0)
+        self.assertEqual(first["replays"], [{"path": "demos/game.sdfz", "size_bytes": 4}])
+        self.assertGreater(first["artifact_bytes"], 0)
 
-        # Add a replay run alongside the pinned run and verify cleanup_all removes both
-        replay_dir = root / "match-replay" / "demos"
-        replay_dir.mkdir(parents=True)
-        (replay_dir / "game.sdfz").write_bytes(b"demo")
-        self.assertEqual(self._request("/api/storage", method="POST", body={"action": "cleanup_all"}, token=False)[0], 401)
-        self.assertEqual(self._request("/api/storage", method="POST", body={"action": "cleanup_all"})[0], 400)
-        self.assertEqual(
-            self._request("/api/storage", method="POST", body={"action": "cleanup_all", "confirm": False})[0],
-            400,
-        )
-        status, cleared, _ = self._request(
-            "/api/storage", method="POST", body={"action": "cleanup_all", "confirm": True},
-        )
-        self.assertEqual((status, cleared), (200, {"removed": ["match-first", "match-replay"], "failed": []}))
-        self.assertEqual(self._request("/api/storage")[1]["total_runs"], 0)
+        status, removed_one, _ = self._request("/api/match/history/delete", method="POST", body={"id": "match-second"})
+        self.assertEqual((status, removed_one), (200, {"removed": 1, "removed_artifacts": ["match-second"]}))
+        self.assertFalse((root / "match-second").exists())
+
+        # Pin the remaining run with a replay and verify delete all removes it too
+        (root / "match-first" / ".studio-pinned").write_bytes(b"")
+        status, cleared, _ = self._request("/api/match/history/delete", method="POST", body={"all": True})
+        self.assertEqual((status, cleared), (200, {"removed": 1, "removed_artifacts": ["match-first"]}))
+        self.assertFalse((root / "match-first").exists())
+        status, empty, _ = self._request("/api/match/history?offset=0&limit=10")
+        self.assertEqual((status, empty["total_runs"], empty["total_bytes"], empty["total_entries"]), (200, 0, 0, 0))
 
     def test_experiment_status_and_history_can_omit_large_game_lists(self):
         service = self.server.match_service
@@ -2163,10 +2165,10 @@ class StudioInstallSeriesHistoryTests(unittest.TestCase):
         for bad in ({"all": False}, {"id": "../escape"}, {"id": "missing"}, {"id": first_id, "all": True}):
             self.assertEqual(self._request(endpoint, method="POST", body=bad)[0], 400)
 
-        self.assertEqual(self._request(endpoint, method="POST", body={"id": first_id})[:2], (200, {"removed": 1}))
+        self.assertEqual(self._request(endpoint, method="POST", body={"id": first_id})[:2], (200, {"removed": 1, "removed_artifacts": []}))
         self.assertEqual([item["id"] for item in service.history()], [second_id])
 
-        self.assertEqual(self._request(endpoint, method="POST", body={"all": True})[:2], (200, {"removed": 1}))
+        self.assertEqual(self._request(endpoint, method="POST", body={"all": True})[:2], (200, {"removed": 1, "removed_artifacts": []}))
         self.assertEqual(service.history(), [])
 
 

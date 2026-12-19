@@ -44,6 +44,7 @@ class MatchRuntimeTests(unittest.TestCase):
     def test_another_studio_process_cannot_clean_active_artifacts(self):
         artifact = self.run / "infolog.txt"
         artifact.write_text("engine output", encoding="utf-8")
+        (self.run / "result.json").write_text('{"result":"Draw."}', encoding="utf-8")
         release = threading.Event()
 
         def match():
@@ -56,7 +57,7 @@ from app import headless
 from app.studio_matches import MatchService
 service = MatchService(sys.argv[1])
 try:
-    service.cleanup_runs([sys.argv[2]])
+    service.delete_history(sys.argv[2])
 except headless.MatchError:
     print("blocked")
 else:
@@ -68,8 +69,6 @@ else:
             completed = subprocess.run(args, capture_output=True, text=True, check=True, timeout=10)
             self.assertEqual(completed.stdout.strip(), "blocked")
             self.assertTrue(artifact.is_file())
-            self.assertTrue(self.service.pin_run(self.run.name, True)["pinned"])
-            self.assertFalse(self.service.pin_run(self.run.name, False)["pinned"])
         finally:
             release.set()
             self.service.shutdown()
@@ -78,6 +77,7 @@ else:
         self.assertFalse(self.run.exists())
 
     def test_abrupt_process_exit_releases_operation_lease(self):
+        (self.run / "result.json").write_text('{"result":"Draw."}', encoding="utf-8")
         subprocess.run([sys.executable, "-B", "-c", """
 import os, sys
 from pathlib import Path
@@ -85,15 +85,16 @@ from app.studio_storage import operation_lease
 with operation_lease(Path(sys.argv[1]), Path(sys.argv[2])):
     os._exit(0)
 """, str(self.service.root), str(self.service.local_data)], check=True, timeout=10)
-        self.assertEqual(self.service.cleanup_runs([self.run.name])["removed"], [self.run.name])
+        self.assertEqual(self.service.delete_history(self.run.name)["removed_artifacts"], [self.run.name])
 
     def test_pin_and_cleanup_share_an_artifact_mutation_lease(self):
+        (self.run / "result.json").write_text('{"result":"Draw."}', encoding="utf-8")
         attempt = """
 import sys
 from app import headless
 from app.studio_matches import MatchService
 service = MatchService(sys.argv[1])
-for mutate in (lambda: service.pin_run(sys.argv[2], True), lambda: service.cleanup_runs([sys.argv[2]])):
+for mutate in (lambda: service.delete_history(sys.argv[2]), lambda: service.delete_history()):
     try:
         mutate()
     except headless.MatchError:

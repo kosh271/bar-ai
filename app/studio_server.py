@@ -290,13 +290,6 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     return self._json(200, {"experiments": self.server.match_service.experiment_history()})
                 except Exception as error:
                     return self._handle_error(error)
-            if parsed.path == "/api/storage":
-                try:
-                    query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
-                    offset, limit = self._page_values(query)
-                    return self._json(200, self.server.match_service.storage(offset=offset, limit=limit))
-                except Exception as error:
-                    return self._handle_error(error)
             if parsed.path == "/api/vein/traces" and not parsed.query:
                 try:
                     return self._json(200, {"traces": self.server.vein_traces.list_traces()})
@@ -594,7 +587,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             "/api/match/start", "/api/match/cancel", "/api/match/cancel-game", "/api/match/replay/copy",
             "/api/match/parallel", "/api/match/history/delete",
             "/api/experiment/literal",
-            "/api/experiment/start", "/api/experiment/pause", "/api/experiment/promote", "/api/storage",
+            "/api/experiment/start", "/api/experiment/pause", "/api/experiment/promote",
             "/api/experiment/delete",
             "/api/analysis/summarize", "/api/analysis/compare", "/api/analysis/search-logs",
             "/api/vein/live/connect", "/api/vein/live/disconnect", "/api/vein/live/save",
@@ -655,14 +648,6 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     or next(iter(self.server.vein_traces.roots.values()))
                 )
                 return self._json(200, self.server.vein_live.save_session(self._string(payload["session_id"], "session_id"), target_dir))
-            if parsed.path == "/api/storage":
-                if payload.get("action") == "pin" and set(payload) == {"action", "id", "pinned"}:
-                    return self._json(200, self.server.match_service.pin_run(payload["id"], payload["pinned"]))
-                if payload.get("action") == "cleanup" and set(payload) == {"action", "ids"}:
-                    return self._json(200, self.server.match_service.cleanup_runs(payload["ids"]))
-                if payload.get("action") == "cleanup_all" and set(payload) == {"action", "confirm"} and payload["confirm"] is True:
-                    return self._json(200, self.server.match_service.cleanup_all_runs())
-                raise ValueError("Choose a valid artifact storage action.")
             if parsed.path in {"/api/client/heartbeat", "/api/client/close"}:
                 self._require_fields(payload, ("client_id",))
                 client_id = self._string(payload["client_id"], "client_id")

@@ -1388,7 +1388,7 @@ function experimentHistoryDeletion() {
             return;
         }
         const target = all ? "all saved experiment results" : "the selected experiment result";
-        if (!confirm(`Permanently delete ${target}? Individual game logs and replays stay in Run storage.`)) return;
+        if (!confirm(`Permanently delete ${target}? Individual game logs and replays stay in Match history.`)) return;
         one.disabled = both.disabled = true;
         feedback.textContent = "Deleting results…";
         try {

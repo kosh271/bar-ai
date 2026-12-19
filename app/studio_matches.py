@@ -458,62 +458,40 @@ class MatchService:
             raise headless.MatchError("Invalid match or smoke run ID.")
         return run_id
 
-    def storage(self, *, offset: int = 0, limit: int = 25) -> dict:
-        studio_storage.check_page(offset, limit)
-        # New runs do not publish an ID until their phase produces an artifact.
-        active = self.is_busy()
-        with self._artifact_lock:
-            folder = self._matches_dir()
-            rows = [studio_storage.inspect_run(child, active=active)
-                    for child in sorted(folder.iterdir(), key=lambda path: path.name)
-                    if _RUN_ID.fullmatch(child.name) and not installation._link(child) and child.is_dir()
-                    ] if folder.is_dir() else []
-        return {"total_bytes": sum(row["bytes"] for row in rows), "total_runs": len(rows),
-                "protected_runs": sum(row["protected"] for row in rows), "runs": rows[offset:offset + limit],
-                "next_offset": offset + limit if offset + limit < len(rows) else None}
+    def _available_replays(self, run_id: str | None, metadata: dict) -> list[dict]:
+        if not isinstance(run_id, str) or not run_id.startswith("match-") or not _RUN_ID.fullmatch(run_id):
+            return []
+        available = []
+        for item in self._game_replays(metadata):
+            match = _REPLAY_PATH.fullmatch(item["path"])
+            if match is None:
+                continue
+            try:
+                headless.artifact_stat(self.root, "data", "studio-matches", "matches", run_id, "demos", match[1])
+            except (OSError, headless.MatchError):
+                continue
+            available.append(item)
+        return available
 
-    def pin_run(self, run_id: str, pinned: bool) -> dict:
-        if type(pinned) is not bool:
-            raise headless.MatchError("Pinned must be true or false.")
-        run_id = self._run_id(run_id)
-        with studio_storage.artifact_mutation_lease(self.root, self.local_data), self._artifact_lock:
-            run = studio_storage.run_directory(self._matches_dir(), run_id)
-            studio_storage.set_pin(run, pinned)
-        return {"id": run_id, "pinned": pinned}
-
-    def cleanup_runs(self, run_ids: list[str]) -> dict:
-        if not isinstance(run_ids, list) or not 1 <= len(run_ids) <= 100:
-            raise headless.MatchError("Select 1 to 100 run directories to clean up.")
-        run_ids = list(dict.fromkeys(self._run_id(run_id) for run_id in run_ids))
-        with (self._submission_lock, self._acquire_operation_lease(),
-              studio_storage.artifact_mutation_lease(self.root, self.local_data), self._artifact_lock):
-            folder = self._matches_dir()
-            paths = [studio_storage.run_directory(folder, run_id) for run_id in run_ids]
-            return studio_storage.cleanup(paths)
-
-    def cleanup_all_runs(self) -> dict:
-        """Delete every run artifact directory, including runs with replays and pinned runs."""
-        with (self._submission_lock, self._acquire_operation_lease(),
-              studio_storage.artifact_mutation_lease(self.root, self.local_data), self._artifact_lock):
-            if self.is_busy():
-                raise headless.MatchError("Wait for the current operation to finish before deleting artifacts.")
-            folder = self._matches_dir()
-            if not folder.is_dir():
-                return {"removed": [], "failed": []}
-            resolved_folder = folder.resolve()
-            paths = [
-                child for child in sorted(folder.iterdir(), key=lambda path: path.name)
-                if _RUN_ID.fullmatch(child.name)
-                and not installation._link(child)
-                and child.is_dir()
-                and child.resolve().parent == resolved_folder
-            ]
-            result = studio_storage.cleanup(paths, force=True)
-            if result["removed"]:
-                with self._history_lock:
-                    for run_id in result["removed"]:
-                        self._legacy_run_index.pop(folder / run_id, None)
-            return result
+    @staticmethod
+    def _simulated_seconds_from_metadata(metadata: dict) -> float | None:
+        raw = metadata.get("simulated_seconds")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return round(float(raw), 2)
+        telemetry = metadata.get("telemetry")
+        if isinstance(telemetry, dict):
+            frames = telemetry.get("end_frame")
+            if type(frames) is int and 0 <= frames < 2**31:
+                return round(frames / 30, 2)
+            duration = telemetry.get("duration")
+            if isinstance(duration, str):
+                match = re.fullmatch(r"(?:(\d+):)?(\d+):(\d{2})", duration.strip())
+                if match:
+                    hours = int(match.group(1)) if match.group(1) is not None else 0
+                    minutes = int(match.group(2))
+                    seconds = int(match.group(3))
+                    return round(float(hours * 3600 + minutes * 60 + seconds), 2)
+        return None
 
     def read_log(self, run_id: str, filename: str, offset: int = 0) -> dict:
         run_id = self._run_id(run_id)
@@ -1051,16 +1029,18 @@ class MatchService:
     @staticmethod
     def _entry_run_dirs(entry: dict) -> set[str]:
         runs: set[str] = set()
-        run_dir = entry.get("run_dir")
-        if isinstance(run_dir, str) and _RUN_ID.fullmatch(run_dir):
-            runs.add(run_dir)
+        for key in ("run_dir", "smoke_run_dir"):
+            run_dir = entry.get(key)
+            if isinstance(run_dir, str) and _RUN_ID.fullmatch(run_dir):
+                runs.add(run_dir)
         series_info = entry.get("series")
         if isinstance(series_info, dict):
             for game_item in series_info.get("games", []):
                 if isinstance(game_item, dict):
-                    game_run = game_item.get("run_dir")
-                    if isinstance(game_run, str) and _RUN_ID.fullmatch(game_run):
-                        runs.add(game_run)
+                    for key in ("run_dir", "smoke_run_dir"):
+                        game_run = game_item.get(key)
+                        if isinstance(game_run, str) and _RUN_ID.fullmatch(game_run):
+                            runs.add(game_run)
         return runs
 
     def _disk_result_runs_unlocked(self, matches_dir: Path) -> set[str]:
@@ -1237,6 +1217,7 @@ class MatchService:
             "skip_smoke": directory.name.startswith("match-"),
             "outcome": outcome,
             "elapsed_seconds": elapsed,
+            "simulated_seconds": self._simulated_seconds_from_metadata(payload),
             "summary": summary,
             "run_dir": directory.name,
             "players": players,
@@ -1246,6 +1227,46 @@ class MatchService:
             "provenance": payload.get("provenance"),
             "series": None,
         }
+
+    def _hydrate_history_entries(
+        self, entries: list[dict], matches_dir: Path, run_sizes: dict[str, int] | None = None,
+    ) -> None:
+        if run_sizes is None:
+            needed: set[str] = set()
+            for entry in entries:
+                needed.update(self._entry_run_dirs(entry))
+            measured: dict[str, int] = {}
+            if needed and matches_dir.is_dir():
+                with self._artifact_lock:
+                    for rid in needed:
+                        child = matches_dir / rid
+                        if not installation._link(child) and child.is_dir():
+                            measured[rid] = studio_storage.inspect_run(child)["bytes"]
+            run_sizes = measured
+        for entry in entries:
+            entry["artifact_bytes"] = sum(run_sizes.get(rid, 0) for rid in self._entry_run_dirs(entry))
+            series_info = entry.get("series")
+            if isinstance(series_info, dict) and isinstance(series_info.get("games"), list):
+                for game in series_info["games"]:
+                    if not isinstance(game, dict):
+                        continue
+                    gid = game.get("run_dir")
+                    if isinstance(gid, str) and _RUN_ID.fullmatch(gid):
+                        meta = self._artifact_metadata(gid)
+                        if game.get("simulated_seconds") is None:
+                            game["simulated_seconds"] = self._simulated_seconds_from_metadata(meta)
+                        game["replays"] = self._available_replays(gid, meta)
+                    else:
+                        game.setdefault("replays", [])
+            else:
+                rid = entry.get("run_dir")
+                if isinstance(rid, str) and _RUN_ID.fullmatch(rid):
+                    meta = self._artifact_metadata(rid)
+                    if entry.get("simulated_seconds") is None:
+                        entry["simulated_seconds"] = self._simulated_seconds_from_metadata(meta)
+                    entry["replays"] = self._available_replays(rid, meta)
+                else:
+                    entry.setdefault("replays", [])
 
     def history(
         self, *, project: str | None = None, profile: str | None = None,
@@ -1323,13 +1344,28 @@ class MatchService:
 
         filtered.sort(key=lambda item: str(item.get("timestamp", "")), reverse=True)
         if offset is None:
-            return copy.deepcopy(filtered[:limit])
+            page = copy.deepcopy(filtered[:limit])
+            self._hydrate_history_entries(page, matches_dir)
+            return page
+        run_sizes: dict[str, int] = {}
+        with self._artifact_lock:
+            if matches_dir.is_dir():
+                for child in sorted(matches_dir.iterdir(), key=lambda path: path.name):
+                    if _RUN_ID.fullmatch(child.name) and not installation._link(child) and child.is_dir():
+                        run_sizes[child.name] = studio_storage.inspect_run(child)["bytes"]
         end = offset + limit
-        return {"history": copy.deepcopy(filtered[offset:end]),
-                "next_offset": end if end < len(filtered) else None}
+        page = copy.deepcopy(filtered[offset:end])
+        self._hydrate_history_entries(page, matches_dir, run_sizes)
+        return {
+            "history": page,
+            "next_offset": end if end < len(filtered) else None,
+            "total_entries": len(filtered),
+            "total_runs": len(run_sizes),
+            "total_bytes": sum(run_sizes.values()),
+        }
 
     def delete_history(self, entry_id: str | None = None) -> dict:
-        """Delete one saved match history entry or clear all match history without deleting run artifacts."""
+        """Delete one saved match history entry or clear all match history along with associated run artifacts."""
         if entry_id is not None and (
             not isinstance(entry_id, str)
             or not entry_id
@@ -1338,17 +1374,35 @@ class MatchService:
             or any(ch in entry_id for ch in "/\\:\x00")
         ):
             raise headless.MatchError("Invalid match history ID.")
-        with self._lock, ExitStack() as stack:
+        with self._submission_lock, self._lock, ExitStack() as stack:
             busy = self._state["state"] in ("running", "cancelling")
             if entry_id is None and busy and self._state["operation"] in ("match", "experiment"):
                 raise headless.MatchError(
                     "Wait for the current match or experiment to finish before deleting all match history."
                 )
+            active_run_ids: set[str] = set()
+            if busy:
+                for task in self._active_games.values():
+                    for key in ("run_id", "smoke_run_id"):
+                        rid = task.logs.get(key)
+                        if isinstance(rid, str) and _RUN_ID.fullmatch(rid):
+                            active_run_ids.add(rid)
+                for batch in self._batches:
+                    for task in batch.games:
+                        rel = self._relative_run_dir(task.path)
+                        if isinstance(rel, str) and _RUN_ID.fullmatch(rel):
+                            active_run_ids.add(rel)
+                for key in ("run_id", "smoke_run_id"):
+                    rid = self._state["logs"].get(key)
+                    if isinstance(rid, str) and _RUN_ID.fullmatch(rid):
+                        active_run_ids.add(rid)
             if entry_id is not None and busy and any(batch.id == entry_id for batch in self._batches):
                 raise headless.MatchError("Wait for the current match to finish before deleting its history.")
             if not busy:
                 stack.enter_context(studio_storage.operation_lease(self.root, self.local_data))
+            stack.enter_context(studio_storage.artifact_mutation_lease(self.root, self.local_data))
             stack.enter_context(self._history_lock)
+            stack.enter_context(self._artifact_lock)
             matches_dir = self._matches_dir()
             entries, hidden_runs = self._load_history_data_unlocked()
             disk_runs = self._disk_result_runs_unlocked(matches_dir)
@@ -1357,30 +1411,78 @@ class MatchService:
                 for entry in entries:
                     indexed.update(self._entry_run_dirs(entry))
                 legacy_visible = disk_runs - indexed
-                removed = len(entries) + len(legacy_visible)
-                self._save_history_data_unlocked([], set(disk_runs))
-                self._legacy_run_index.clear()
-                return {"removed": removed}
+                all_run_dirs: list[Path] = []
+                if matches_dir.is_dir():
+                    resolved_matches = matches_dir.resolve()
+                    all_run_dirs = [
+                        child for child in sorted(matches_dir.iterdir(), key=lambda path: path.name)
+                        if _RUN_ID.fullmatch(child.name)
+                        and not installation._link(child)
+                        and child.is_dir()
+                        and child.resolve().parent == resolved_matches
+                    ]
+                cleanup_result = studio_storage.cleanup(all_run_dirs, force=True) if all_run_dirs else {"removed": [], "failed": []}
+                removed_artifacts = cleanup_result["removed"]
+                failed = cleanup_result["failed"]
+                failed_ids = {item["id"] for item in failed}
+                for rid in removed_artifacts:
+                    self._legacy_run_index.pop(matches_dir / rid, None)
+                if not failed_ids:
+                    removed = len(entries) + len(legacy_visible)
+                    self._save_history_data_unlocked([], set())
+                    self._legacy_run_index.clear()
+                else:
+                    kept = [entry for entry in entries if self._entry_run_dirs(entry) & failed_ids]
+                    removed = (len(entries) - len(kept)) + len(legacy_visible - failed_ids)
+                    self._save_history_data_unlocked(kept, hidden_runs & failed_ids)
+                return {
+                    "removed": removed,
+                    "removed_artifacts": removed_artifacts,
+                    **({"failed": failed} if failed else {}),
+                }
             matched = [entry for entry in entries if entry.get("id") == entry_id]
             remaining = [entry for entry in entries if entry.get("id") != entry_id]
             if matched:
                 still_referenced: set[str] = set()
                 for entry in remaining:
                     still_referenced.update(self._entry_run_dirs(entry))
+                target_run_ids: set[str] = set()
                 for entry in matched:
-                    hidden_runs.update((self._entry_run_dirs(entry) & disk_runs) - still_referenced)
+                    target_run_ids.update(self._entry_run_dirs(entry))
+                target_run_ids -= still_referenced
+                if busy and (target_run_ids & active_run_ids):
+                    raise headless.MatchError("Wait for the current match to finish before deleting its history.")
+                paths: list[Path] = []
+                for rid in sorted(target_run_ids):
+                    candidate = matches_dir / rid
+                    if candidate.exists() or installation._link(candidate):
+                        paths.append(studio_storage.run_directory(matches_dir, rid))
+                cleanup_result = studio_storage.cleanup(paths, force=True) if paths else {"removed": [], "failed": []}
+                for rid in cleanup_result["removed"]:
+                    self._legacy_run_index.pop(matches_dir / rid, None)
+                if cleanup_result["failed"]:
+                    return {
+                        "removed": 0,
+                        "removed_artifacts": cleanup_result["removed"],
+                        "failed": cleanup_result["failed"],
+                    }
+                hidden_runs -= target_run_ids
                 self._save_history_data_unlocked(remaining, hidden_runs)
-                return {"removed": len(matched)}
+                return {"removed": len(matched), "removed_artifacts": cleanup_result["removed"]}
             if _RUN_ID.fullmatch(entry_id) and entry_id in disk_runs:
                 indexed = set(hidden_runs)
                 for entry in entries:
                     indexed.update(self._entry_run_dirs(entry))
                 if entry_id in indexed:
                     raise headless.MatchError("The saved match history entry is unavailable.")
-                hidden_runs.add(entry_id)
-                self._save_history_data_unlocked(entries, hidden_runs)
+                if busy and entry_id in active_run_ids:
+                    raise headless.MatchError("Wait for the current match to finish before deleting its history.")
+                run_path = studio_storage.run_directory(matches_dir, entry_id)
+                cleanup_result = studio_storage.cleanup([run_path], force=True)
+                if cleanup_result["failed"]:
+                    return {"removed": 0, "removed_artifacts": [], "failed": cleanup_result["failed"]}
                 self._legacy_run_index.pop(matches_dir / entry_id, None)
-                return {"removed": 1}
+                return {"removed": 1, "removed_artifacts": cleanup_result["removed"]}
             raise headless.MatchError("The saved match history entry is unavailable.")
 
     def _classify_game_outcome(
@@ -2400,13 +2502,17 @@ class MatchService:
                 continue
             counts[keys.get(task.outcome, "failures")] += 1
             if include_games:
-                games.append({
+                game_entry = {
                     "game_index": row["batch_game"], "map": row["map"], "swapped": row["swapped"],
                     "factions": task.factions, "outcome": task.outcome,
                     "elapsed_seconds": round(row["elapsed_seconds"] or 0.0, 2),
                     "summary": row.get("summary", ""), "run_dir": row.get("logs", {}).get("run_id"),
                     "players": row["players"],
-                })
+                }
+                smoke_run_id = row.get("logs", {}).get("smoke_run_id")
+                if smoke_run_id:
+                    game_entry["smoke_run_dir"] = smoke_run_id
+                games.append(game_entry)
         completed = sum(counts.values()) - counts["cancelled"]
         if not include_games:
             return {
@@ -2431,12 +2537,21 @@ class MatchService:
         latest = max((task.started + (task.row["elapsed_seconds"] or 0) for task in batch.games
                       if task.started is not None), default=time.monotonic())
         duration = round(max(0.0, latest - batch.submitted), 2)
+        metadata_by_run: dict[str, dict] = {}
         for task in batch.games:
             run_id = self._relative_run_dir(task.path)
             if run_id is not None:
                 metadata = self._artifact_metadata(run_id)
+                metadata_by_run[run_id] = metadata
                 studio_experiments.record_archive_checksums(batch.provenance, task.row["map"],
                                                            metadata.get("archive_checksums"))
+        if series is not None:
+            for game in series["games"]:
+                gid = game.get("run_dir")
+                meta = metadata_by_run.get(gid) if isinstance(gid, str) else None
+                if meta is not None:
+                    game["simulated_seconds"] = self._simulated_seconds_from_metadata(meta)
+                    game["replays"] = self._available_replays(gid, meta)
         base = {"timestamp": timestamp, "engine": batch.engine, "game": batch.game, "projects": batch.projects,
                 "start_options": batch.start_options, "provenance": batch.provenance}
         warnings = []
@@ -2487,13 +2602,21 @@ class MatchService:
             if warning:
                 warnings.append(warning)
         try:
-            self._append_history({
+            last_run_id = self._relative_run_dir(last.path)
+            last_metadata = metadata_by_run.get(last_run_id, {}) if last_run_id is not None else {}
+            history_entry = {
                 **base, "id": batch.id, "kind": "series" if series is not None else "match", "state": state,
                 "map": ", ".join(dict.fromkeys(maps)), "maps": list(maps), "minutes": batch.minutes,
                 "skip_smoke": batch.skip_smoke, "outcome": outcome, "elapsed_seconds": duration, "summary": summary,
-                "run_dir": self._relative_run_dir(last.path), "players": [asdict(player) for player in batch.players],
+                "run_dir": last_run_id, "players": [asdict(player) for player in batch.players],
                 "series": series,
-            })
+            }
+            if series is None:
+                history_entry["simulated_seconds"] = self._simulated_seconds_from_metadata(last_metadata)
+                history_entry["replays"] = self._available_replays(last_run_id, last_metadata)
+                if logs.get("smoke_run_id"):
+                    history_entry["smoke_run_dir"] = logs["smoke_run_id"]
+            self._append_history(history_entry)
         except (OSError, ValueError, RecursionError, headless.MatchError, installation.InstallationError) as error:
             warnings.append(f"Could not save match history: {error}")
         if warnings:

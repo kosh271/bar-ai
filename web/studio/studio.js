@@ -29,7 +29,8 @@ const state = {
         first: "", second: "", faction1: "Armada", faction2: "Cortex",
         side1: [], side2: [], seriesGames: 1, swapSides: false, seriesMaps: [], factionPairs: [],
         minutes: 120, skip: false, startOptions: DEFAULT_START_OPTIONS, snapshot: null, statusError: "", capacity: null,
-        history: [], historyOffset: 0, historyNext: null, deletingHistory: false,
+        history: [], historyOffset: 0, historyNext: null, historyTotalEntries: 0, historyTotalRuns: 0,
+        historyTotalBytes: 0, deletingHistory: false,
         historyFilters: {project: "", profile: "", map: "", checkpoint: ""}, historyError: ""
     }
 };
@@ -2755,6 +2756,16 @@ const matchStatFormat = new Intl.NumberFormat(undefined, {maximumFractionDigits:
 const gameThousandsFormat = new Intl.NumberFormat(undefined, {maximumFractionDigits: 0});
 let matchTracker = null;
 
+function formatStorageBytes(bytes) {
+    const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let value = bytes, unit = 0;
+    while (value >= 1024 && unit < units.length - 1) {
+        value /= 1024;
+        unit++;
+    }
+    return `${value.toLocaleString(undefined, {maximumFractionDigits: 1})} ${units[unit]}`;
+}
+
 function trackerClock(seconds) {
     if (!Number.isFinite(seconds)) return "—";
     const value = Math.max(0, Math.round(seconds));
@@ -3109,14 +3120,14 @@ function matchLogButton(runId, label = "View logs") {
     return element("span", "muted", "—");
 }
 
-function copyReplayButton(runId, replayPath, {inlineFeedback = false} = {}) {
+function copyReplayButton(runId, replayPath, {inlineFeedback = false, label = "Copy to BAR demos"} = {}) {
     const wrap = inlineFeedback ? element("div", "replay-copy-control") : null;
     const feedback = inlineFeedback ? element("div", "muted") : null;
     if (feedback) {
         feedback.setAttribute("role", "status");
         feedback.hidden = true;
     }
-    const control = button("Copy to BAR demos", async event => {
+    const control = button(label, async event => {
         const action = event.currentTarget;
         action.disabled = true;
         if (feedback) {
@@ -3182,19 +3193,30 @@ function renderSeriesScoreboard(container, scores = []) {
         container.append(element("h3", "", heading), grid);
     }
 }
+function updateMatchHistoryStorageSummary() {
+    const summary = $("match-history-storage");
+    if (!summary) return;
+    if (state.match.historyError) {
+        summary.textContent = "";
+        return;
+    }
+    const runs = state.match.historyTotalRuns || 0;
+    const bytes = state.match.historyTotalBytes || 0;
+    summary.textContent = `${runs} ${runs === 1 ? "run" : "runs"} · ${formatStorageBytes(bytes)} on disk`;
+}
 function updateMatchHistoryDeleteControls() {
     const deleteAll = $("match-history-delete-all");
     const m = state.match;
     const entries = m.history || [];
     const hasFilters = Object.values(m.historyFilters || {}).some(value => value && value.trim());
     if (deleteAll) {
-        deleteAll.disabled = !!m.deletingHistory || (!entries.length && m.historyOffset === 0 && !hasFilters);
+        deleteAll.disabled = !!m.deletingHistory || (!entries.length && m.historyOffset === 0 && !hasFilters && !(m.historyTotalRuns > 0));
     }
     for (const btn of document.querySelectorAll("#match-history-body button.history-delete-entry")) {
         btn.disabled = !!m.deletingHistory || btn.dataset.missingId === "true";
     }
 }
-async function deleteMatchHistory({id = null, all = false} = {}) {
+async function deleteMatchHistory({id = null, all = false, bytes = 0} = {}) {
     const m = state.match;
     if (m.deletingHistory) return;
     const feedback = $("match-history-delete-feedback");
@@ -3208,9 +3230,12 @@ async function deleteMatchHistory({id = null, all = false} = {}) {
         return;
     }
     if (!all && !id) return;
+    const sizeNote = all
+        ? (m.historyTotalBytes > 0 ? ` (${formatStorageBytes(m.historyTotalBytes)})` : "")
+        : (bytes > 0 ? ` (${formatStorageBytes(bytes)})` : "");
     const promptText = all
-        ? "Permanently delete all match history entries, including entries on other pages? Run logs and replays stay in Artifact storage."
-        : "Permanently delete this match history entry? Run logs and replays stay in Artifact storage.";
+        ? `Permanently delete all match history entries and their saved logs and replays${sizeNote}, including entries on other pages?`
+        : `Permanently delete this match history entry and its saved logs and replays${sizeNote}?`;
     if (!confirm(promptText)) return;
     m.deletingHistory = true;
     updateMatchHistoryDeleteControls();
@@ -3218,10 +3243,16 @@ async function deleteMatchHistory({id = null, all = false} = {}) {
     try {
         const result = await api("/api/match/history/delete", all ? {all: true} : {id});
         await loadMatchHistory(all ? 0 : m.historyOffset);
-        const count = typeof result.removed === "number" ? result.removed : 1;
-        setFeedback(all
-            ? `Deleted ${count} match history ${count === 1 ? "entry" : "entries"}.`
-            : "Match history entry deleted.");
+        const failures = Array.isArray(result.failed) ? result.failed : [];
+        if (failures.length) {
+            const detail = failures.map(item => `${item.id}: ${item.error}`).join(" ");
+            setFeedback(`Could not delete some artifacts. ${detail}`, true);
+        } else {
+            const count = typeof result.removed === "number" ? result.removed : 1;
+            setFeedback(all
+                ? `Deleted ${count} match history ${count === 1 ? "entry" : "entries"} and associated artifacts.`
+                : "Match history entry and associated artifacts deleted.");
+        }
     } catch (error) {
         setFeedback("Could not delete match history. " + errorText(error), true);
     } finally {
@@ -3231,6 +3262,7 @@ async function deleteMatchHistory({id = null, all = false} = {}) {
 }
 function renderMatchHistory(container) {
     if (!container) return;
+    updateMatchHistoryStorageSummary();
     if (state.match.historyError) {
         container.replaceChildren(notice("Cannot load match history: " + state.match.historyError, true));
         updateMatchHistoryDeleteControls();
@@ -3244,17 +3276,34 @@ function renderMatchHistory(container) {
     }
     const wrap = element("div", "table-wrap"), table = element("table");
     const head = table.createTHead().insertRow(), body = table.createTBody();
-    for (const label of ["When", "Run", "Map(s)", "Matchup", "Outcome", "Duration", "Checkpoint & Sync", "Logs", "Actions"]) {
+    for (const label of ["When", "Map(s)", "Matchup", "Outcome", "Duration", "Checkpoint & Sync", "Size", "Logs", "Replay", "Actions"]) {
         head.append(element("th", "", label));
     }
     for (const entry of entries) {
         const tr = element("tr");
         const when = entry.timestamp ? entry.timestamp.replace("T", " ").replace("+00:00", " UTC") : "—";
-        const kindLabel = entry.kind === "series" ? `Series (${entry.state})` : `Match (${entry.state})`;
         const mapLabel = (Array.isArray(entry.maps) && entry.maps.length) ? entry.maps.join(", ") : (entry.map || "—");
         const players = Array.isArray(entry.players) ? entry.players : [];
         const side1 = players.filter(p => p.ally === 0).map(p => `${p.short_name}${p.profile ? `/${p.profile}` : ""} (${p.faction})`).join(" + ") || "—";
         const side2 = players.filter(p => p.ally === 1).map(p => `${p.short_name}${p.profile ? `/${p.profile}` : ""} (${p.faction})`).join(" + ") || "—";
+        const outcomeCell = element("td", "", entry.outcome || "—");
+        if (entry.kind === "series" && entry.series?.total_games) {
+            outcomeCell.append(element("div", "muted", `Series · ${entry.series.completed_games ?? 0}/${entry.series.total_games} games`));
+        }
+        const durationCell = element("td");
+        if (typeof entry.simulated_seconds === "number") {
+            durationCell.textContent = trackerClock(entry.simulated_seconds);
+            if (typeof entry.elapsed_seconds === "number") {
+                durationCell.append(element("div", "muted", `${trackerClock(entry.elapsed_seconds)} wall`));
+            }
+        } else if (typeof entry.elapsed_seconds === "number") {
+            durationCell.textContent = trackerClock(entry.elapsed_seconds);
+        } else {
+            durationCell.textContent = "—";
+        }
+        const durationSort = typeof entry.simulated_seconds === "number"
+            ? entry.simulated_seconds
+            : (typeof entry.elapsed_seconds === "number" ? entry.elapsed_seconds : null);
         const syncCell = element("td");
         const projects = Array.isArray(entry.projects) ? entry.projects : [];
         if (!projects.length) {
@@ -3273,6 +3322,8 @@ function renderMatchHistory(container) {
                 }
             }
         }
+        const bytes = typeof entry.artifact_bytes === "number" ? entry.artifact_bytes : null;
+        const sizeCell = element("td", "", bytes != null && bytes > 0 ? formatStorageBytes(bytes) : "—");
         const logs = element("td");
         if (Array.isArray(entry.series?.games) && entry.series.games.length) {
             const details = element("details");
@@ -3284,6 +3335,36 @@ function renderMatchHistory(container) {
         } else {
             logs.append(matchLogButton(entry.run_dir));
         }
+        const replayCell = element("td", "experiment-replay-cell");
+        if (Array.isArray(entry.series?.games) && entry.series.games.length) {
+            const gameReplays = [];
+            for (const game of entry.series.games) {
+                if (typeof game.run_dir !== "string" || !game.run_dir.startsWith("match-")) continue;
+                for (const item of (game.replays || [])) {
+                    if (typeof item?.path === "string" && item.path) {
+                        gameReplays.push({runId: game.run_dir, path: item.path, gameIndex: game.game_index});
+                    }
+                }
+            }
+            if (gameReplays.length) {
+                const details = element("details");
+                details.append(element("summary", "", "Game replays"));
+                for (const {runId, path, gameIndex} of gameReplays) {
+                    details.append(copyReplayButton(runId, path, {inlineFeedback: true, label: `Game ${gameIndex} · Copy to BAR demos`}));
+                }
+                replayCell.append(details);
+            } else {
+                replayCell.append(element("span", "muted", "—"));
+            }
+        } else {
+            const replays = typeof entry.run_dir === "string" && entry.run_dir.startsWith("match-")
+                ? (entry.replays || []).filter(item => typeof item?.path === "string" && item.path) : [];
+            if (replays.length) {
+                for (const item of replays) replayCell.append(copyReplayButton(entry.run_dir, item.path, {inlineFeedback: true}));
+            } else {
+                replayCell.append(element("span", "muted", "—"));
+            }
+        }
         const matchup = element("td", "", `${side1} vs ${side2}`);
         if (entry.start_options) matchup.append(element("div", "muted", startingConditionsText(entry.start_options)));
         if (entry.sweep_source?.project && entry.sweep_source?.profile) {
@@ -3293,9 +3374,9 @@ function renderMatchHistory(container) {
         const actionsCell = element("td");
         const del = button(
             "Delete",
-            () => deleteMatchHistory({id: entryId}),
+            () => deleteMatchHistory({id: entryId, bytes: bytes || 0}),
             "action history-delete-entry",
-            "Remove this entry from Match history. Run logs and replays stay in Artifact storage."
+            "Permanently delete this entry from Match history along with its saved run logs and replays."
         );
         del.setAttribute("aria-label", `Delete match history entry from ${when}`);
         if (!entryId) del.dataset.missingId = "true";
@@ -3303,18 +3384,21 @@ function renderMatchHistory(container) {
         actionsCell.append(del);
         tr.append(
             element("td", "", when),
-            element("td", "", kindLabel),
             element("td", "", mapLabel),
             matchup,
-            element("td", "", entry.outcome || "—"),
-            element("td", "", typeof entry.elapsed_seconds === "number" ? `${entry.elapsed_seconds.toFixed(1)}s` : "—"),
-            syncCell, logs, actionsCell
+            outcomeCell,
+            durationCell,
+            syncCell,
+            sizeCell,
+            logs,
+            replayCell,
+            actionsCell
         );
-        gridData(tr, {0: entry.timestamp || null, 5: entry.elapsed_seconds});
+        gridData(tr, {0: entry.timestamp || null, 4: durationSort, 6: bytes});
         body.append(tr);
     }
     wrap.append(table);
-    container.replaceChildren(gridTable(table, wrap, "match history", {actions: [7, 8]}).shell);
+    container.replaceChildren(gridTable(table, wrap, "match history", {actions: [7, 8, 9]}).shell);
     updateMatchHistoryDeleteControls();
 }
 function historyPagination(id, offset, nextOffset, load) {
@@ -3354,6 +3438,13 @@ async function loadMatchHistory(offset = state.match.historyOffset) {
         state.match.history = result.history || [];
         state.match.historyOffset = offset;
         state.match.historyNext = result.next_offset ?? null;
+        state.match.historyTotalEntries = typeof result.total_entries === "number"
+            ? result.total_entries : state.match.history.length;
+        state.match.historyTotalRuns = typeof result.total_runs === "number"
+            ? result.total_runs : state.match.history.length;
+        state.match.historyTotalBytes = typeof result.total_bytes === "number"
+            ? result.total_bytes
+            : state.match.history.reduce((sum, item) => sum + (typeof item.artifact_bytes === "number" ? item.artifact_bytes : 0), 0);
         state.match.historyError = "";
     } catch (error) {
         if (request !== matchHistoryRequest) return;
@@ -3868,7 +3959,10 @@ function matchView(target) {
     const historyPanel = element("div", "panel");
     historyPanel.id = "match-history-panel";
     historyPanel.append(element("h2", "", "Match history"),
-        element("p", "muted", "Persisted outcomes linked to participating project checkpoints and install status."));
+        element("p", "muted", "Persisted outcomes, logs, and replays linked to participating project checkpoints and install status. Deleting history also deletes its saved logs and replays."));
+    const storageSummary = element("p", "muted");
+    storageSummary.id = "match-history-storage";
+    storageSummary.setAttribute("role", "status");
     const filterRow = element("div", "history-filters");
     const [projFilterLbl, projFilterInput] = textInput("Project", m.historyFilters.project, "e.g. MyAI");
     const [profFilterLbl, profFilterInput] = textInput("Profile", m.historyFilters.profile, "e.g. hard");
@@ -3894,7 +3988,7 @@ function matchView(target) {
         "Delete all history",
         () => deleteMatchHistory({all: true}),
         "action",
-        "Remove every saved match history entry, including entries on other pages or hidden by filters. Run logs and replays stay in Artifact storage."
+        "Permanently delete every saved match history entry along with all saved run logs and replays, including entries on other pages or hidden by filters."
     );
     deleteAll.id = "match-history-delete-all";
     const deleteFeedback = element("p", "muted");
@@ -3905,10 +3999,9 @@ function matchView(target) {
     historyBody.id = "match-history-body";
     const pagination = historyPagination("match-history-pagination",
         () => m.historyOffset, () => m.historyNext, loadMatchHistory);
-    historyPanel.append(filterRow, historyActions, historyBody, pagination);
+    historyPanel.append(storageSummary, filterRow, historyActions, historyBody, pagination);
     renderMatchHistory(historyBody);
-    m.artifactStorage ??= artifactStoragePanel();
-    target.append(panel, historyPanel, m.artifactStorage);
+    target.append(panel, historyPanel);
 }
 function isMatchActive(snapshot) {
     return ["running", "cancelling"].includes(snapshot?.state);

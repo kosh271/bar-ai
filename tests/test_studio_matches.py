@@ -1515,25 +1515,45 @@ class BenchmarkSeriesAndHistoryTests(unittest.TestCase):
             [("Zathras", next_ver), ("BARb", "stable")],
         )
 
-    def test_delete_history_individual_legacy_and_all_preserves_artifacts(self):
+    def test_delete_history_individual_legacy_and_all_removes_artifacts(self):
         matches_dir = self.service.local_data / "matches"
         matches_dir.mkdir(parents=True)
         for run_name in ("match-one", "match-two", "match-legacy"):
             run_dir = matches_dir / run_name
             run_dir.mkdir()
+            replays = []
+            if run_name == "match-one":
+                demos = run_dir / "demos"
+                demos.mkdir()
+                (demos / "test.sdfz").write_bytes(b"replay-bytes")
+                replays = [{"path": "demos/test.sdfz", "size_bytes": 12},
+                           {"path": "demos/missing.sdfz", "size_bytes": 99}]
             (run_dir / "result.json").write_text(json.dumps({
                 "result": "Winner: side 1.",
                 "timestamp": "2026-12-17T10:00:00+00:00",
                 "game": "Game",
                 "map": "Map",
                 "players": [],
+                "telemetry": {"end_frame": 1800, "duration": "01:00"},
+                "replays": replays,
             }), encoding="utf-8")
+        # Companion smoke dir, orphaned smoke dir without result.json, pin marker, and unrelated folder
+        smoke_one = matches_dir / "smoke-one"
+        smoke_one.mkdir()
+        (smoke_one / "infolog.txt").write_bytes(b"smoke")
+        smoke_orphan = matches_dir / "smoke-orphan"
+        smoke_orphan.mkdir()
+        (smoke_orphan / "infolog.txt").write_bytes(b"orphan")
+        (matches_dir / "match-two" / ".studio-pinned").write_bytes(b"")
+        unrelated = matches_dir / "notes"
+        unrelated.mkdir()
 
         self.service._append_history({
             "id": "entry-one", "kind": "match", "timestamp": "2026-12-17T11:00:00+00:00",
             "state": "completed", "engine": "engine", "game": "Game", "map": "Map", "maps": ["Map"],
-            "minutes": 10, "skip_smoke": True, "outcome": "Winner: side 1.", "elapsed_seconds": 5.0,
-            "summary": "Winner: side 1.", "run_dir": "match-one", "players": [], "projects": [], "series": None,
+            "minutes": 10, "skip_smoke": False, "outcome": "Winner: side 1.", "elapsed_seconds": 5.0,
+            "summary": "Winner: side 1.", "run_dir": "match-one", "smoke_run_dir": "smoke-one",
+            "players": [], "projects": [], "series": None,
         })
         self.service._append_history({
             "id": "entry-two", "kind": "match", "timestamp": "2026-12-17T12:00:00+00:00",
@@ -1542,21 +1562,35 @@ class BenchmarkSeriesAndHistoryTests(unittest.TestCase):
             "summary": "Winner: side 2.", "run_dir": "match-two", "players": [], "projects": [], "series": None,
         })
 
-        self.assertEqual([e["id"] for e in self.service.history()], ["entry-two", "entry-one", "match-legacy"])
+        paged = self.service.history(offset=0, limit=10)
+        self.assertEqual([e["id"] for e in paged["history"]], ["entry-two", "entry-one", "match-legacy"])
+        self.assertEqual(paged["total_entries"], 3)
+        self.assertEqual(paged["total_runs"], 5)
+        self.assertGreater(paged["total_bytes"], 0)
+        entry_one = next(e for e in paged["history"] if e["id"] == "entry-one")
+        self.assertEqual(entry_one["simulated_seconds"], 60.0)
+        self.assertEqual(entry_one["replays"], [{"path": "demos/test.sdfz", "size_bytes": 12}])
+        self.assertGreater(entry_one["artifact_bytes"], 0)
 
-        # Delete one indexed entry -> hidden from history (not resurrected as legacy), artifacts stay on disk
-        self.assertEqual(self.service.delete_history("entry-one"), {"removed": 1})
+        # Delete one indexed entry -> removes entry and both match-one and smoke-one artifacts
+        deleted_one = self.service.delete_history("entry-one")
+        self.assertEqual(deleted_one["removed"], 1)
+        self.assertEqual(set(deleted_one["removed_artifacts"]), {"match-one", "smoke-one"})
         self.assertEqual([e["id"] for e in self.service.history()], ["entry-two", "match-legacy"])
-        self.assertTrue((matches_dir / "match-one").is_dir())
+        self.assertFalse((matches_dir / "match-one").exists())
+        self.assertFalse((matches_dir / "smoke-one").exists())
 
         # Deleting the same ID again fails
         with self.assertRaisesRegex(MatchError, "unavailable"):
             self.service.delete_history("entry-one")
 
-        # Delete a legacy directory entry
-        self.assertEqual(self.service.delete_history("match-legacy"), {"removed": 1})
+        # Delete a legacy directory entry -> removes directory from disk
+        self.assertEqual(
+            self.service.delete_history("match-legacy"),
+            {"removed": 1, "removed_artifacts": ["match-legacy"]},
+        )
         self.assertEqual([e["id"] for e in self.service.history()], ["entry-two"])
-        self.assertTrue((matches_dir / "match-legacy").is_dir())
+        self.assertFalse((matches_dir / "match-legacy").exists())
 
         # Reject deleting all while a match or experiment is running
         self.service._state.update(operation="match", state="running")
@@ -1564,10 +1598,15 @@ class BenchmarkSeriesAndHistoryTests(unittest.TestCase):
             self.service.delete_history()
         self.service._state.update(operation=None, state="idle")
 
-        # Delete all remaining history
-        self.assertEqual(self.service.delete_history(), {"removed": 1})
+        # Delete all remaining history -> removes pinned match-two and orphaned smoke-orphan, keeps history.json & notes
+        cleared = self.service.delete_history()
+        self.assertEqual(cleared["removed"], 1)
+        self.assertEqual(set(cleared["removed_artifacts"]), {"match-two", "smoke-orphan"})
         self.assertEqual(self.service.history(), [])
-        self.assertTrue((matches_dir / "match-two").is_dir())
+        self.assertFalse((matches_dir / "match-two").exists())
+        self.assertFalse((matches_dir / "smoke-orphan").exists())
+        self.assertTrue((matches_dir / "history.json").is_file())
+        self.assertTrue(unrelated.is_dir())
 
         # New match history entry appended afterwards appears normally
         self.service._append_history({
