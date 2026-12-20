@@ -1533,10 +1533,24 @@ test("match history shows durations, replay copy buttons, integrated storage, an
     const historyEntries = [
         {
             id: "entry-newer", kind: "match", timestamp: "2026-12-17T12:00:00+00:00",
-            state: "completed", map: "Fixture Map", outcome: "Winner: side 1.",
+            state: "completed", map: "Fixture Map",
+            outcome: "Smoke test passed: selected profiles loaded and no compilation errors were found.",
+            summary: "Smoke test passed: selected profiles loaded and no compilation errors were found.\nWinner: side 1.",
             simulated_seconds: 1365, elapsed_seconds: 304.2, artifact_bytes: 2048,
             run_dir: "match-newer", replays: [{path: "demos/newer.sdfz", size_bytes: 512}],
-            players: [], projects: [],
+            start_options: startOptions,
+            sweep_source: {project: "Zathras", profile: "baseline"},
+            players: [
+                {short_name: "Zathras", version: "1", profile: "zathras", faction: "Armada", ally: 0},
+                {short_name: "Zathras", version: "1", profile: "zathras", faction: "Cortex", ally: 0},
+                {short_name: "Zathras", version: "1", profile: "zathras", faction: "Legion", ally: 0},
+                {short_name: "Zathras", version: "1", profile: "zathras", faction: "Armada", ally: 0},
+                {short_name: "BARbarianMK3", version: "1", profile: "practac", faction: "Armada", ally: 1},
+                {short_name: "BARbarianMK3", version: "1", profile: "practac", faction: "Cortex", ally: 1},
+                {short_name: "BARbarianMK3", version: "1", profile: "practac", faction: "Legion", ally: 1},
+                {short_name: "BARbarianMK3", version: "1", profile: "practac", faction: "Armada", ally: 1},
+            ],
+            projects: [],
         },
         {
             id: "entry-sim-only", kind: "match", timestamp: "2026-12-17T11:30:00+00:00",
@@ -1575,13 +1589,37 @@ test("match history shows durations, replay copy buttons, integrated storage, an
     // Storage summary renders aggregated size
     await page.locator("#match-history-storage").filter({hasText: /4 runs · 3\.8 KiB on disk/}).waitFor();
 
-    // Duration column displays simulated time, optional wall time, and wall fallback
+    // Matchup column is compact and Outcome column shows team winners (never smoke test passed)
     const newerRow = panel.locator("tbody tr", {hasText: "Fixture Map"});
+    const matchupCell = newerRow.locator("td").nth(2);
+    assert.match(await matchupCell.textContent(), /4× Zathras\/zathras/);
+    assert.match(await matchupCell.textContent(), /4× BARbarianMK3\/practac/);
+    assert.doesNotMatch(await matchupCell.textContent(), /650 metal/);
+    assert.equal(await newerRow.locator("td").nth(3).textContent(), "Team 1 won");
+    assert.equal(await panel.getByText(/Smoke test passed/i).count(), 0);
+
+    // Details dialog shows full rosters, winner tag, starting conditions, sweep source, and engine summary
+    await matchupCell.getByRole("button", {name: /4v4 · Details|View match details for Fixture Map/}).click();
+    const dialog = page.locator("#dialog");
+    await dialog.getByRole("heading", {name: "Match details"}).waitFor();
+    await dialog.getByRole("heading", {name: "Team 1 (4)"}).waitFor();
+    await dialog.getByRole("heading", {name: "Team 2 (4)"}).waitFor();
+    assert.equal(await dialog.getByText("Winner", {exact: true}).count(), 1);
+    await dialog.getByText(/650 metal.*1,700 energy/).waitFor();
+    await dialog.getByText("Zathras / baseline").waitFor();
+    await dialog.getByText("Engine summary").waitFor();
+    await page.locator("#dialog-close").click();
+
+    // Duration column displays simulated time, optional wall time, and wall fallback
     assert.equal(await newerRow.locator("td").nth(4).textContent(), "22:455:04 wall");
     const simOnlyRow = panel.locator("tbody tr", {hasText: "Sim Map"});
+    assert.equal(await simOnlyRow.locator("td").nth(3).textContent(), "Team 2 won");
     assert.equal(await simOnlyRow.locator("td").nth(4).textContent(), "43:20");
     const olderRow = panel.locator("tbody tr", {hasText: "Second Map"});
+    assert.equal(await olderRow.locator("td").nth(3).textContent(), "Smoke test failed");
     assert.equal(await olderRow.locator("td").nth(4).textContent(), "0:05");
+    const emptyRow = panel.locator("tbody tr", {hasText: "Third Map"});
+    assert.equal(await emptyRow.locator("td").nth(3).textContent(), "Failed");
 
     // Sort by Size numerically ascending
     await panel.getByRole("button", {name: "Sort by Size", exact: true}).click();

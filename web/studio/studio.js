@@ -3260,6 +3260,147 @@ async function deleteMatchHistory({id = null, all = false, bytes = 0} = {}) {
         updateMatchHistoryDeleteControls();
     }
 }
+function showMatchHistoryDetails(entry, {when, mapLabel, matchupInfo, outcomeInfo}) {
+    const content = element("div", "match-history-details");
+    const metaParts = [when, mapLabel];
+    if (entry.engine) metaParts.push(entry.engine);
+    if (entry.game) metaParts.push(entry.game);
+    if (typeof entry.simulated_seconds === "number") {
+        let timing = trackerClock(entry.simulated_seconds);
+        if (typeof entry.elapsed_seconds === "number") timing += ` (${trackerClock(entry.elapsed_seconds)} wall)`;
+        metaParts.push(timing);
+    } else if (typeof entry.elapsed_seconds === "number") {
+        metaParts.push(`${trackerClock(entry.elapsed_seconds)} wall`);
+    }
+    content.append(element("p", "muted", metaParts.filter(Boolean).join(" · ")));
+
+    const outcomeRow = element("div", "history-details-outcome");
+    const outcomeBadge = element("span", `history-outcome-badge outcome-${outcomeInfo.tone}`, outcomeInfo.label);
+    if (outcomeInfo.title) outcomeBadge.title = outcomeInfo.title;
+    outcomeRow.append(outcomeBadge);
+    if (outcomeInfo.sublabel) outcomeRow.append(element("span", "muted", outcomeInfo.sublabel));
+    if (outcomeInfo.title && entry.kind === "series") outcomeRow.append(element("div", "muted", outcomeInfo.title));
+    content.append(outcomeRow);
+
+    if (matchupInfo.team1Players.length || matchupInfo.team2Players.length || matchupInfo.otherPlayers.length) {
+        const grid = element("div", "roster-grid");
+        const renderTeamCard = (teamNum, roster) => {
+            const card = element("div", "roster-side");
+            const head = element("div", "roster-side-head");
+            const title = element("h3", "", `Team ${teamNum} (${roster.length})`);
+            head.append(title);
+            if (outcomeInfo.winnerTeam === teamNum) head.append(element("span", "tag", "Winner"));
+            card.append(head);
+            if (!roster.length) {
+                card.append(element("p", "muted", "No recorded players."));
+            } else {
+                const list = element("ul", "history-roster-list");
+                for (const player of roster) {
+                    const item = element("li");
+                    item.append(element("strong", "", StudioMatchHistory.formatPlayerLabel(player)));
+                    const details = [];
+                    if (player.faction) details.push(player.faction);
+                    if (player.version) details.push(player.version);
+                    if (details.length) item.append(element("span", "muted", ` · ${details.join(" · ")}`));
+                    list.append(item);
+                }
+                card.append(list);
+            }
+            return card;
+        };
+        grid.append(renderTeamCard(1, matchupInfo.team1Players), renderTeamCard(2, matchupInfo.team2Players));
+        content.append(grid);
+        if (matchupInfo.otherPlayers.length) {
+            const other = element("div", "roster-side");
+            other.append(element("h3", "", `Other players (${matchupInfo.otherPlayers.length})`));
+            const list = element("ul", "history-roster-list");
+            for (const player of matchupInfo.otherPlayers) {
+                const item = element("li");
+                item.append(element("strong", "", StudioMatchHistory.formatPlayerLabel(player)));
+                const details = [];
+                if (player.faction) details.push(player.faction);
+                if (player.version) details.push(player.version);
+                if (details.length) item.append(element("span", "muted", ` · ${details.join(" · ")}`));
+                list.append(item);
+            }
+            other.append(list);
+            content.append(other);
+        }
+    }
+
+    const metaRows = [];
+    if (entry.start_options) metaRows.push(["Starting conditions", startingConditionsText(entry.start_options)]);
+    if (typeof entry.minutes === "number") metaRows.push(["Game-time limit", `${entry.minutes} min`]);
+    if (entry.sweep_source?.project && entry.sweep_source?.profile) {
+        metaRows.push(["Sweep source", `${entry.sweep_source.project} / ${entry.sweep_source.profile}`]);
+    }
+    if (metaRows.length) {
+        content.append(element("h3", "", "Match settings"));
+        const dl = element("dl", "history-details-meta");
+        for (const [term, desc] of metaRows) {
+            dl.append(element("dt", "", term), element("dd", "", desc));
+        }
+        content.append(dl);
+    }
+
+    const projects = Array.isArray(entry.projects) ? entry.projects : [];
+    if (projects.length) {
+        content.append(element("h3", "", "Project checkpoints"));
+        const projList = element("ul", "history-roster-list");
+        for (const proj of projects) {
+            const item = element("li");
+            const shortCommit = proj.checkpoint ? proj.checkpoint.slice(0, 8) : "none";
+            if (proj.clean) {
+                item.append(element("span", "badge-clean", `${proj.project}: Clean · ${shortCommit}`));
+            } else {
+                const flags = [];
+                if (!proj.checkpoint) flags.push("No checkpoint");
+                if (proj.uncheckpointed_changes) flags.push("Uncheckpointed");
+                if (proj.install_drift) flags.push(`Install: ${proj.install_status || "drift"}`);
+                item.append(element("span", "badge-dirty", `${proj.project}: ${shortCommit} · ${flags.join(", ") || "Dirty"}`));
+            }
+            if (proj.checkpoint_description) {
+                item.append(element("span", "muted", ` ${proj.checkpoint_description}`));
+            }
+            projList.append(item);
+        }
+        content.append(projList);
+    }
+
+    if (entry.kind === "series" && Array.isArray(entry.series?.games) && entry.series.games.length) {
+        content.append(element("h3", "", "Series games"));
+        const wrap = element("div", "table-wrap"), table = element("table");
+        const head = table.createTHead().insertRow(), body = table.createTBody();
+        for (const label of ["Game", "Map", "Sides", "Factions", "Outcome", "Duration"]) {
+            head.append(element("th", "", label));
+        }
+        for (const game of entry.series.games) {
+            const tr = element("tr");
+            const factions = Array.isArray(game.factions) && game.factions.length ? game.factions.join(" vs ") : "—";
+            const duration = typeof game.simulated_seconds === "number"
+                ? trackerClock(game.simulated_seconds)
+                : (typeof game.elapsed_seconds === "number" ? trackerClock(game.elapsed_seconds) : "—");
+            tr.append(
+                element("td", "", String(game.game_index ?? "—")),
+                element("td", "", game.map || "—"),
+                element("td", "", game.swapped ? "Swapped" : "Original"),
+                element("td", "", factions),
+                element("td", "", StudioMatchHistory.formatSeriesGameOutcome(game.outcome)),
+                element("td", "", duration)
+            );
+            body.append(tr);
+        }
+        wrap.append(table);
+        content.append(wrap);
+    }
+
+    if (entry.summary) {
+        const report = element("details");
+        report.append(element("summary", "", "Engine summary"), element("pre", "match-engine-report", entry.summary));
+        content.append(report);
+    }
+    showDialog("Match details", content);
+}
 function renderMatchHistory(container) {
     if (!container) return;
     updateMatchHistoryStorageSummary();
@@ -3274,7 +3415,7 @@ function renderMatchHistory(container) {
         updateMatchHistoryDeleteControls();
         return;
     }
-    const wrap = element("div", "table-wrap"), table = element("table");
+    const wrap = element("div", "table-wrap"), table = element("table", "match-history-table");
     const head = table.createTHead().insertRow(), body = table.createTBody();
     for (const label of ["When", "Map(s)", "Matchup", "Outcome", "Duration", "Checkpoint & Sync", "Size", "Logs", "Replay", "Actions"]) {
         head.append(element("th", "", label));
@@ -3283,13 +3424,43 @@ function renderMatchHistory(container) {
         const tr = element("tr");
         const when = entry.timestamp ? entry.timestamp.replace("T", " ").replace("+00:00", " UTC") : "—";
         const mapLabel = (Array.isArray(entry.maps) && entry.maps.length) ? entry.maps.join(", ") : (entry.map || "—");
-        const players = Array.isArray(entry.players) ? entry.players : [];
-        const side1 = players.filter(p => p.ally === 0).map(p => `${p.short_name}${p.profile ? `/${p.profile}` : ""} (${p.faction})`).join(" + ") || "—";
-        const side2 = players.filter(p => p.ally === 1).map(p => `${p.short_name}${p.profile ? `/${p.profile}` : ""} (${p.faction})`).join(" + ") || "—";
-        const outcomeCell = element("td", "", entry.outcome || "—");
-        if (entry.kind === "series" && entry.series?.total_games) {
-            outcomeCell.append(element("div", "muted", `Series · ${entry.series.completed_games ?? 0}/${entry.series.total_games} games`));
+        const matchupInfo = StudioMatchHistory.summarizeMatchup(entry);
+        const outcomeInfo = StudioMatchHistory.summarizeOutcome(entry);
+
+        const matchup = element("td", "history-matchup-cell");
+        if (matchupInfo.team1.count || matchupInfo.team2.count) {
+            for (const [teamNum, teamSummary] of [[1, matchupInfo.team1], [2, matchupInfo.team2]]) {
+                const line = element("div", "history-team-line");
+                if (outcomeInfo.winnerTeam === teamNum) line.classList.add("is-winner");
+                const tag = element("span", `history-team-tag team-${teamNum}`, `T${teamNum}`);
+                const text = element("span", "history-team-text", teamSummary.compact);
+                text.title = `Team ${teamNum}: ${teamSummary.full}`;
+                line.append(tag, text);
+                matchup.append(line);
+            }
+        } else {
+            matchup.append(element("span", "muted", "—"));
         }
+        if (matchupInfo.hasDetails) {
+            const label = matchupInfo.format ? `${matchupInfo.format} · Details` : "Details";
+            const detailsBtn = button(
+                label,
+                () => showMatchHistoryDetails(entry, {when, mapLabel, matchupInfo, outcomeInfo}),
+                "history-matchup-details-btn",
+                "View full team rosters, factions, starting conditions, checkpoints, and engine summary."
+            );
+            detailsBtn.setAttribute("aria-label", `View match details for ${mapLabel} (${when})`);
+            matchup.append(detailsBtn);
+        }
+
+        const outcomeCell = element("td", "history-outcome-cell");
+        const badge = element("span", `history-outcome-badge outcome-${outcomeInfo.tone}`, outcomeInfo.label);
+        if (outcomeInfo.title) badge.title = outcomeInfo.title;
+        outcomeCell.append(badge);
+        if (outcomeInfo.sublabel) {
+            outcomeCell.append(element("div", "muted history-outcome-sub", outcomeInfo.sublabel));
+        }
+
         const durationCell = element("td");
         if (typeof entry.simulated_seconds === "number") {
             durationCell.textContent = trackerClock(entry.simulated_seconds);
@@ -3365,11 +3536,6 @@ function renderMatchHistory(container) {
                 replayCell.append(element("span", "muted", "—"));
             }
         }
-        const matchup = element("td", "", `${side1} vs ${side2}`);
-        if (entry.start_options) matchup.append(element("div", "muted", startingConditionsText(entry.start_options)));
-        if (entry.sweep_source?.project && entry.sweep_source?.profile) {
-            matchup.append(element("div", "muted", `Sweep source ${entry.sweep_source.project} / ${entry.sweep_source.profile}`));
-        }
         const entryId = entry.id || entry.run_dir || "";
         const actionsCell = element("td");
         const del = button(
@@ -3394,7 +3560,12 @@ function renderMatchHistory(container) {
             replayCell,
             actionsCell
         );
-        gridData(tr, {0: entry.timestamp || null, 4: durationSort, 6: bytes});
+        const rowSearch = [
+            matchupInfo.searchText,
+            outcomeInfo.title,
+            entry.start_options ? startingConditionsText(entry.start_options) : "",
+        ].filter(Boolean).join(" ");
+        gridData(tr, {0: entry.timestamp || null, 2: matchupInfo.sortText, 3: outcomeInfo.sortValue, 4: durationSort, 6: bytes}, rowSearch);
         body.append(tr);
     }
     wrap.append(table);

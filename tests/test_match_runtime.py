@@ -287,3 +287,69 @@ for mutate in (lambda: service.delete_history(sys.argv[2]), lambda: service.dele
         self.assertEqual(state, "completed")
         self.assertEqual(self.service.history()[0]["outcome"], "Winner: side 2.")
         self.assertIn("Could not annotate result", batch.history_error)
+
+    def test_record_batch_formats_single_match_outcomes_without_smoke_prefix(self):
+        cases = [
+            ("side1", "Smoke test passed: selected profiles loaded.\nSmoke logs: C:\\x\nWinner: side 1.", "completed", "Winner: side 1.", 1),
+            ("side2", "Smoke test skipped; AI loading not verified.\nWinner: side 2.", "completed", "Winner: side 2.", 2),
+            ("draw", "Smoke test passed.\nDraw.", "completed", "Draw.", None),
+            ("timeout", "Smoke test passed.\nTime limit reached (30 game minutes).", "completed", "Time limit reached (30 game minutes).", None),
+            ("timeout", "Smoke test passed.\nMatch exceeded its real-time deadline.", "failed", "Timeout", None),
+            ("cancelled", "Smoke test passed.\nStopped by user.", "cancelled", "Cancelled", None),
+            ("failed", "Smoke test failed; match not started:\nSyntax error", "failed", "Smoke test failed.", None),
+        ]
+        for idx, (outcome_code, summary, expected_state, expected_outcome, expected_winner) in enumerate(cases):
+            with self.subTest(outcome_code=outcome_code, expected_outcome=expected_outcome):
+                batch = MatchBatch(
+                    f"batch-{idx}", self.run, self.run, "engine", "Game", 30, False, False, False,
+                    None, None, [], [],
+                )
+                batch.games.append(QueuedGame(
+                    batch, [], None, path=self.run, outcome=outcome_code, started=time.monotonic(),
+                    row={"map": "Map", "players": [], "elapsed_seconds": 1.0, "summary": summary},
+                ))
+                _, _, state = self.service._record_batch(batch)
+                self.assertEqual(state, expected_state)
+                entry = self.service.history()[0]
+                self.assertEqual(entry["outcome"], expected_outcome)
+                self.assertEqual(entry["winner_side"], expected_winner)
+
+    def test_history_hydrates_noisy_smoke_outcome_without_modifying_file(self):
+        matches_dir = self.service.local_data / "matches"
+        matches_dir.mkdir(parents=True, exist_ok=True)
+        run_meta = matches_dir / "match-meta"
+        run_meta.mkdir()
+        (run_meta / "result.json").write_text(json.dumps({"winning_sides": [0]}), encoding="utf-8")
+        run_summary = matches_dir / "match-summary"
+        run_summary.mkdir()
+        (run_summary / "result.json").write_text("{}", encoding="utf-8")
+        history_path = matches_dir / "history.json"
+        raw_payload = {
+            "version": 1,
+            "entries": [
+                {
+                    "id": "entry-meta", "kind": "match", "state": "completed",
+                    "timestamp": "2026-12-20T10:00:00+00:00", "map": "Map A",
+                    "outcome": "Smoke test passed: selected profiles loaded and no compilation errors were found.",
+                    "summary": "Smoke test passed: selected profiles loaded and no compilation errors were found.",
+                    "run_dir": "match-meta", "players": [], "projects": [], "series": None,
+                },
+                {
+                    "id": "entry-summary", "kind": "match", "state": "completed",
+                    "timestamp": "2026-12-20T09:00:00+00:00", "map": "Map B",
+                    "outcome": "Smoke test passed: selected profiles loaded and no compilation errors were found.",
+                    "summary": "Smoke test passed.\nWinner: side 2.",
+                    "run_dir": "match-summary", "players": [], "projects": [], "series": None,
+                },
+            ],
+        }
+        original_bytes = (json.dumps(raw_payload, indent=2) + "\n").encode("utf-8")
+        history_path.write_bytes(original_bytes)
+
+        entries = self.service.history()
+        by_id = {entry["id"]: entry for entry in entries}
+        self.assertEqual(by_id["entry-meta"]["outcome"], "Winner: side 1.")
+        self.assertEqual(by_id["entry-meta"]["winner_side"], 1)
+        self.assertEqual(by_id["entry-summary"]["outcome"], "Winner: side 2.")
+        self.assertEqual(by_id["entry-summary"]["winner_side"], 2)
+        self.assertEqual(history_path.read_bytes(), original_bytes)

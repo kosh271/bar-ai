@@ -60,10 +60,12 @@
 - `openings.js` (`window.StudioOpenings`) — Visual editor for recognized `GetOpenInfo()` factory opener queues in `script/misc/commander.as`.
 - `grids.js` — Sortable/filterable table grid helpers.
 - `experiments.js` — Tournament & parameter sweep builder, standings, hierarchical matchup matrices, sweep literal preview.
-- `storage.js` — Artifact storage inspection, pinning, and cleanup UI.
 - `guides.js` (`window.StudioGuides`) — Built-in section walkthroughs and contextual briefs.
 - `logs.js` (`window.StudioLogs`) — Bounded-page match log parser, severity filter, search, and jump map.
+- `defense-templates.js` — Visual defense template editor.
 - `replays.js` — Played-game replay browser and team stat comparison view.
+- `vein.js` — Vein decision-trace inspector.
+- `match-history.js` (`window.StudioMatchHistory`) — Matchup grouping, outcome label formatting, and series summary helpers for Test match history.
 - `studio.js` — Main SPA router, workspace state, dialogs, save/install/history/C++/match workflows.
 - `data/units.json` — Bundled English unit-name fallback reference.
 

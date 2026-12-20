@@ -33,7 +33,7 @@
 | Played-game replay inspection | `app/studio_replays.py` |
 | Editable AI C++ & Docker DLL build | `app/cpp_workspace.py`, `app/native_runtime.py`, `app/native_build.py`, `app/studio_runtime.py`, `app/templates/barbarian-cpp.zip` |
 | MCP stdio bridge | `app/studio_mcp.py` |
-| Web Studio UI | `web/studio/index.html`, `config.js`, `scripts.js`, `editors.js`, `openings.js`, `grids.js`, `experiments.js`, `storage.js`, `guides.js`, `logs.js`, `replays.js`, `tooltips.js`, `studio.js`, `style.css` |
+| Web Studio UI | `web/studio/index.html`, `config.js`, `scripts.js`, `editors.js`, `openings.js`, `grids.js`, `experiments.js`, `guides.js`, `logs.js`, `defense-templates.js`, `replays.js`, `vein.js`, `match-history.js`, `tooltips.js`, `studio.js`, `style.css` |
 | Legacy desktop GUI | `app/legacy_gui.py`, `app/project_editor.py`, `app/match_editor.py`, `app/control_help.py` |
 
 ## Critical Invariants & Safety Rules

@@ -2,7 +2,7 @@
 name: postmortem
 description: >-
   Run a read-only, two-agent forensic match post-mortem and adversarial debate on
-  a BAR Studio match ID (e.g., match-x31qc2h9) to diagnose why the focus AI failed
+  a BAR Studio match ID (e.g., match-abc12345) to diagnose why the focus AI failed
   to convert or win and why the opponents won. Use when asked to perform a deep
   single-match post-mortem or invoke `/postmortem <match-id>`.
 ---
@@ -13,8 +13,8 @@ Conduct an evidence-packed, two-agent post-mortem of a BAR Studio match and deli
 
 ## Arguments
 
-- **`<match-id>`** *(required)*: Studio match run ID (for example `match-x31qc2h9`), resolved under `data/studio-matches/matches/<match-id>` (or `data/matches/<match-id>`).
-- **`[focus]`** *(optional)*: Focus AI / team / turning-point window if specified by the user (defaults to the local project AI in the match, e.g., `Zathras`, or whichever side lost from a strong position).
+- **`<match-id>`** *(required)*: Studio match run ID (for example `match-abc12345`), resolved under `data/studio-matches/matches/<match-id>` (or `data/matches/<match-id>`).
+- **`[focus]`** *(optional)*: Focus AI / team / turning-point window if specified by the user (defaults to the local project AI in the match, or whichever side lost from a strong position).
 
 ## Strict Invariants
 
@@ -45,7 +45,7 @@ On the first turn after locating the match directory:
    - **Economy, Energy Waste & Nano Logs (`barai-gadgets.log`):**
      - Parse `[BARAI_WASTE]` (`mWaste`, `mMade`, `eWaste`, `eMade`, `eConv`), `[BARAI_NANO]` (`n`, `bp`, `units`, `eco`, `struct`, `repair`, `idle`, `ally`), and `ORDERS` per team and per minute to pinpoint metal-rate plateaus, energy excess/conversion ratios, and nano starvation/idleness.
    - **Engine Telemetry & Events (`infolog.txt`):**
-     - Filter out noisy `LoadSoundFile` / `WeaponDefs: Unknown tag` / `CreateYardMap` warnings and extract AI telemetry tags (e.g., `[ZATHRAS_BOOT]`, `[ZATHRAS_METRICS]`, `[ZATHRAS_CHAT]`), periodic `Team X stats`, Commander deaths/eliminations, and any AI script errors or resignations.
+     - Filter out noisy `LoadSoundFile` / `WeaponDefs: Unknown tag` / `CreateYardMap` warnings and extract AI telemetry tags (e.g., project-specific boot, metrics, or chat telemetry tags), periodic `Team X stats`, Commander deaths/eliminations, and any AI script errors or resignations.
    - **Direct `.sdfz` Demo Packet Decode (in-memory Python via `gzip`/`struct`/`zlib`):**
      - Locate `demos/*.sdfz`, decompress the demo stream, and decode:
        - Exact `UnitDefs` table from `NETMSG_LUAMSG` (`id=50` payload containing `"unitdefs:"` + zlib-compressed JSON array, 1-indexed).
@@ -53,7 +53,7 @@ On the first turn after locating the match directory:
        - `NETMSG_AISHARE` (`id=16`) for exact metal/energy/unit transfers between allied teams.
        - `NETMSG_AICOMMAND` (`id=14`, header `<HBBBhiiB` at offset 1, float params starting at offset 21) for exact per-team, per-phase unit & structure build counts, first-build tech milestones, factory queue starvation/floods, spatial `(x, z)` order centroids/hotspots, retreat snap-backs, and command mixes (`Move=10`, `Patrol=15`, `Fight=16`, `Attack=20`, `Repair=40`, `Reclaim=90`, `Guard=25`, `SelfD=65`).
    - **Code-Path Verification:**
-     - Cross-reference every observed behavioral failure (eco ceilings, converter/AFUS locks, lab/factory starvation, `CombatMatrix` skew, squad retreat/aggro bugs, sea/air/defense blindness) directly against exact files and line ranges in `projects/<AI>/` (`rust/src/` or `profiles/`).
+     - Cross-reference every observed behavioral failure (eco ceilings, converter/AFUS locks, lab/factory starvation, combat/target-selection skew, squad retreat/aggro bugs, sea/air/defense blindness) directly against exact files and line ranges in `projects/<AI>/` (`rust/src/` or `profiles/`).
 
 ---
 

@@ -51,6 +51,9 @@ _LOG_FILES = {"infolog.txt", "stdout.txt", "result.json"}
 _RUN_ID = re.compile(r"(?:match|smoke)-[a-zA-Z0-9_-]{1,64}")
 _NATIVE_VERSION = re.compile(r"^1-[0-9a-f]{16}$")
 _REPLAY_PATH = re.compile(r"demos/([^/\\:\x00-\x1f]+\.sdfz)", re.IGNORECASE)
+_HISTORY_WINNER_RE = re.compile(r"Winner:\s*side\s*([12])\b", re.IGNORECASE)
+_HISTORY_TIME_LIMIT_RE = re.compile(r"Time limit reached[^\r\n]*")
+_NOISY_OUTCOME_PREFIXES = ("Smoke test passed", "Smoke test skipped")
 _VALID_FACTIONS = settings.FACTIONS
 _FAILURE_MARKERS = (
     "Engine failed (exit",
@@ -1162,6 +1165,111 @@ class MatchService:
             })
         return map_name, game_name, players
 
+    @staticmethod
+    def _format_single_match_outcome(
+        outcome_code: str | None, state: str | None, summary: str | None,
+    ) -> tuple[str, int | None]:
+        text = summary or ""
+        if outcome_code == "side1":
+            return "Winner: side 1.", 1
+        if outcome_code == "side2":
+            return "Winner: side 2.", 2
+        if outcome_code == "draw":
+            return "Draw.", None
+        if outcome_code == "timeout":
+            if state == "failed":
+                return "Timeout", None
+            limit_match = _HISTORY_TIME_LIMIT_RE.search(text)
+            return (limit_match.group(0).strip() if limit_match else "Time limit reached."), None
+        if outcome_code == "cancelled":
+            return "Cancelled", None
+        if outcome_code == "failed":
+            if "Smoke test failed" in text:
+                return "Smoke test failed.", None
+            for raw_line in text.splitlines():
+                line = raw_line.strip()
+                if line and not line.startswith((*_NOISY_OUTCOME_PREFIXES, "Smoke logs:")):
+                    return line, None
+            return "Failed", None
+        winner_match = _HISTORY_WINNER_RE.search(text)
+        if winner_match:
+            side = int(winner_match.group(1))
+            return f"Winner: side {side}.", side
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if "Draw." in lines:
+            return "Draw.", None
+        limit_match = _HISTORY_TIME_LIMIT_RE.search(text)
+        if limit_match:
+            return limit_match.group(0).strip(), None
+        for line in lines:
+            if not line.startswith((*_NOISY_OUTCOME_PREFIXES, "Smoke logs:")):
+                return line, None
+        return "Completed.", None
+
+    @staticmethod
+    def _resolve_history_outcome(entry: dict, meta: dict | None = None) -> tuple[str | None, int | None]:
+        if entry.get("kind") == "series":
+            return entry.get("outcome"), None
+        meta = meta if isinstance(meta, dict) else {}
+        summary = str(entry.get("summary") or "")
+        meta_result = str(meta.get("result") or "")
+        raw_outcome = str(entry.get("outcome") or "").strip()
+        winner_side: int | None = None
+        is_draw = False
+
+        existing_winner = entry.get("winner_side")
+        if type(existing_winner) is int and existing_winner in (1, 2):
+            winner_side = existing_winner
+
+        winning = meta.get("winning_sides")
+        if winner_side is None and isinstance(winning, list) and all(type(s) is int and s in (0, 1) for s in winning):
+            if len(winning) == 1:
+                winner_side = winning[0] + 1
+            elif not winning or (len(winning) == 2 and winning[0] != winning[1]):
+                is_draw = True
+
+        if winner_side is None:
+            if raw_outcome == "side1":
+                winner_side = 1
+            elif raw_outcome == "side2":
+                winner_side = 2
+            else:
+                match = _HISTORY_WINNER_RE.search(raw_outcome)
+                if match:
+                    winner_side = int(match.group(1))
+
+        if winner_side is None:
+            for source in (summary, meta_result):
+                match = _HISTORY_WINNER_RE.search(source)
+                if match:
+                    winner_side = int(match.group(1))
+                    break
+
+        if not raw_outcome or raw_outcome.startswith(_NOISY_OUTCOME_PREFIXES):
+            summary_lines = [line.strip() for line in summary.splitlines() if line.strip()]
+            result_lines = [line.strip() for line in meta_result.splitlines() if line.strip()]
+            if winner_side in (1, 2):
+                return f"Winner: side {winner_side}.", winner_side
+            if is_draw or "Draw." in summary_lines or "Draw." in result_lines:
+                return "Draw.", None
+            if meta.get("finish_cause") == "simulated_limit":
+                limit_match = _HISTORY_TIME_LIMIT_RE.search(summary) or _HISTORY_TIME_LIMIT_RE.search(meta_result)
+                return (limit_match.group(0).strip() if limit_match else "Time limit reached."), None
+            limit_match = _HISTORY_TIME_LIMIT_RE.search(summary) or _HISTORY_TIME_LIMIT_RE.search(meta_result)
+            if limit_match:
+                return limit_match.group(0).strip(), None
+            if meta.get("finish_cause") == "wall_timeout" or "real-time deadline" in summary:
+                return "Timeout", None
+            if entry.get("state") == "cancelled" or "Stopped by user" in summary:
+                return "Cancelled", None
+            if meta.get("smoke_passed") is False or "Smoke test failed" in summary:
+                return "Smoke test failed.", None
+            if entry.get("state") == "failed":
+                return "Failed.", None
+            return (raw_outcome or "Completed."), None
+
+        return raw_outcome, winner_side
+
     def _legacy_entry_from_dir(self, directory: Path) -> dict | None:
         result_file = directory / "result.json"
         if installation._link(result_file) or not result_file.is_file():
@@ -1204,7 +1312,7 @@ class MatchService:
                 state = "failed"
             elif outcome in {"side1", "side2", "draw", "timeout"}:
                 state = "completed"
-        return {
+        entry = {
             "id": directory.name,
             "kind": "match",
             "timestamp": timestamp,
@@ -1227,6 +1335,10 @@ class MatchService:
             "provenance": payload.get("provenance"),
             "series": None,
         }
+        resolved_outcome, winner_side = self._resolve_history_outcome(entry, payload)
+        entry["outcome"] = resolved_outcome
+        entry["winner_side"] = winner_side
+        return entry
 
     def _hydrate_history_entries(
         self, entries: list[dict], matches_dir: Path, run_sizes: dict[str, int] | None = None,
@@ -1266,7 +1378,13 @@ class MatchService:
                         entry["simulated_seconds"] = self._simulated_seconds_from_metadata(meta)
                     entry["replays"] = self._available_replays(rid, meta)
                 else:
+                    meta = {}
                     entry.setdefault("replays", [])
+                if entry.get("kind") != "series":
+                    resolved_outcome, winner_side = self._resolve_history_outcome(entry, meta)
+                    entry["winner_side"] = winner_side
+                    if resolved_outcome is not None:
+                        entry["outcome"] = resolved_outcome
 
     def history(
         self, *, project: str | None = None, profile: str | None = None,
@@ -2589,11 +2707,11 @@ class MatchService:
                 else "completed"
             )
             summary = last.row.get("summary", "Cancelled before launch.")
-            outcome = (
-                last.outcome.capitalize() if state != "completed" and last.path is None
-                else "Timeout" if last.outcome == "timeout" and state == "failed"
-                else "Cancelled" if state == "cancelled" else summary.splitlines()[0] if summary else last.outcome
-            )
+            if state != "completed" and last.path is None:
+                outcome = last.outcome.capitalize()
+                winner_side = None
+            else:
+                outcome, winner_side = self._format_single_match_outcome(last.outcome, state, summary)
             maps = [last.row["map"]]
             warning = self._result_annotation_warning(last.path, {
                 **base, "map": maps[0], "players": last.row["players"], "outcome": outcome, "elapsed_seconds": duration,
@@ -2612,6 +2730,7 @@ class MatchService:
                 "series": series,
             }
             if series is None:
+                history_entry["winner_side"] = winner_side
                 history_entry["simulated_seconds"] = self._simulated_seconds_from_metadata(last_metadata)
                 history_entry["replays"] = self._available_replays(last_run_id, last_metadata)
                 if logs.get("smoke_run_id"):
