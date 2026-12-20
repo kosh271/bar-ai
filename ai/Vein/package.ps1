@@ -20,6 +20,8 @@ $sources = @(
     (Join-Path $PSScriptRoot 'package/factory-weights.json')
     (Join-Path $PSScriptRoot 'package/defense-weights.json')
     (Join-Path $PSScriptRoot 'package/air-weights.json')
+    (Join-Path $PSScriptRoot 'package/mission-weights.json')
+    (Join-Path $PSScriptRoot 'package/tech-weights.json')
 )
 New-Item -ItemType Directory -Force -Path $destination | Out-Null
 foreach ($source in $sources) {

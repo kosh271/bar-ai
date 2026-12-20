@@ -201,23 +201,20 @@ pub fn cluster_priority(
 #[derive(Debug)]
 pub struct Strategy {
     pub tech_slope: f32,
-    pub tech_frame: i32,
-    pub tech_metal_fraction: f32,
     pub expansion_range: f32,
     pub combat_target: usize,
     pub defense_target: usize,
 }
 
 impl Strategy {
-    /// Interpolate between nearby and distant opponents. More time before contact
-    /// permits earlier technology and a wider expansion radius.
+    /// Interpolate between nearby and distant opponents. More distance permits a
+    /// wider expansion radius and fewer standing defenders. When to tech up is
+    /// decided separately, by [`crate::tech_model`].
     pub fn from_distance(distance: f32) -> Self {
         let tech_slope = ((distance - 650.0) / (3_200.0 - 650.0)).clamp(0.0, 1.0);
         let military = 1.0 - tech_slope;
         Self {
             tech_slope,
-            tech_frame: (4.0 * 1_800.0 + military * 7.0 * 1_800.0) as i32,
-            tech_metal_fraction: 0.35 + military * 0.35,
             expansion_range: 1_350.0 + tech_slope * 2_000.0,
             combat_target: 2 + (military * 8.0).round() as usize,
             defense_target: (military * 3.0).round() as usize,
@@ -457,12 +454,10 @@ mod tests {
     }
 
     #[test]
-    fn close_hostiles_shift_investment_from_tech_and_expansion_to_military() {
+    fn close_hostiles_shift_investment_from_expansion_to_military() {
         let near = Strategy::from_distance(700.0);
         let far = Strategy::from_distance(3_100.0);
         assert!(near.tech_slope < far.tech_slope);
-        assert!(near.tech_frame > far.tech_frame);
-        assert!(near.tech_metal_fraction > far.tech_metal_fraction);
         assert!(near.expansion_range < far.expansion_range);
         assert!(near.combat_target > far.combat_target);
         assert!(near.defense_target > far.defense_target);

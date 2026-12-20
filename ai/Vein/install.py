@@ -14,7 +14,12 @@ ENGINE = "recoil_2026.09.03"
 AI = "Vein"
 VERSION = "0.1"
 BASE_FILES = ("AIInfo.lua", "AIOptions.lua", "SkirmishAI.dll", "factory-weights.json")
-FILES = (*BASE_FILES, "defense-weights.json", "air-weights.json")
+LEGACY_FILES = (*BASE_FILES, "defense-weights.json", "air-weights.json")
+MISSION_FILE = "mission-weights.json"
+TECH_FILE = "tech-weights.json"
+# Files added since LEGACY_FILES, oldest first. Each earlier set stays installable.
+ADDED_FILES = (MISSION_FILE, TECH_FILE)
+FILES = (*LEGACY_FILES, *ADDED_FILES)
 
 
 def install(engine: Path, package: Path, previous_package: Path | None = None) -> Path:
@@ -33,6 +38,8 @@ def install(engine: Path, package: Path, previous_package: Path | None = None) -
     source = installation._snapshot(package)
     if source is None or set(source) not in (
         {f"file:{name}" for name in BASE_FILES},
+        {f"file:{name}" for name in LEGACY_FILES},
+        {f"file:{name}" for name in (*LEGACY_FILES, MISSION_FILE)},
         {f"file:{name}" for name in FILES},
     ):
         raise installation.InstallationError(f"Invalid Vein package at {package}.")

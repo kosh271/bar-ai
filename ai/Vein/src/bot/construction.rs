@@ -235,24 +235,13 @@ impl Survey {
                 .any(|work| work.task.deposit() == Some(index))
     }
 
-    /// Collect rectangles that new orders must leave clear, including queued
-    /// footprints, future defense slots, and exits of completed factories.
-    pub(super) fn reserved_exits(&self) -> Vec<Rect> {
-        self.factory_exits
-            .values()
-            .map(|exit| exit.area)
-            .chain(
-                self.work
-                    .values()
-                    .chain(&self.commander_queue)
-                    .flat_map(|work| {
-                        [work.footprint, work.exit.map(|exit| exit.area)]
-                            .into_iter()
-                            .flatten()
-                    }),
-            )
-            .chain(self.defense_pending.iter().map(|build| build.footprint))
-            .collect()
+    /// Collect rectangles that new orders must leave clear: queued
+    /// footprints, future defense slots, factory doorways and shared lanes.
+    pub(super) fn reserved_ground(&self) -> Vec<Rect> {
+        let mut reserved = self.solid_reservations();
+        reserved.extend(self.doorways());
+        reserved.extend_from_slice(&self.corridors);
+        reserved
     }
 
     /// Try to finish a surviving foundation first. Otherwise choose a build
@@ -264,38 +253,18 @@ impl Survey {
         builder: Unit,
         def: DefId,
         task: Task,
-        reserved: &[Rect],
+        batch: &[Rect],
     ) -> Option<Planned> {
-        let reserved: Vec<_> = reserved
-            .iter()
-            .copied()
+        // `batch` holds footprints of a plan that has not been submitted yet.
+        let solid: Vec<_> = self
+            .solid_reservations()
+            .into_iter()
             .chain(self.initial_upgrade_space(ai))
+            .chain(batch.iter().copied())
             .collect();
+        let doorways = self.doorways();
+        let lanes = self.lanes.get(&def).and_then(Option::as_ref);
         let blockers = ai.blockers(self.base, placement::FACTORY_RANGE + 720.0);
-        if let Some(unit) = self.resumable(def, self.base, placement::FACTORY_RANGE) {
-            let site = ai.structure_site(unit);
-            let footprint = ai.footprint(def, site);
-            if let Some(exit) = placement::exit(
-                self.terrain.as_ref(),
-                ai.map_size(),
-                site,
-                footprint,
-                self.base,
-                &ai.factory_movers(def),
-                &blockers,
-            )
-            .filter(|exit| {
-                !reserved
-                    .iter()
-                    .any(|&area| area.overlaps(exit.area) || area.overlaps(footprint))
-            }) {
-                return Some(Planned {
-                    target: Some(unit.id),
-                    exit: Some(exit),
-                    ..Planned::new(task, def, site)
-                });
-            }
-        }
         let enemy = if world.sightings.is_empty() {
             &world.hostiles
         } else {
@@ -310,8 +279,50 @@ impl Survey {
             builder: builder.point,
             enemy,
             blockers: &blockers,
-            reserved: &reserved,
+            solid: &solid,
+            doorways: &doorways,
+            corridors: &self.corridors,
+            lanes,
         };
+        let plan = self.factory_in(ai, world, search, def, task);
+        if plan.is_some() || search.lanes.is_none() {
+            return plan;
+        }
+        // A factory with only its doorway clear is better than no factory,
+        // which is what a base with no open lane would otherwise get.
+        let unprotected = FactorySearch {
+            lanes: None,
+            ..search
+        };
+        let plan = self.factory_in(ai, world, unprotected, def, task);
+        if plan.is_some() {
+            ai.log(&format!("no lane out of base for {}", ai.name(def)));
+        }
+        plan
+    }
+
+    /// Resume an abandoned foundation of this type, or find a fresh site.
+    fn factory_in(
+        &self,
+        ai: &Native,
+        world: &World,
+        search: FactorySearch<'_>,
+        def: DefId,
+        task: Task,
+    ) -> Option<Planned> {
+        if let Some(unit) = self.resumable(def, self.base, placement::FACTORY_RANGE) {
+            let site = ai.structure_site(unit);
+            let footprint = ai.footprint(def, site);
+            let movers = ai.factory_movers(def);
+            let exit = placement::admit(&search, ai.map_size(), def, site, footprint, &movers);
+            if let Some(exit) = exit {
+                return Some(Planned {
+                    target: Some(unit.id),
+                    exit: Some(exit),
+                    ..Planned::new(task, def, site)
+                });
+            }
+        }
         let (site, exit) = placement::factory_site(ai, def, search, |site| {
             !self.site_on_cooldown(def, site.point)
                 && (self.opening != Opening::Done || world.safe(site.point, 160.0))
@@ -573,11 +584,10 @@ impl Survey {
         decision_id: Option<u64>,
         tracer: &mut Tracer,
     ) -> bool {
-        let reserved = self.reserved_exits();
         let order = if matches!(task, Task::Tech | Task::Factory) {
-            self.plan_factory(ai, world, builder, def, task, &reserved)
+            self.plan_factory(ai, world, builder, def, task, &[])
         } else {
-            self.plan_near(ai, def, task, builder.point, &reserved)
+            self.plan_near(ai, def, task, builder.point, &self.reserved_ground())
         };
         self.issue_one(ai, builder, order, frame, decision_id, tracer)
     }

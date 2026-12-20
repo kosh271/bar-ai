@@ -82,7 +82,9 @@ impl Survey {
                         "no safe reclaimable feature".into()
                     },
                 });
-                if self.assist_project(ai, world, commander) {
+                if self.assist_tech(ai, world, commander)
+                    || self.assist_project(ai, world, commander)
+                {
                     cascade.push(BranchStep {
                         name: "assist_project",
                         status: "accepted",
@@ -153,9 +155,9 @@ impl Survey {
     }
 
     /// The first accepted order wins. Recover production and stalled power
-    /// first. A raid or pending layout moves defense ahead of upgrades.
-    /// In a lull, invest in factory support, technology, then defense and
-    /// conversion. Expansion or additional power gets the remaining time.
+    /// first, then defend against a raid or finish a pending layout, then tech.
+    /// In a lull, invest in factory support, then defense and conversion.
+    /// Expansion or additional power gets the remaining time.
     #[allow(clippy::too_many_arguments)]
     fn assign_constructor(
         &mut self,
@@ -312,6 +314,56 @@ impl Survey {
                 status: "rejected",
                 reason: defense_reject_reason(self, frame, defense_trace.as_ref()),
             });
+        }
+
+        if self.assist_tech(ai, world, builder) {
+            cascade.push(BranchStep {
+                name: "assist_tech",
+                status: "accepted",
+                reason: "hurrying the T2 plant or an advanced constructor".into(),
+            });
+            finish(
+                tracer,
+                "tech",
+                "accepted",
+                format!("builder {}: assist_tech", builder.id),
+                cascade,
+                defense_trace,
+            );
+            return;
+        }
+        if self.start_primary_t2(ai, world, builder, frame, decision_id, tracer) {
+            cascade.push(BranchStep {
+                name: "start_primary_t2",
+                status: "accepted",
+                reason: "started T2 factory".into(),
+            });
+            finish(
+                tracer,
+                "tech",
+                "accepted",
+                format!("builder {}: start_primary_t2", builder.id),
+                cascade,
+                defense_trace,
+            );
+            return;
+        }
+        cascade.push(BranchStep {
+            name: "start_primary_t2",
+            status: "rejected",
+            reason: if self.tech_approved {
+                "T2 exists, unaffordable, or no site".into()
+            } else {
+                format!("tech score {:.2} < 0", self.tech_score)
+            },
+        });
+
+        if prioritize_defense {
+            cascade.push(BranchStep {
+                name: "add_tower",
+                status: "skipped",
+                reason: "home under pressure".into(),
+            });
         } else if self.add_tower(ai, world, builder, frame, decision_id, tracer) {
             cascade.push(BranchStep {
                 name: "add_tower",
@@ -381,32 +433,6 @@ impl Survey {
             name: "assist_project",
             status: "rejected",
             reason: "metal < 270, low_power, or no nearby project".into(),
-        });
-
-        if self.start_primary_t2(ai, world, strategy, builder, frame, decision_id, tracer) {
-            cascade.push(BranchStep {
-                name: "start_primary_t2",
-                status: "accepted",
-                reason: "started T2 factory".into(),
-            });
-            finish(
-                tracer,
-                "tech",
-                "accepted",
-                format!("builder {}: start_primary_t2", builder.id),
-                cascade,
-                defense_trace,
-            );
-            return;
-        }
-        cascade.push(BranchStep {
-            name: "start_primary_t2",
-            status: "rejected",
-            reason: if frame < strategy.tech_frame {
-                format!("frame {frame} < tech_frame {}", strategy.tech_frame)
-            } else {
-                "T2 exists, unaffordable, or no site".into()
-            },
         });
 
         if !prioritize_defense {
@@ -582,7 +608,7 @@ impl Survey {
                 return (false, None);
             }
             self.next_defense = frame + 180;
-            let mut reserved = self.reserved_exits();
+            let mut reserved = self.reserved_ground();
             reserved.extend(self.initial_upgrade_space(ai));
             let area = PlanningArea {
                 navigation: self.builder_routes.at(
@@ -602,6 +628,7 @@ impl Survey {
                 kind: self.kit.kind,
                 clusters: &self.clusters,
                 passages: &self.passages,
+                strongpoints: &self.strongpoints,
                 deposits: &self.spots,
                 reserved: &reserved,
                 blocked: &self.retry_sites,
@@ -707,7 +734,7 @@ impl Survey {
             return false;
         }
         let from = power_center(self.base, builder.point, &world.sightings);
-        let plan = self.plan_near(ai, def, Task::Energy, from, &self.reserved_exits());
+        let plan = self.plan_near(ai, def, Task::Energy, from, &self.reserved_ground());
         self.issue_one(ai, builder, plan, frame, decision_id, tracer)
     }
 
@@ -815,7 +842,7 @@ impl Survey {
             found += usize::from(reachable);
             reachable
         });
-        let mut reserved = self.reserved_exits();
+        let mut reserved = self.reserved_ground();
         for &(cluster, index, _) in targets.iter().take(6) {
             let Some(order) = self.plan_mex(ai, index, Task::Expansion(index), &reserved) else {
                 self.retry_spot.insert(index, frame + 900);

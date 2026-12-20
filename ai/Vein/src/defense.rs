@@ -7,6 +7,7 @@ use crate::defense_model::{
 };
 use crate::economy::Economy;
 use crate::factory::FactoryKind;
+use crate::high_ground::{self, Firing, Siting, Strongpoint};
 use crate::native::{DefId, Native, Site, Unit};
 use crate::navigation::Navigation;
 use crate::placement::Rect;
@@ -16,7 +17,10 @@ use crate::trace::{PerceptronCandidate, PerceptronEval, SiteSnapshot};
 use serde_json::{Value, json};
 
 const PLAN_RANGE: f32 = 1_200.0;
-const SITE_CLEARANCE: f32 = 64.0;
+/// Template span given to a fortified hilltop or passage.
+const STRONGPOINT_SPAN: f32 = 120.0;
+/// Best-scoring spots offered to the engine per tower before giving up.
+const SITE_ATTEMPTS: usize = 8;
 
 #[derive(Clone, Copy)]
 struct Resources {
@@ -90,6 +94,7 @@ pub struct PlanningArea<'a> {
     pub kind: FactoryKind,
     pub clusters: &'a [Cluster],
     pub passages: &'a [Chokepoint],
+    pub strongpoints: &'a [Strongpoint],
     pub deposits: &'a [Deposit],
     pub reserved: &'a [Rect],
     pub blocked: &'a [(DefId, Point, i32)],
@@ -209,6 +214,24 @@ fn candidates(
     }
     if !home_covered && area.home.distance(builder.point) < PLAN_RANGE {
         sites.push((area.home, 120.0, 0.48));
+    }
+    // Field sites stay anchored on their fields. A hilltop or passage is a
+    // separate candidate, offered only while it screens one of them.
+    if area.kind != FactoryKind::Water {
+        let held: Vec<_> = sites
+            .iter()
+            .map(|&(point, _, value)| (point, value))
+            .collect();
+        for &strongpoint in area.strongpoints {
+            let point = strongpoint.point;
+            if point.distance(builder.point) >= PLAN_RANGE {
+                continue;
+            }
+            let value = high_ground::guard_value(strongpoint, held.iter().copied(), area.hostiles);
+            if let Some(value) = value {
+                sites.push((point, STRONGPOINT_SPAN, value));
+            }
+        }
     }
     sites
 }
@@ -735,7 +758,7 @@ impl Placement<'_> {
             let fits = copy
                 .iter()
                 .filter(|slot| slot.required)
-                .all(|slot| self.add(slot.role, slot.point, &mut fit));
+                .all(|slot| self.add(slot.role, slot.point, site.toward, &mut fit));
             if !fits {
                 if layouts == 0 {
                     return None;
@@ -750,7 +773,7 @@ impl Placement<'_> {
         }
         for copy in requested.chunk_by(|a, b| a.copy == b.copy).take(1) {
             for slot in copy.iter().filter(|slot| !slot.required) {
-                self.add(slot.role, slot.point, &mut fit);
+                self.add(slot.role, slot.point, site.toward, &mut fit);
             }
         }
         (!fit.orders.is_empty()).then_some(DefensePlan {
@@ -763,7 +786,20 @@ impl Placement<'_> {
         })
     }
 
-    fn add(&self, role: Role, origin: Point, fit: &mut LayoutFit) -> bool {
+    /// How a tower in this role fires, if terrain should steer where it goes.
+    fn firing(&self, role: Role, def: DefId) -> Option<Firing> {
+        let surface = matches!(role, Role::Light | Role::Heavy | Role::Artillery);
+        (surface && self.area.kind != FactoryKind::Water)
+            .then(|| {
+                self.ai
+                    .combat_profile_against(def, self.area.surface_target)
+            })
+            .and_then(high_ground::firing)
+    }
+
+    /// Build one slot on the best nearby ground that fits. `toward` is where
+    /// the enemy is expected from.
+    fn add(&self, role: Role, origin: Point, toward: Point, fit: &mut LayoutFit) -> bool {
         let Some((def, cost)) = role_def(self.catalog, role) else {
             return false;
         };
@@ -805,21 +841,29 @@ impl Placement<'_> {
                     .any(|spot| footprint.overlaps(Rect::around(spot.point, 36.0, 36.0)))
         };
         let map = self.ai.map_size();
-        let site = [
-            (0.0, 0.0),
-            (44.0, 0.0),
-            (0.0, 44.0),
-            (-44.0, 0.0),
-            (0.0, -44.0),
-        ]
-        .into_iter()
-        .map(|(x, z)| Point {
-            x: origin.x + x,
-            z: origin.z + z,
-        })
-        .filter(|&point| point.on_map(map))
-        .filter_map(|point| self.ai.site(def, point, 44.0, 0))
-        .find(|&site| site.point.distance(origin) <= SITE_CLEARANCE && fits(site));
+        let siting = Siting {
+            origin,
+            threat: toward,
+            firing: self.firing(role, def),
+        };
+        let mut options: Vec<_> = high_ground::offsets(origin)
+            .filter(|point| point.on_map(map))
+            .map(|point| {
+                let score = high_ground::site_score(self.area.terrain, siting, point);
+                (score.total, point)
+            })
+            .collect();
+        options.sort_by(|a, b| b.0.total_cmp(&a.0));
+        // Ask the engine about the best spots first and stop at one that fits.
+        let site = options
+            .into_iter()
+            .take(SITE_ATTEMPTS)
+            .filter_map(|(_, point)| {
+                self.ai
+                    .site(def, point, 44.0, 0)
+                    .filter(|site| site.point.distance(point) <= high_ground::SNAP_TOLERANCE)
+            })
+            .find(|&site| site.point.distance(origin) <= high_ground::SITING_RADIUS && fits(site));
         let Some(site) = site else { return false };
         fit.remaining = balance;
         fit.headroom -= cost.equivalent();

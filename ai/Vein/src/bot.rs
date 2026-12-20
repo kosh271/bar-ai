@@ -5,21 +5,29 @@
 mod construction;
 mod development;
 mod industry;
+mod lanes;
 mod opening;
 mod recovery;
 mod support;
+mod tech;
 
 use crate::air_model::{self, AIR_FEATURE_NAMES, AirInputs, AirModel};
 use crate::assault::{Assault, AssaultMap, MICRO_INTERVAL};
 use crate::defense::{DefenseBuild, PlanningArea};
 use crate::defense_model::{self, DefenseModels};
 use crate::economy::Economy;
+use crate::egress::{BaseRing, FactoryLanes};
 use crate::factory::{self, FACTORY_FEATURE_NAMES, FactoryKind, FactoryModel};
+use crate::high_ground::{self, Strongpoint};
+use crate::hysteresis::{Held, Hold};
+use crate::mission_model::{self, MissionModel};
 use crate::native::{DefId, Native, Site, Unit, UnitId};
 use crate::navigation::RegionCache;
 use crate::placement::{self, Exit, FactorySearch, Rect};
+use crate::pressure::MilitaryPressure;
 use crate::production::Line;
 use crate::strategy::{self, Cluster, Deposit, EnemyStartBox, ExtractorCost, Point, Strategy};
+use crate::tech_model::{self, TechModel};
 use crate::technology::Technology;
 use crate::terrain::Terrain;
 use crate::trace::{
@@ -36,6 +44,12 @@ const BUILD_STALL_FRAMES: i32 = 3_600;
 const SITE_RETRY_FRAMES: i32 = 2_700;
 const SITE_TOLERANCE: f32 = 32.0;
 const BUILD_POSITION_TOLERANCE: f32 = 8.0;
+/// A closer enemy changes the distance policy at once. Relaxing it takes 45
+/// seconds with no closer reading, then one at least 150 units farther out.
+const POLICY_HOLD: Hold = Hold {
+    min_frames: 1_350,
+    margin: 150.0,
+};
 
 /// Unit definition IDs discovered from the commander's legal build tree.
 struct Kit {
@@ -326,6 +340,20 @@ impl World {
     }
 }
 
+/// React to an approaching enemy immediately and to a receding one slowly, so
+/// a scout passing by doesn't swing force targets and tech timing back and
+/// forth. Every closer reading restarts the quiet period.
+fn plan_for_distance(held: &mut Held<f32>, measured: f32, frame: i32) {
+    let current = held.get();
+    held.offer(
+        POLICY_HOLD,
+        frame,
+        measured,
+        Some(f64::from(measured - current)),
+        measured < current,
+    );
+}
+
 /// State for one native AI instance. Survey is initialized lazily when the
 /// player's commander first exists in a team snapshot.
 pub struct Bot {
@@ -342,6 +370,8 @@ pub struct Bot {
 struct DevelopmentModels {
     defense: DefenseModels,
     air: AirModel,
+    mission: MissionModel,
+    tech: TechModel,
 }
 
 /// Both model loaders return a validated policy or fall back independently.
@@ -408,6 +438,18 @@ impl Bot {
                 AirModel::parse,
                 AirModel::embedded,
             ),
+            mission: load_model(
+                &ai,
+                mission_model::WEIGHTS_FILE,
+                MissionModel::parse,
+                MissionModel::embedded,
+            ),
+            tech: load_model(
+                &ai,
+                tech_model::WEIGHTS_FILE,
+                TechModel::parse,
+                TechModel::embedded,
+            ),
         };
         ai.log("Native profile loaded: survey");
         if let Some(port) = tracer.live_port() {
@@ -440,6 +482,7 @@ impl Bot {
                 if survey.assault.has_squads() {
                     survey.assault_update(
                         &self.ai,
+                        &self.models.mission,
                         frame,
                         None,
                         &self.ai.visible_enemies(),
@@ -585,6 +628,7 @@ struct Survey {
     spots: Vec<Deposit>,
     clusters: Vec<Cluster>,
     passages: Vec<crate::chokepoint::Chokepoint>,
+    strongpoints: Vec<Strongpoint>,
     opening_cluster: Option<usize>,
     opening: Opening,
     blocked_in_opening: BTreeSet<usize>,
@@ -600,6 +644,16 @@ struct Survey {
     work: BTreeMap<UnitId, Work>,
     commander_queue: VecDeque<Work>,
     factory_exits: BTreeMap<UnitId, Exit>,
+    /// Ways out of the base per factory type. `None` if the type builds nothing
+    /// that needs one, or no terrain leads out of the base.
+    lanes: BTreeMap<DefId, Option<FactoryLanes>>,
+    ring: BaseRing,
+    /// Ground the current lanes need kept clear.
+    corridors: Vec<Rect>,
+    /// How hard the enemy is pressing, and the tech decision that follows.
+    pressure: MilitaryPressure,
+    tech_approved: bool,
+    tech_score: f64,
     terrain: Option<Terrain>,
     assault: Assault,
     preloaded_factory: Option<UnitId>,
@@ -607,6 +661,8 @@ struct Survey {
     last_air_threat: Option<(DefId, i32)>,
     first_constructor_finished: bool,
     assisting_construction: Option<UnitId>,
+    /// The enemy distance that economic strategy currently plans around.
+    hostile_distance: Held<f32>,
     last_policy: Option<(usize, usize)>,
     last_defense_sites: Vec<SiteSnapshot>,
     last_air_eval: Option<serde_json::Value>,
@@ -662,6 +718,18 @@ impl Survey {
             &spots,
             &clusters,
         );
+        let strongpoints = terrain.as_ref().map_or_else(Vec::new, |terrain| {
+            high_ground::strongpoints(&high_ground::hilltops(terrain), &passages)
+        });
+        log_msg(
+            ai,
+            tracer,
+            frame,
+            &format!(
+                "found {} hilltops and passages to fortify",
+                strongpoints.len()
+            ),
+        );
         let kit = Kit::discover(ai, commander, prefix, preferences)?;
         let technology = Technology::discover(
             ai,
@@ -701,6 +769,7 @@ impl Survey {
         );
         let starts =
             strategy::enemy_start_boxes(&script, |ally| opposing.contains(&ally), ai.map_size());
+        let ring = BaseRing::new(commander.point, &expected);
         let assault = Assault::new(
             starts.clone(),
             expected.clone(),
@@ -787,6 +856,8 @@ impl Survey {
                         "factory": perceptron.to_weights(),
                         "defense": models.defense.to_json(),
                         "air": models.air.to_json(),
+                        "mission": models.mission.to_json(),
+                        "tech": models.tech.to_json(),
                     },
                 }),
             );
@@ -846,6 +917,7 @@ impl Survey {
                     "deposits": deposits_json,
                     "clusters": clusters_json,
                     "passages": passages_json,
+                    "strongpoints": strongpoints,
                     "access": {
                         "vehicle": vehicle_access,
                         "bot": bot_access,
@@ -959,6 +1031,7 @@ impl Survey {
             spots,
             clusters,
             passages,
+            strongpoints,
             opening_cluster,
             opening,
             blocked_in_opening: BTreeSet::new(),
@@ -972,6 +1045,12 @@ impl Survey {
             work: BTreeMap::new(),
             commander_queue: VecDeque::new(),
             factory_exits: BTreeMap::new(),
+            lanes: BTreeMap::new(),
+            ring,
+            corridors: Vec::new(),
+            pressure: MilitaryPressure::default(),
+            tech_approved: false,
+            tech_score: 0.0,
             terrain,
             assault,
             preloaded_factory: None,
@@ -979,6 +1058,7 @@ impl Survey {
             last_air_threat: None,
             first_constructor_finished: false,
             assisting_construction: None,
+            hostile_distance: Held::new(f32::INFINITY, frame),
             last_policy: None,
             last_defense_sites: Vec::new(),
             last_air_eval: None,
@@ -990,6 +1070,7 @@ impl Survey {
     fn assault_update(
         &mut self,
         ai: &Native,
+        model: &MissionModel,
         frame: i32,
         team: Option<&[Unit]>,
         visible: &[Unit],
@@ -999,10 +1080,12 @@ impl Survey {
             ai,
             AssaultMap {
                 home: self.base,
+                mission_model: model,
                 extractor: self.kit.mex,
                 terrain: self.terrain.as_ref(),
                 clusters: &self.clusters,
                 deposits: &self.spots,
+                strongpoints: &self.strongpoints,
             },
             team,
             visible,
@@ -1013,12 +1096,19 @@ impl Survey {
 
     /// Collect one consistent view for all economic decisions. Radar gives
     /// approximate positions. Only sighted units contribute types and ranges.
-    fn observe(&mut self, ai: &Native, frame: i32, team: Vec<Unit>, tracer: &mut Tracer) -> World {
+    fn observe(
+        &mut self,
+        ai: &Native,
+        model: &MissionModel,
+        frame: i32,
+        team: Vec<Unit>,
+        tracer: &mut Tracer,
+    ) -> World {
         let sightings = ai.enemies();
         let mut hostiles = self.expected.clone();
         hostiles.extend_from_slice(&sightings);
         let visible = ai.visible_enemies();
-        self.assault_update(ai, frame, Some(&team), &visible, tracer);
+        self.assault_update(ai, model, frame, Some(&team), &visible, tracer);
         // Retain the last aircraft model for 90 seconds so air defense
         // can respond between passes. This stores no position or target ID.
         if let Some(unit) = visible.iter().find(|u| ai.flies(u.def)) {
@@ -1046,7 +1136,9 @@ impl Survey {
     /// Recompute the distance policy each second but only log changes that
     /// cross an integer production or defense target.
     fn policy(&mut self, ai: &Native, world: &World, frame: i32, tracer: &mut Tracer) -> Strategy {
-        let distance = strategy::hostile_distance(self.base, &world.hostiles);
+        let measured = strategy::hostile_distance(self.base, &world.hostiles);
+        plan_for_distance(&mut self.hostile_distance, measured, frame);
+        let distance = self.hostile_distance.get();
         let strategy = Strategy::from_distance(distance);
         let policy = (strategy.combat_target, strategy.defense_target);
         if self.last_policy != Some(policy) {
@@ -1055,8 +1147,8 @@ impl Survey {
                 tracer,
                 frame,
                 &format!(
-                    "policy frame={frame} hostile_distance={distance:.0} tech_slope={:.2} tech_frame={} combat_target={} defense_target={}",
-                    strategy.tech_slope, strategy.tech_frame, policy.0, policy.1,
+                    "policy frame={frame} hostile_distance={distance:.0} measured={measured:.0} tech_slope={:.2} combat_target={} defense_target={}",
+                    strategy.tech_slope, policy.0, policy.1,
                 ),
             );
             self.last_policy = Some(policy);
@@ -1123,9 +1215,11 @@ impl Survey {
         team: Vec<Unit>,
         tracer: &mut Tracer,
     ) {
-        let world = self.observe(ai, frame, team, tracer);
+        let world = self.observe(ai, &models.mission, frame, team, tracer);
         let strategy = self.policy(ai, &world, frame, tracer);
         self.reconcile(ai, &world, frame, tracer);
+        self.refresh_lanes(ai, &world);
+        self.review_tech(ai, &world, &models.tech, frame, tracer);
         if self.handle_opening(ai, &world, &strategy, frame, tracer) {
             self.emit_snapshot(ai, &world, &strategy, frame, tracer);
             return;
@@ -1328,9 +1422,11 @@ impl Survey {
                 },
                 "strategy": {
                     "opening": format!("{:?}", self.opening),
-                    "hostile_distance": strategy::hostile_distance(self.base, &world.hostiles),
+                    "hostile_distance": self.hostile_distance.get(),
                     "tech_slope": strategy.tech_slope,
-                    "tech_frame": strategy.tech_frame,
+                    "military_pressure": self.pressure.level(),
+                    "tech_score": self.tech_score,
+                    "tech_approved": self.tech_approved,
                     "combat_target": strategy.combat_target,
                     "defense_target": strategy.defense_target,
                     "expansion_range": strategy.expansion_range,
@@ -1343,6 +1439,11 @@ impl Survey {
                 "defense_pending": defense_pending_json,
                 "defense_sites": self.last_defense_sites,
                 "factory_exits": exits_json,
+                "corridors": self
+                    .corridors
+                    .iter()
+                    .map(|r| [r.min.x, r.min.z, r.max.x, r.max.z])
+                    .collect::<Vec<_>>(),
                 "cooldowns": {
                     "retry_sites": retry_sites_json,
                     "retry_spots": retry_spots_json,
@@ -1351,6 +1452,7 @@ impl Survey {
                 "threats": self.assault.snapshot_threats(ai),
                 "sightings": sightings_json,
                 "enemy_economy": self.assault.snapshot_economy(ai),
+                "forecast": self.assault.snapshot_forecast(),
                 "squads": self.assault.snapshot_squads(ai, tracer),
             }),
         );
@@ -1369,6 +1471,21 @@ impl Survey {
 mod tests {
     use super::opening::optimize_route;
     use super::*;
+
+    #[test]
+    fn a_closer_enemy_applies_at_once_and_a_farther_one_waits() {
+        let mut held = Held::new(f32::INFINITY, 0);
+        plan_for_distance(&mut held, 2_000.0, 30);
+        assert_eq!(held.get(), 2_000.0);
+        plan_for_distance(&mut held, 1_200.0, 60);
+        assert_eq!(held.get(), 1_200.0);
+        plan_for_distance(&mut held, 3_000.0, 1_409);
+        assert_eq!(held.get(), 1_200.0);
+        plan_for_distance(&mut held, 1_300.0, 1_500);
+        assert_eq!(held.get(), 1_200.0);
+        plan_for_distance(&mut held, 3_000.0, 1_500);
+        assert_eq!(held.get(), 3_000.0);
+    }
 
     fn unit(id: UnitId, def: DefId, x: f32, ready: bool) -> Unit {
         Unit {

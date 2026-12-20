@@ -213,42 +213,6 @@ impl Survey {
         }
     }
 
-    /// Reserve a single advanced plant when distance, time and funding allow.
-    /// The storage cap keeps the threshold reachable on small economies.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn start_primary_t2(
-        &mut self,
-        ai: &Native,
-        world: &World,
-        strategy: &Strategy,
-        builder: Unit,
-        frame: i32,
-        decision_id: Option<u64>,
-        tracer: &mut Tracer,
-    ) -> bool {
-        let def = self.kit.tech.filter(|&id| {
-            frame >= strategy.tech_frame
-                && world.count(id) == 0
-                && !self.work.values().any(|w| w.task == Task::Tech)
-                && world.economy.metal
-                    >= (strategy.tech_metal_fraction * ai.cost(id, ai.metal))
-                        .min(0.85 * ai.capacity(ai.metal))
-                && world.economy.energy_income >= 85.0
-        });
-        def.is_some_and(|def| {
-            self.build_near(
-                ai,
-                world,
-                builder,
-                def,
-                Task::Tech,
-                frame,
-                decision_id,
-                tracer,
-            )
-        })
-    }
-
     /// Submit one unshifted factory order. The (factory, definition) key
     /// bridges the delay before Recoil exposes it in the production queue.
     fn request_production(
@@ -342,7 +306,7 @@ impl Survey {
         });
         let Some(primary) = primary else { return };
         let advanced = self.technology.advanced_constructor;
-        if let Some(def) = advanced.filter(|&id| world.count(id) == 0) {
+        if let Some(def) = advanced.filter(|&id| self.wants_advanced_builder(world, id)) {
             self.request_production(ai, primary, def, frame, "advanced_constructor", tracer);
         }
         if !primary.ready {
@@ -394,31 +358,90 @@ impl Survey {
         if let Some(score) = air_score {
             self.start_air(ai, world, air, &input, score, frame, tracer);
         }
-        if let Some(builder) = advanced
-            .and_then(|def| world.ready(def))
-            .filter(|&unit| self.available(ai, unit))
-        {
-            if missing.is_empty() {
-                self.develop_advanced(ai, world, builder, tolerance, frame, tracer);
-            } else {
-                for index in missing {
-                    if self.upgrade_extractor(ai, world, builder, index, tolerance, frame, tracer) {
-                        break;
-                    }
-                }
+        let builders: Vec<_> = world
+            .team
+            .iter()
+            .copied()
+            .filter(|unit| Some(unit.def) == advanced && unit.ready)
+            .collect();
+        for builder in builders {
+            if self.available(ai, builder)
+                && !self.upgrade_next(ai, world, builder, &missing, tolerance, frame, tracer)
+                && missing.is_empty()
+            {
+                self.build_fusion(ai, world, builder, frame, tracer);
             }
         }
     }
 
-    /// Once the initial field is complete, convert spare metal into one
-    /// fusion plant and safer nearby upgrades. Check at six-second intervals
-    /// because each T2 project takes much longer than a normal update.
-    fn develop_advanced(
+    /// One advanced constructor as soon as the plant exists, then a second if
+    /// there are enough basic extractors to share out.
+    fn wants_advanced_builder(&self, world: &World, def: DefId) -> bool {
+        match world.count(def) {
+            0 => true,
+            1 => world.ready(def).is_some() && world.count(self.kit.mex) >= 3,
+            _ => false,
+        }
+    }
+
+    /// Send a builder to the next extractor to upgrade: the opening field
+    /// first, then our other safe basic extractors near home, richest and
+    /// nearest first. A free field is left to the cheaper T1 workers, and an
+    /// ally's extractor is never replaced.
+    #[allow(clippy::too_many_arguments)]
+    fn upgrade_next(
         &mut self,
         ai: &Native,
         world: &World,
         builder: Unit,
+        opening: &[usize],
         tolerance: f32,
+        frame: i32,
+        tracer: &mut Tracer,
+    ) -> bool {
+        // The opening field is worth upgrading even when energy is short. Other
+        // extractors wait, since an upgraded one draws more.
+        let spare_power = !world.economy.low_power();
+        let mut others: Vec<_> = world
+            .team
+            .iter()
+            .filter(|unit| unit.ready && unit.def == self.kit.mex)
+            .filter(|unit| unit.point.distance(self.base) <= 2_400.0)
+            .filter(|unit| world.safe(unit.point, 480.0))
+            .filter_map(|unit| {
+                let index = crate::strategy::nearest_deposit(&self.spots, unit.point, tolerance)?;
+                let walk = 1.0 + builder.point.distance(unit.point) / 600.0;
+                Some((index, self.spots[index].income / walk))
+            })
+            .collect();
+        others.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let targets = opening.iter().copied().chain(
+            others
+                .into_iter()
+                .filter(|_| spare_power)
+                .map(|(index, _)| index),
+        );
+        for index in targets {
+            let claimed = self
+                .work
+                .values()
+                .any(|work| work.task == Task::UpgradeMex(index));
+            if !claimed
+                && self.upgrade_extractor(ai, world, builder, index, tolerance, frame, tracer)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// With extractors in hand, turn spare metal into one fusion plant. Check
+    /// at six-second intervals because the project takes a long time.
+    fn build_fusion(
+        &mut self,
+        ai: &Native,
+        world: &World,
+        builder: Unit,
         frame: i32,
         tracer: &mut Tracer,
     ) {
@@ -433,7 +456,7 @@ impl Survey {
                 && economy.energy_income < 540.0
                 && economy.metal >= 0.35 * ai.cost(def, ai.metal)
         }) {
-            if self.build_near(
+            self.build_near(
                 ai,
                 world,
                 builder,
@@ -442,37 +465,7 @@ impl Survey {
                 frame,
                 None,
                 tracer,
-            ) {
-                return;
-            }
-        }
-        if economy.metal < 350.0 || economy.energy_income < 145.0 {
-            return;
-        }
-        // Start from owned basic extractors. A free field belongs to the
-        // cheaper T1 workers, and an ally's extractor must never be replaced.
-        let mut candidates = Vec::new();
-        for unit in world
-            .team
-            .iter()
-            .filter(|u| u.ready && u.def == self.kit.mex)
-        {
-            if unit.point.distance(self.base) > 2_400.0 || !world.safe(unit.point, 480.0) {
-                continue;
-            }
-            if let Some(index) =
-                crate::strategy::nearest_deposit(&self.spots, unit.point, tolerance)
-            {
-                let score =
-                    self.spots[index].income / (1.0 + builder.point.distance(unit.point) / 600.0);
-                candidates.push((index, score));
-            }
-        }
-        candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
-        for (index, _) in candidates.into_iter().take(6) {
-            if self.upgrade_extractor(ai, world, builder, index, tolerance, frame, tracer) {
-                break;
-            }
+            );
         }
     }
 
@@ -538,7 +531,10 @@ impl Survey {
                     .cmp(&a.def.eq(&def))
                     .then_with(|| a.point.distance(point).total_cmp(&b.point.distance(point)))
             });
-        let reserved = self.reserved_exits();
+        // Lanes are left out: an upgrade replaces a building already there, and
+        // the next refresh routes around the larger footprint.
+        let mut reserved = self.solid_reservations();
+        reserved.extend(self.doorways());
         let placement = if let Some(unit) = self.resumable(def, point, tolerance) {
             Some(Planned {
                 target: Some(unit.id),
@@ -680,14 +676,7 @@ impl Survey {
         .flatten()
         .find(|&unit| self.available(ai, unit) && ai.build_options(unit.def).contains(&def));
         if let Some(builder) = builder {
-            let plan = self.plan_factory(
-                ai,
-                world,
-                builder,
-                def,
-                Task::AirFactory,
-                &self.reserved_exits(),
-            );
+            let plan = self.plan_factory(ai, world, builder, def, Task::AirFactory, &[]);
             let decision_id = tracer.enabled().then(|| tracer.next_decision_id());
             if self.issue_one(ai, builder, plan, frame, decision_id, tracer) {
                 log_msg(

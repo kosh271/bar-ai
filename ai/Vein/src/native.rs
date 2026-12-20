@@ -1,9 +1,10 @@
 //! Engine queries, map data and typed native orders for the pinned Recoil ABI.
 
 use crate::callbacks::Callbacks;
+use crate::egress::Surface;
 use crate::placement::{ExitMovement, Rect};
 use crate::strategy::{Deposit, Point};
-use crate::terrain::{Movement, Terrain};
+use crate::terrain::{Hull, Movement, Terrain};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -105,6 +106,10 @@ pub struct CombatProfile {
     pub range: f32,
     pub dps: f32,
     pub laser_dps: f32,
+    /// Damage from Cannon shells, whose reach grows when firing downhill.
+    pub ballistic_dps: f32,
+    /// The part of `ballistic_dps` lobbed on a high arc, over hills.
+    pub lobbed_dps: f32,
 }
 
 struct WeaponProfile {
@@ -112,6 +117,8 @@ struct WeaponProfile {
     dps_by_armor: Vec<f32>,
     only_targets: i32,
     laser: bool,
+    ballistic: bool,
+    lobbed: bool,
 }
 
 #[derive(Default)]
@@ -570,6 +577,12 @@ impl Native {
                 if weapon.laser {
                     profile.laser_dps += dps;
                 }
+                if weapon.lobbed {
+                    profile.lobbed_dps += dps;
+                }
+                if weapon.ballistic {
+                    profile.ballistic_dps += dps;
+                }
             }
         }
         definitions.combat.insert(key, profile);
@@ -616,6 +629,10 @@ impl Native {
                     dps_by_armor,
                     only_targets: (self.cb().mount_targets)(self.id, def, mount),
                     laser,
+                    ballistic: kind == "Cannon",
+                    // Recoil's value 1 always fires high. 2 leaves it to a
+                    // toggle which starts low.
+                    lobbed: kind == "Cannon" && (self.cb().weapon_trajectory)(self.id, weapon) == 1,
                 })
             })
             .collect()
@@ -734,11 +751,13 @@ impl Native {
                 });
                 Some(ExitMovement {
                     width: 8.0 * x.max(z) as f32,
-                    terrain: (!flying).then(|| Movement {
-                        max_slope: (self.cb().max_slope)(self.id, def),
-                        max_depth: (self.cb().max_depth)(self.id, def),
+                    surface: (!flying).then(|| Surface {
+                        hull: Hull::from_class((self.cb().movement_class)(self.id, def)),
+                        movement: Movement {
+                            max_slope: (self.cb().max_slope)(self.id, def),
+                            max_depth: (self.cb().max_depth)(self.id, def),
+                        },
                     }),
-                    ship: !flying && (self.cb().movement_class)(self.id, def) == 3,
                 })
             })
             .collect()
@@ -815,11 +834,10 @@ impl Native {
         })
     }
 
-    /// Return the footprints of known stationary units and blocking features.
-    pub fn blockers(&self, origin: Point, radius: f32) -> Vec<Rect> {
+    /// Footprints of known stationary units, friendly and enemy.
+    pub fn structures(&self, origin: Point, radius: f32) -> Vec<Rect> {
         let size = self.map_size();
-        let mut result: Vec<_> = self
-            .unit_ids(self.cb().friendlies)
+        self.unit_ids(self.cb().friendlies)
             .into_iter()
             .chain(self.unit_ids(self.cb().enemies))
             .filter_map(|id| {
@@ -838,7 +856,13 @@ impl Native {
                     )
                 })
             })
-            .collect();
+            .collect()
+    }
+
+    /// Return the footprints of known stationary units and blocking features.
+    pub fn blockers(&self, origin: Point, radius: f32) -> Vec<Rect> {
+        let size = self.map_size();
+        let mut result = self.structures(origin, radius);
         for id in self.features_near(origin, radius) {
             unsafe {
                 let def = (self.cb().feature_def)(self.id, id);
@@ -908,6 +932,32 @@ impl Native {
             x: pos[0],
             z: pos[2],
         }
+    }
+
+    /// Current velocity on the ground plane in world units per second. Zero for
+    /// a unit that is neither in sight nor on radar.
+    pub fn velocity(&self, unit: UnitId) -> Point {
+        // Recoil reports displacement per simulation frame, 30 to a second.
+        let mut per_frame = [0.0_f32; 3];
+        unsafe { (self.cb().velocity)(self.id, unit, per_frame.as_mut_ptr()) };
+        Point {
+            x: 30.0 * per_frame[0],
+            z: 30.0 * per_frame[2],
+        }
+    }
+
+    /// BAR names its diving movement classes UBOAT and EPICSUBMARINE.
+    pub fn ship(&self, def: DefId) -> bool {
+        self.movement_class(def).map(Hull::from_class) == Some(Hull::Ship)
+    }
+
+    pub fn submarine(&self, def: DefId) -> bool {
+        if self.movement_class(def) != Some(3) {
+            return false;
+        }
+        let name = Self::read_string(unsafe { (self.cb().movement_name)(self.id, def) })
+            .to_ascii_lowercase();
+        name.starts_with("uboat") || name.contains("submarine")
     }
 
     /// Snapshot all friendly units owned by this AI, including foundations. The
@@ -1175,6 +1225,12 @@ impl Native {
         } else {
             1.0
         }
+    }
+
+    /// Current hit points, when the engine will tell us.
+    pub fn health(&self, unit: UnitId) -> Option<f32> {
+        let health = unsafe { (self.cb().health)(self.id, unit) };
+        (health > 0.0).then_some(health)
     }
 
     /// Fraction of construction completed, independent of current hit points.

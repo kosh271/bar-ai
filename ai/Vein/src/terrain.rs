@@ -31,6 +31,28 @@ pub fn percentile_90(units: &mut [Movement]) -> Option<Movement> {
     Some(units[index])
 }
 
+/// How a surface mover treats water. Mirrors Recoil's speed-modifier classes.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Hull {
+    /// Walks or drives, fording no deeper than its limit.
+    Ground,
+    /// Floats over any water. Slope only matters on land.
+    Hover,
+    /// Needs water at least as deep as its draught.
+    Ship,
+}
+
+impl Hull {
+    /// From Recoil's MoveDef speed class: 0 tank, 1 bot, 2 hover, 3 ship.
+    pub fn from_class(class: i32) -> Self {
+        match class {
+            2 => Self::Hover,
+            3 => Self::Ship,
+            _ => Self::Ground,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 pub struct Access {
     pub terrain: f32,
@@ -50,6 +72,7 @@ struct Cell {
     slope: f32,
     depth: f32,
     highest: f32,
+    mean: f32,
     area: u32,
 }
 
@@ -91,6 +114,7 @@ impl Terrain {
                 slope: 0.0,
                 depth: 0.0,
                 highest: f32::NEG_INFINITY,
+                mean: 0.0,
                 area: 0
             };
             w * h
@@ -110,8 +134,13 @@ impl Terrain {
                 cell.highest = heights.into_iter().fold(cell.highest, f32::max);
                 cell.slope = cell.slope.max(slope);
                 cell.depth = cell.depth.max(-min_height);
+                cell.mean += heights.iter().sum::<f32>();
                 cell.area += 1;
             }
+        }
+        for cell in &mut cells {
+            // Each slope sample covers four height samples.
+            cell.mean /= (4 * cell.area) as f32;
         }
         Some(Self {
             width: w,
@@ -136,6 +165,16 @@ impl Terrain {
     pub(crate) fn passable(&self, index: usize, movement: Movement) -> bool {
         let cell = self.cells[index];
         cell.slope <= movement.max_slope && cell.depth <= movement.max_depth
+    }
+
+    /// Whether a mover with this hull and these limits can occupy the cell.
+    /// For a ship, `movement.max_depth` is the shallowest water it can use.
+    pub(crate) fn traversable(&self, index: usize, hull: Hull, movement: Movement) -> bool {
+        match hull {
+            Hull::Ground => self.passable(index, movement),
+            Hull::Hover => self.water_at_least(index, 0.0) || self.passable(index, movement),
+            Hull::Ship => self.water_at_least(index, movement.max_depth),
+        }
     }
 
     /// Downsample terrain passability into at most `max_dim` × `max_dim` cells
@@ -178,6 +217,16 @@ impl Terrain {
 
     pub(crate) fn water_at_least(&self, index: usize, depth: f32) -> bool {
         self.cells[index].highest <= -depth
+    }
+
+    /// Average ground height of a cell. Negative values lie below sea level.
+    pub(crate) fn mean_height(&self, index: usize) -> f32 {
+        self.cells[index].mean
+    }
+
+    /// Average height of the cell under `point`, or `None` off the map.
+    pub(crate) fn height_at(&self, point: Point) -> Option<f32> {
+        self.index(point).map(|index| self.mean_height(index))
     }
 
     pub(crate) fn area_squares(&self, index: usize) -> u32 {

@@ -5,6 +5,7 @@ use super::{
     log_msg, strategy,
 };
 use crate::trace::{BranchStep, DecisionRecord, Tracer};
+use std::collections::BTreeSet;
 use std::collections::VecDeque;
 
 impl Opening {
@@ -194,7 +195,9 @@ impl Survey {
             self.opening = self.power_opening(ai);
         }
         let mut phase = self.opening;
-        let mut reserved = self.reserved_exits();
+        let mut reserved = self.reserved_ground();
+        // Entries past this index belong to the batch being planned here.
+        let standing = reserved.len();
         let mut mexes = self.opening_mexes(ai, world, commander, frame, &mut reserved, tracer);
         let needs_factory = matches!(phase, Opening::Cover { .. } | Opening::Factory);
         let factory = needs_factory
@@ -205,13 +208,16 @@ impl Survey {
                     commander,
                     self.kit.factory,
                     Task::Factory,
-                    &reserved,
+                    &reserved[standing..],
                 )
             })
             .flatten();
         if let Some(factory) = factory {
             reserved.push(ai.footprint(factory.def, factory.site));
-            reserved.extend(factory.exit.map(|exit| exit.area));
+            if let Some(exit) = factory.exit {
+                reserved.push(exit.area);
+                reserved.extend(self.corridor_of(&exit, &mut BTreeSet::new()));
+            }
         }
 
         let mut orders = Vec::new();

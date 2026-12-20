@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.headless import Player, archive_checksums, build_script
-from .install import ENGINE, FILES, VERSION
+from .install import ADDED_FILES, ENGINE, LEGACY_FILES, VERSION
 
 HERE = Path(__file__).resolve().parent
 PACKAGE = HERE / "target/package/AI/Skirmish/Vein" / VERSION
@@ -71,11 +71,13 @@ def stage(source: Path, destination: Path, name: str) -> dict[str, str]:
     """Freeze the package for the entire series. Only the registration name changes."""
     target = destination / "AI/Skirmish" / name / VERSION
     target.mkdir(parents=True)
-    for filename in FILES:
+    # An older checkpoint lacks the weight files added since.
+    files = (*LEGACY_FILES, *(name for name in ADDED_FILES if (source / name).is_file()))
+    for filename in files:
         shutil.copy2(source / filename, target)
     info = target / "AIInfo.lua"
     info.write_text(info.read_text(encoding="utf-8").replace('"Vein"', f'"{name}"'), encoding="utf-8")
-    return {filename: digest(target / filename) for filename in FILES}
+    return {filename: digest(target / filename) for filename in files}
 
 
 def outcome(log: str, side: int, frames: int, baseline: bool) -> dict:
@@ -109,7 +111,7 @@ def outcome(log: str, side: int, frames: int, baseline: bool) -> dict:
               and (match := re.search(r"\[f=(-?\d+)\]", line)) and int(match[1]) <= frame]
     counts = {tag: sum(tag in line for line in events) for tag in (
         "completed Expansion", "completed Defense", "completed Tech", "completed UpgradeMex",
-        "air transition", "reclaiming feature", "simple_assault", "scout checked",
+        "air transition", "reclaiming feature", "simple_assault", "squad mission", "scout checked",
     )}
     return dict(result=result, frame=frame, side=side, archives=checksums, events=counts)
 
@@ -148,6 +150,10 @@ def run(args: argparse.Namespace, key: str, side: int) -> dict:
                            cwd=work, env=env, stdout=log, stderr=subprocess.STDOUT,
                            timeout=args.timeout, check=True)
     log = (output / "stdout.txt").read_text(encoding="utf-8", errors="replace")
+    for name, package in manifest["packages"].items():
+        for weights in ADDED_FILES:
+            if weights in package and f"{name}-{VERSION}>: Vein | loaded {weights}" not in log:
+                raise ValueError(f"{name} did not load its staged {weights}")
     result = outcome(log, side, args.minutes * 1800, bool(args.baseline))
     result["scenario"] = key
     if getattr(args, "trace", False):

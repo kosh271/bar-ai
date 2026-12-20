@@ -1,17 +1,29 @@
 //! Connect target selection and squad tactics to the fog-limited Recoil callbacks.
 
 use crate::assault_target::{
-    AssaultTarget, EconomyAsset, Probe, TargetSearch, TargetSource, continue_search,
-    select_assault_target, wider_search,
+    AssaultTarget, EconomyAsset, Probe, TargetSearch, TargetSource, wider_search,
 };
+use crate::high_ground::{self, Strongpoint};
+use crate::hysteresis::Held;
+use crate::mission_model::MissionModel;
 use crate::native::{CombatProfile, DefId, Native, Unit, UnitId};
 use crate::navigation::{Navigation, RegionCache, Route};
-use crate::squad::{self, Combatant, Order, Raid, SquadMode};
+use crate::squad::posture::Posture;
+use crate::squad::{self, Combatant, Intent, Order, Raid, SquadMode};
 use crate::strategy::{Cluster, Deposit, EnemyStartBox, Point};
 use crate::terrain::Terrain;
-use crate::trace::{BranchStep, DecisionRecord, OrderRecord, Tracer};
-use serde_json::{Value, json};
+use crate::threat::{Detour, Layer, ThreatMap, Traveller};
+use crate::trace::{OrderRecord, Tracer};
 use std::collections::{BTreeMap, BTreeSet};
+
+mod engagement;
+mod focus;
+mod mission;
+mod telemetry;
+
+use engagement::{Engagement, Inputs};
+use focus::{Focus, retarget};
+use mission::{Commitment, ProtectedAsset};
 
 pub const MICRO_INTERVAL: i32 = 10;
 const TARGET_INTERVAL: i32 = 90;
@@ -21,16 +33,21 @@ const REMEMBER_TURRET_FOR: i32 = 300;
 const SQUAD_SIZE: usize = 8;
 const ASSEMBLE_FOR: i32 = 600;
 const JOIN_RANGE: f32 = 820.0;
-const PROBE_CLEARANCE: f32 = 144.0;
 const CONTACT_RANGE: f32 = 1_400.0;
+/// Assumed hit points for a unit whose health the engine will not report.
+const UNKNOWN_HEALTH: f32 = 400.0;
+/// Within weapon range plus this of its goal, a squad no longer detours.
+const ENGAGE_MARGIN: f32 = 300.0;
 
 pub struct AssaultMap<'a> {
     pub terrain: Option<&'a Terrain>,
+    pub mission_model: &'a MissionModel,
     pub home: Point,
     /// A reference ground structure for distinguishing air-only units.
     pub extractor: DefId,
     pub clusters: &'a [Cluster],
     pub deposits: &'a [Deposit],
+    pub strongpoints: &'a [Strongpoint],
 }
 
 #[derive(Clone, Copy)]
@@ -52,11 +69,21 @@ struct Squad {
     def: DefId,
     members: Vec<UnitId>,
     depart_at: i32,
-    mission: Option<Mission>,
+    mission: Option<Held<Mission>>,
+    /// The enemy being intercepted, if any.
+    focus: Option<Held<UnitId>>,
+    engagement: Engagement,
     route: Option<Route>,
+    detour: Option<Detour>,
     last_mode: SquadMode,
     last_waypoint: Option<Point>,
     last_decision: Option<u64>,
+}
+
+impl Squad {
+    fn mission(&self) -> Option<Mission> {
+        self.mission.map(|held| held.get())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -68,6 +95,8 @@ struct Contact {
     worker: bool,
     extractor: bool,
     threatening_field: bool,
+    speed: f32,
+    health: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -83,6 +112,8 @@ pub struct Assault {
     sectors: Vec<Point>,
     economy: BTreeMap<UnitId, Memory>,
     threats: BTreeMap<UnitId, Threat>,
+    /// Where enemy firepower is heading. `threats` holds what is there now.
+    threat_map: ThreatMap,
     base_known: bool,
     scouted: BTreeSet<Probe>,
     squads: Vec<Squad>,
@@ -91,9 +122,10 @@ pub struct Assault {
     navigation: RegionCache,
     issued: BTreeMap<UnitId, (Order, i32)>,
     force: Vec<Point>,
-    /// Current friendly metal fields and mobile builders. Updated with
-    /// team membership, shared by all squads during the next second.
-    protected: Vec<Point>,
+    /// Things to station a squad by: our extractors and mobile builders, then
+    /// strongpoints in front of them (which have no unit). Rebuilt on each
+    /// team update.
+    assets_to_screen: Vec<ProtectedAsset>,
     next_squad: u32,
     next_survey: i32,
 }
@@ -114,6 +146,7 @@ impl Assault {
             sectors: wider_search(home, size, deposits),
             economy: BTreeMap::new(),
             threats: BTreeMap::new(),
+            threat_map: ThreatMap::default(),
             base_known: false,
             scouted: BTreeSet::new(),
             squads: Vec::new(),
@@ -122,7 +155,7 @@ impl Assault {
             navigation: RegionCache::default(),
             issued: BTreeMap::new(),
             force: Vec::new(),
-            protected: Vec::new(),
+            assets_to_screen: Vec::new(),
             next_squad: 0,
             next_survey: 0,
         }
@@ -150,6 +183,13 @@ impl Assault {
     /// economic objective.
     pub fn remove_enemy(&mut self, unit: UnitId) {
         self.threats.remove(&unit);
+        self.threat_map.forget(unit);
+        for squad in &mut self.squads {
+            // Recoil reuses IDs, so a later unit must not inherit the chase.
+            if squad.focus.is_some_and(|focus| focus.get() == unit) {
+                squad.focus = None;
+            }
+        }
         if self.economy.remove(&unit).is_some() {
             self.next_survey = 0;
         }
@@ -221,7 +261,10 @@ impl Assault {
                     members: vec![unit.id],
                     depart_at: frame + ASSEMBLE_FOR,
                     mission: None,
+                    focus: None,
+                    engagement: Engagement::new(frame),
                     route: None,
+                    detour: None,
                     last_mode: SquadMode::Idle,
                     last_waypoint: None,
                     last_decision: None,
@@ -230,18 +273,46 @@ impl Assault {
             }
             self.membership.insert(unit.id);
         }
-        self.protected.clear();
-        self.protected.extend(
-            team.iter()
-                .filter(|u| ai.is_extractor(u.def) || ai.mobile_builder(u.def))
-                .map(|u| u.point),
-        );
+        self.assets_to_screen.clear();
+        self.assets_to_screen
+            .extend(team.iter().filter_map(|&unit| {
+                let extract = ai.is_extractor(unit.def);
+                if !extract && !ai.mobile_builder(unit.def) {
+                    return None;
+                }
+                let cost = ai.cost(unit.def, ai.metal).max(0.0);
+                Some(ProtectedAsset {
+                    unit: Some(unit.id),
+                    point: unit.point,
+                    value: (if extract { 0.45 } else { 0.22 }) + 0.45 * cost / (160.0 + cost),
+                })
+            }));
         self.force.clear();
         self.force.extend(
             team.iter()
                 .filter(|u| self.membership.contains(&u.id))
                 .map(|u| u.point),
         );
+    }
+
+    /// Offer ground in front of our assets as something to screen too, so the
+    /// enemy is denied it.
+    fn screen_strongpoints(&mut self, strongpoints: &[Strongpoint]) {
+        let held: Vec<_> = self
+            .assets_to_screen
+            .iter()
+            .map(|asset| (asset.point, asset.value))
+            .collect();
+        for &strongpoint in strongpoints {
+            let value = high_ground::guard_value(strongpoint, held.iter().copied(), &self.expected);
+            if let Some(value) = value {
+                self.assets_to_screen.push(ProtectedAsset {
+                    unit: None,
+                    point: strongpoint.point,
+                    value,
+                });
+            }
+        }
     }
 
     /// Remember static production and resource value at last sighting.
@@ -316,8 +387,9 @@ impl Assault {
     }
 
     /// Remove stale sightings only with positive evidence of an empty
-    /// site or an expired memory. Mark a probe checked once it is visible.
-    fn survey_targets(&mut self, ai: &Native, visible: &[Contact], frame: i32) {
+    /// site or an expired memory. Seeing a probe completes the scout task.
+    /// Structures found there remain available as raid targets.
+    fn survey_targets(&mut self, ai: &Native, frame: i32) {
         let sight = ai.line_of_sight();
         self.economy.retain(|_, entry| {
             frame - entry.seen < REMEMBER_FOR
@@ -343,20 +415,11 @@ impl Assault {
                         ..
                     },
                 ..
-            }) = squad.mission
+            }) = squad.mission()
             else {
                 continue;
             };
-            if sight.as_ref().is_some_and(|los| los.contains(point))
-                && !visible
-                    .iter()
-                    .any(|contact| contact.unit.point.distance(point) < PROBE_CLEARANCE)
-                && !self
-                    .economy
-                    .values()
-                    .any(|entry| entry.asset.point.distance(point) < PROBE_CLEARANCE)
-                && self.scouted.insert(probe)
-            {
+            if sight.as_ref().is_some_and(|los| los.contains(point)) && self.scouted.insert(probe) {
                 ai.log(&format!(
                     "scout checked {probe:?} at=({:.0},{:.0})",
                     point.x, point.z
@@ -373,9 +436,18 @@ impl Assault {
             .copied()
             .map(|unit| {
                 let profile = ai.combat_profile(unit.def);
+                let speed = ai.speed(unit.def);
+                // Only our units count as economy, not strongpoints.
                 let threatening_field = profile.dps > 0.0
-                    && ai.speed(unit.def) > 0.0
-                    && threatens_field(unit.point, profile.range, &self.protected);
+                    && speed > 0.0
+                    && threatens_field(
+                        unit.point,
+                        profile.range,
+                        self.assets_to_screen
+                            .iter()
+                            .filter(|asset| asset.unit.is_some())
+                            .map(|asset| asset.point),
+                    );
                 Contact {
                     unit,
                     profile,
@@ -384,6 +456,8 @@ impl Assault {
                     worker: ai.mobile_builder(unit.def),
                     extractor: ai.is_extractor(unit.def),
                     threatening_field,
+                    speed,
+                    health: ai.health(unit.id).unwrap_or(UNKNOWN_HEALTH),
                 }
             })
             .collect();
@@ -424,6 +498,7 @@ impl Assault {
     ) {
         if let Some(team) = team {
             self.recruit(ai, team, frame);
+            self.screen_strongpoints(map.strongpoints);
         }
         // Economic sightings made by a commander or a turret still matter
         // if the first combat unit is under construction.
@@ -433,58 +508,89 @@ impl Assault {
         let visible = self.observe_contacts(ai, observed, frame);
         let knew_base = self.base_known;
         self.observe_economy(ai, map.deposits, &visible, frame);
+        let armed = visible
+            .iter()
+            .filter(|contact| contact.profile.dps > 0.0 && contact.unit.ready)
+            .map(|contact| contact.unit);
+        self.threat_map.observe(ai, armed, frame);
+        self.threat_map.refresh(ai, map.terrain, frame);
         if self.squads.is_empty() {
             return;
         }
         let refresh = frame >= self.next_survey || knew_base != self.base_known;
         let assets: Vec<_> = if refresh {
             self.next_survey = frame + TARGET_INTERVAL;
-            self.survey_targets(ai, &visible, frame);
+            self.survey_targets(ai, frame);
             self.economy.values().map(|entry| entry.asset).collect()
         } else {
             Vec::new()
         };
         // Borrow the read-only observations separately from mutable squad
         // routes and issued orders. This avoids cloning either memory map.
+        let map_size = ai.map_size();
+        let rosters: Vec<Vec<Combatant>> = self
+            .squads
+            .iter()
+            .map(|squad| roster(ai, squad, map_size))
+            .collect();
+        let anchors: Vec<_> = rosters.iter().map(squad::center).collect();
+        let postures: Vec<_> = self
+            .squads
+            .iter()
+            .map(|squad| squad.engagement.posture())
+            .collect();
+        for squad in &self.squads {
+            self.threat_map.prepare(ai, map.terrain, squad.def);
+        }
         let battle = Battle {
             ai,
+            threat_map: &self.threat_map,
             visible: &visible,
             threats: &self.threats,
             economy: &self.economy,
             frame,
         };
-        let map_size = ai.map_size();
-        for squad in &mut self.squads {
-            let profile = ai.combat_profile(squad.def);
-            let mut members: Vec<_> = squad
-                .members
+        // Count commitments from both sides of the iteration cursor. A squad
+        // releases only its own assignment while comparing replacements.
+        let mut commitments: BTreeMap<_, _> = if refresh {
+            self.squads
                 .iter()
-                .filter_map(|&id| {
-                    let point = ai.point(id);
-                    point
-                        .on_map(map_size)
-                        .then(|| combatant(id, point, profile, true))
+                .filter_map(|squad| {
+                    let target = squad.mission()?.target;
+                    let power = squad.members.len() as f32 * ai.combat_profile(squad.def).dps;
+                    Some((squad.id, Commitment { target, power }))
                 })
-                .collect();
-            let Some(origin) = squad::center(&members) else {
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+        // Anti-air escorts add nothing to a fight on the ground.
+        let escorts: Vec<_> = self
+            .squads
+            .iter()
+            .map(|squad| battle.air_cover(squad.def, map.extractor))
+            .collect();
+        let mut attempted_search = false;
+        let mut search_available = false;
+        for (index, squad) in self.squads.iter_mut().enumerate() {
+            let profile = ai.combat_profile(squad.def);
+            let mut members = rosters[index].clone();
+            let Some(origin) = anchors[index] else {
                 continue;
             };
-            if battle.air_cover(squad.def, map.extractor) {
+            if escorts[index] {
                 squad.last_mode = SquadMode::Pincer;
-                let orders = battle.intercept(squad.def, &members, origin, map.home);
-                for order in orders {
-                    issue(
-                        ai,
-                        &mut self.issued,
-                        order,
-                        frame,
-                        squad.id,
-                        squad.def,
-                        squad.last_decision,
-                        "AirCover",
-                        tracer,
-                    );
-                }
+                let orders =
+                    battle.intercept(squad.def, &members, origin, map.home, &mut squad.focus);
+                issue_all(
+                    ai,
+                    &mut self.issued,
+                    orders,
+                    frame,
+                    squad,
+                    "AirCover",
+                    tracer,
+                );
                 continue;
             }
             let navigation = self
@@ -492,176 +598,140 @@ impl Assault {
                 .at(ai, map.terrain, squad.def, members[0].point);
             if refresh && frame >= squad.depart_at {
                 let search = TargetSearch {
-                    assets: &assets,
-                    base_known: self.base_known,
                     starts: &self.starts,
                     expected: &self.expected,
                     clusters: map.clusters,
                     deposits: map.deposits,
                     origin,
                     scouted: &self.scouted,
-                    active: squad.mission.and_then(|mission| mission.target.probe),
+                    active: squad.mission().and_then(|mission| mission.target.probe),
                 };
-                let def = squad.def;
-                let attackable = |asset: &EconomyAsset| {
-                    let Some(entry) = self.economy.get(&asset.unit) else {
-                        return false;
-                    };
-                    let weapon = ai.combat_profile_against(def, entry.def);
-                    weapon.dps > 0.0
-                        && navigation
-                            .approach(asset.point, weapon.range * 0.75)
-                            .is_some()
-                };
-                simple_assault(
-                    ai,
+                commitments.remove(&squad.id);
+                let power = members.len() as f32 * profile.dps;
+                attempted_search = true;
+                search_available |= battle.choose_mission(
                     squad,
                     search,
+                    &assets,
                     &self.sectors,
                     &navigation,
                     profile.range,
-                    attackable,
-                    frame,
+                    power,
+                    map.home,
+                    &self.assets_to_screen,
+                    &commitments,
+                    map.mission_model,
                     tracer,
                 );
+                if let Some(mission) = squad.mission() {
+                    commitments.insert(
+                        squad.id,
+                        Commitment {
+                            target: mission.target,
+                            power,
+                        },
+                    );
+                }
             }
-            let priority = priority_raid(ai, &visible, &self.force, squad.def, origin, map.home);
-            let raid =
-                priority.or_else(|| battle.mission_raid(squad, origin, &navigation, profile.range));
+            let screened = squad
+                .mission()
+                .filter(|mission| mission.target.source == TargetSource::Screen);
+            let interception = match screened {
+                Some(mission) => priority_raid(
+                    ai,
+                    &visible,
+                    &self.force,
+                    squad.def,
+                    origin,
+                    mission.target.point,
+                    &mut squad.focus,
+                    frame,
+                ),
+                None => {
+                    squad.focus = None;
+                    None
+                }
+            };
+            let power = members.len() as f32 * profile.dps;
+            let raid = interception
+                .or_else(|| battle.mission_raid(squad, origin, &navigation, profile.range, power));
             squad.last_waypoint = raid.and_then(|r| r.waypoint.or(Some(r.point)));
             let enemies = battle.nearby_threats(squad.def, origin);
             battle.adjust_ranges(squad.def, &mut members, &enemies, raid, origin);
-            let (orders, mode) =
-                squad::orders_with_mode(&members, &enemies, raid, map_size, frame, |_, point| {
-                    navigation.can_move(point)
-                });
+            let friends: Vec<_> = (0..rosters.len())
+                .filter(|&other| other != index && !escorts[other])
+                .filter(|&other| postures[other] != Posture::Withdraw)
+                .flat_map(|other| rosters[other].iter().copied())
+                .collect();
+            let fallbacks: Vec<_> = anchors
+                .iter()
+                .enumerate()
+                .filter(|&(other, _)| other != index)
+                .filter_map(|(_, &anchor)| anchor.filter(|&point| navigation.can_move(point)))
+                .collect();
+            let rally = engagement::rally_point(origin, &enemies, &fallbacks, map.home);
+            let assessment = squad.engagement.update(&Inputs {
+                members: &members,
+                enemies: &enemies,
+                friends: &friends,
+                goal: raid.map(|raid| raid.point),
+                rally,
+                frame,
+            });
+            let posture = squad.engagement.posture();
+            if assessment.change.switched() {
+                if posture == Posture::Withdraw {
+                    // Look for something else to do at once.
+                    self.next_survey = 0;
+                }
+                ai.log(&format!(
+                    "squad {} posture {posture:?} ({}) enemy_ratio={:.2} escape={}",
+                    squad.id, assessment.reason, assessment.ratio, assessment.escape,
+                ));
+            }
+            let (orders, mode) = squad::orders(
+                &members,
+                &enemies,
+                raid,
+                Intent { posture, rally },
+                map_size,
+                frame,
+                |_, point| navigation.can_move(point),
+            );
             squad.last_mode = mode;
-            let task_label = if priority.is_some() {
+            let task_label = if interception.is_some() {
                 "PriorityRaid"
             } else {
-                match mode {
-                    SquadMode::Pincer => "SquadPincer",
-                    SquadMode::Kite => "SquadKite",
-                    SquadMode::March => "SquadMarch",
-                    SquadMode::Idle => "SquadIdle",
-                }
+                mode.order_label()
             };
-            for order in orders {
-                issue(
-                    ai,
-                    &mut self.issued,
-                    order,
-                    frame,
-                    squad.id,
-                    squad.def,
-                    squad.last_decision,
-                    task_label,
-                    tracer,
-                );
-            }
+            issue_all(
+                ai,
+                &mut self.issued,
+                orders,
+                frame,
+                squad,
+                task_label,
+                tracer,
+            );
         }
         // Empty once does not mean empty forever. Only restart after all
         // active squads have exhausted their reachable searches. Preserve
         // the checked set while even one squad is still investigating.
-        if refresh && !self.scouted.is_empty() && self.squads.iter().all(|s| s.mission.is_none()) {
+        if attempted_search
+            && !search_available
+            && !self.scouted.is_empty()
+            && self.squads.iter().all(|s| {
+                s.mission().is_none_or(|m| {
+                    matches!(
+                        m.target.source,
+                        TargetSource::Screen | TargetSource::Regroup
+                    )
+                })
+            })
+        {
             self.scouted.clear();
             ai.log("all reachable probes exhausted, starting a new search");
         }
-    }
-
-    /// Snapshot remembered and visible combat threats for the 1 Hz trace frame.
-    pub fn snapshot_threats(&self, ai: &Native) -> Vec<Value> {
-        self.threats
-            .values()
-            .map(|threat| {
-                let limit = if threat.stationary {
-                    REMEMBER_TURRET_FOR
-                } else {
-                    REMEMBER_MOBILE_FOR
-                };
-                let unit = threat.contact.unit;
-                json!({
-                    "id": unit.id,
-                    "def": ai.name(unit.def),
-                    "x": unit.point.x,
-                    "z": unit.point.z,
-                    "range": threat.contact.profile.range,
-                    "dps": threat.contact.profile.dps,
-                    "laser_dps": threat.contact.profile.laser_dps,
-                    "airborne": threat.contact.airborne,
-                    "stationary": threat.stationary,
-                    "seen": threat.seen,
-                    "expires_at": threat.seen + limit,
-                })
-            })
-            .collect()
-    }
-
-    /// Snapshot remembered enemy economic targets for the 1 Hz trace frame.
-    pub fn snapshot_economy(&self, ai: &Native) -> Vec<Value> {
-        self.economy
-            .values()
-            .map(|entry| {
-                json!({
-                    "id": entry.asset.unit,
-                    "def": ai.name(entry.def),
-                    "x": entry.asset.point.x,
-                    "z": entry.asset.point.z,
-                    "value": entry.value,
-                    "seen": entry.seen,
-                    "expires_at": entry.seen + REMEMBER_FOR,
-                })
-            })
-            .collect()
-    }
-
-    /// Snapshot active combat squads, missions, routes, and modes.
-    pub fn snapshot_squads(&self, ai: &Native, tracer: &Tracer) -> Vec<Value> {
-        self.squads
-            .iter()
-            .map(|squad| {
-                let members: Vec<Value> = squad
-                    .members
-                    .iter()
-                    .map(|&id| {
-                        let p = ai.point(id);
-                        json!({
-                            "id": id,
-                            "key": tracer.unit_key(id),
-                            "x": p.x,
-                            "z": p.z,
-                        })
-                    })
-                    .collect();
-                let mission = squad.mission.map(|m| {
-                    json!({
-                        "source": format!("{:?}", m.target.source),
-                        "x": m.target.point.x,
-                        "z": m.target.point.z,
-                        "unit": m.target.unit,
-                        "value": m.target.value,
-                        "probe": m.target.probe.map(|p| format!("{p:?}")),
-                        "approach_from": [m.approach_from.x, m.approach_from.z],
-                    })
-                });
-                let mode = match squad.last_mode {
-                    SquadMode::Pincer => "pincer",
-                    SquadMode::Kite => "kite",
-                    SquadMode::March => "march",
-                    SquadMode::Idle => "idle",
-                };
-                json!({
-                    "id": squad.id,
-                    "def": ai.name(squad.def),
-                    "members": members,
-                    "depart_at": squad.depart_at,
-                    "mission": mission,
-                    "waypoint": squad.last_waypoint.map(|p| [p.x, p.z]),
-                    "mode": mode,
-                    "decision_id": squad.last_decision,
-                })
-            })
-            .collect()
     }
 }
 
@@ -669,6 +739,7 @@ impl Assault {
 /// current frame's data, so no sighting can outlive the update by accident.
 struct Battle<'a> {
     ai: &'a Native,
+    threat_map: &'a ThreatMap,
     visible: &'a [Contact],
     threats: &'a BTreeMap<UnitId, Threat>,
     economy: &'a BTreeMap<UnitId, Memory>,
@@ -679,35 +750,38 @@ impl Battle<'_> {
     /// A fighter or anti-air escort cannot raid land structures. Ships
     /// can also fail the land test, so leave naval movement to the fleet.
     fn air_cover(&self, def: DefId, extractor: DefId) -> bool {
-        self.ai.combat_profile_against(def, extractor).dps == 0.0
-            && self.ai.movement_class(def) != Some(3)
+        self.ai.combat_profile_against(def, extractor).dps == 0.0 && !self.ai.ship(def)
     }
 
-    /// Engage the nearest visible aircraft. Idle interceptors return home
-    /// instead of flying into fog after an airborne contact disappears.
+    /// Chase one visible aircraft, preferring those near home. Idle
+    /// interceptors return home instead of flying into fog after an airborne
+    /// contact disappears.
     fn intercept(
         &self,
         def: DefId,
         members: &[Combatant],
         origin: Point,
         home: Point,
+        focus: &mut Option<Held<UnitId>>,
     ) -> Vec<Order> {
-        let target = self
+        let candidates: Vec<_> = self
             .visible
             .iter()
             .filter(|c| c.airborne && self.ai.combat_profile_against(def, c.unit.def).dps > 0.0)
-            .min_by(|a, b| {
-                origin
-                    .distance(a.unit.point)
-                    .total_cmp(&origin.distance(b.unit.point))
-            });
+            .map(|c| Focus {
+                unit: c.unit.id,
+                tier: u8::from(home.distance(c.unit.point) < 600.0),
+                distance: origin.distance(c.unit.point),
+            })
+            .collect();
+        let target = retarget(focus, &candidates, self.frame);
         members
             .iter()
             .filter_map(|member| {
-                if let Some(contact) = target {
+                if let Some(target) = target {
                     Some(Order::Attack {
                         unit: member.id,
-                        target: contact.unit.id,
+                        target: target.unit,
                     })
                 } else {
                     (member.point.distance(home) > 550.0).then_some(Order::Fight {
@@ -720,18 +794,23 @@ impl Battle<'_> {
     }
 
     /// Navigate toward the remembered site. Only an actively visible
-    /// target can receive an attack-by-ID order. A single unit can use
-    /// the engine's own pathfinder while formations share a detour.
+    /// target can receive an attack-by-ID order. A single unit leaves routing to
+    /// the engine's pathfinder; a formation shares a terrain route.
     fn mission_raid(
         &self,
         squad: &mut Squad,
         origin: Point,
         navigation: &Navigation<'_>,
         range: f32,
+        power: f32,
     ) -> Option<Raid> {
-        let mission = squad.mission?;
+        let mission = squad.mission()?;
         let target = mission.target;
-        let known = target.unit.and_then(|id| self.economy.get(&id));
+        // A screen mission's unit is our own, not an entry in enemy economy.
+        let known = target
+            .unit
+            .filter(|_| target.source == TargetSource::KnownEconomy)
+            .and_then(|id| self.economy.get(&id));
         let weapon = known.map(|entry| self.ai.combat_profile_against(squad.def, entry.def));
         let specific = target.source == TargetSource::KnownEconomy
             && weapon.is_some_and(|profile| profile.dps > 0.0);
@@ -742,17 +821,38 @@ impl Battle<'_> {
             .unit
             .filter(|id| specific && self.visible.iter().any(|contact| contact.unit.id == *id));
         let approach = navigation.approach(target.point, range * 0.75)?;
-        let detour = if squad.members.len() > 1 {
-            navigation.guide(origin, approach, &mut squad.route)
-        } else {
-            None
+        // Head for a safer waypoint first if the direct way is threatened.
+        let traveller = Traveller {
+            layer: Layer::of(self.ai, squad.def),
+            power,
+            engage: range + ENGAGE_MARGIN,
         };
+        let detour = self
+            .threat_map
+            .detour(
+                self.ai,
+                squad.def,
+                traveller,
+                origin,
+                approach,
+                &mut squad.detour,
+            )
+            .and_then(|point| navigation.approach(point, 256.0));
+        // A detour already leads over passable ground. Only the direct way gets
+        // a terrain route: routing to a moving detour point would search the
+        // whole map again each time it moved.
+        let waypoint = detour.or_else(|| {
+            let turn = (squad.members.len() > 1)
+                .then(|| navigation.guide(origin, approach, &mut squad.route))
+                .flatten();
+            turn.or_else(|| (approach != target.point).then_some(approach))
+        });
         Some(Raid {
             point: target.point,
             target: exact,
             specific,
             approach_from: mission.approach_from,
-            waypoint: detour.or_else(|| (approach != target.point).then_some(approach)),
+            waypoint,
         })
     }
 
@@ -767,12 +867,13 @@ impl Battle<'_> {
             }
             let weapon = self.ai.combat_profile_against(enemy.def, def);
             if weapon.dps > 0.0 {
-                enemies.push(combatant(
-                    enemy.id,
-                    enemy.point,
-                    weapon,
-                    *seen == self.frame,
-                ));
+                enemies.push(Combatant {
+                    visible: *seen == self.frame,
+                    speed: contact.speed,
+                    health: contact.health,
+                    targetable: self.ai.combat_profile_against(def, enemy.def).dps > 0.0,
+                    ..combatant(enemy.id, enemy.point, weapon)
+                });
             }
         }
         enemies
@@ -818,24 +919,33 @@ impl Battle<'_> {
         }) {
             let weapon = self.ai.combat_profile_against(attacker, def);
             for member in members {
-                *member = combatant(member.id, member.point, weapon, true);
+                *member = Combatant {
+                    speed: member.speed,
+                    health: member.health,
+                    ..combatant(member.id, member.point, weapon)
+                };
             }
         }
     }
 }
 
-/// A mobile enemy approaching a constructor or extractor should draw
+/// A mobile enemy approaching a constructor or extractor (not a bare
+/// strongpoint) should draw
 /// nearby defenders even outside the home circle. An upper bound keeps
 /// unusual long-range profiles from distracting the entire army.
-fn threatens_field(enemy: Point, range: f32, fields: &[Point]) -> bool {
+fn threatens_field(enemy: Point, range: f32, fields: impl IntoIterator<Item = Point>) -> bool {
     let radius = (range + 180.0).clamp(360.0, 650.0);
-    fields.iter().any(|point| point.distance(enemy) <= radius)
+    fields
+        .into_iter()
+        .any(|point| point.distance(enemy) <= radius)
 }
 
 /// Briefly interrupt the long-range objective for a specific visible raid.
 /// Prioritize a vulnerable commander, then intruders near the economy and
-/// finally exposed workers. Two equally valuable contacts favor the nearest.
-/// Losing sight immediately removes the opportunity to attack by ID.
+/// finally exposed workers. The squad stays on the contact it is chasing
+/// unless a much closer or more urgent one appears. Losing sight immediately
+/// removes the opportunity to attack by ID.
+#[allow(clippy::too_many_arguments)]
 fn priority_raid(
     ai: &Native,
     visible: &[Contact],
@@ -843,13 +953,18 @@ fn priority_raid(
     def: DefId,
     origin: Point,
     home: Point,
+    focus: &mut Option<Held<UnitId>>,
+    frame: i32,
 ) -> Option<Raid> {
-    let (target, _, _) = visible
+    let chased = focus.map(|focus| focus.get());
+    let candidates: Vec<_> = visible
         .iter()
         .filter_map(|contact| {
             let enemy = contact.unit;
             let distance = origin.distance(enemy.point);
-            if distance > 950.0
+            // Let the current quarry be 20% farther off than a new contact may be.
+            let leash = if chased == Some(enemy.id) { 1.2 } else { 1.0 };
+            if distance > 950.0 * leash
                 || !enemy.ready
                 || contact.airborne
                 || ai.combat_profile_against(def, enemy.def).dps <= 0.0
@@ -857,7 +972,7 @@ fn priority_raid(
                 return None;
             }
             let at_home = home.distance(enemy.point) < 720.0;
-            let priority = if contact.commander {
+            let tier = if contact.commander {
                 let support = force
                     .iter()
                     .filter(|p| p.distance(enemy.point) < 800.0)
@@ -867,18 +982,27 @@ fn priority_raid(
                     return None;
                 }
                 3
-            } else if contact.threatening_field
-                || (at_home && contact.profile.dps > 0.0 && ai.speed(enemy.def) > 0.0)
+            } else if at_home
+                && (contact.threatening_field
+                    || (contact.profile.dps > 0.0 && ai.speed(enemy.def) > 0.0))
             {
                 2
-            } else if (contact.worker || contact.extractor) && distance <= 620.0 {
+            } else if (contact.worker || contact.extractor) && distance <= 620.0 * leash {
                 1
             } else {
                 return None;
             };
-            Some((contact, priority, distance))
+            Some(Focus {
+                unit: enemy.id,
+                tier,
+                distance,
+            })
         })
-        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.total_cmp(&a.2)))?;
+        .collect();
+    let chosen = retarget(focus, &candidates, frame)?;
+    let target = visible
+        .iter()
+        .find(|contact| contact.unit.id == chosen.unit)?;
     Some(Raid {
         point: target.unit.point,
         target: Some(target.unit.id),
@@ -894,120 +1018,61 @@ fn commit_to_commander(support: usize, health: f32, at_home: bool) -> bool {
     health <= 0.25 || support >= if at_home || health < 0.55 { 3 } else { 5 }
 }
 
-/// Assign the richest eligible objective to one unit or to the whole squad.
-/// A renewed sighting of the same objective keeps its original approach axis.
-#[allow(clippy::too_many_arguments)]
-fn simple_assault(
-    ai: &Native,
-    squad: &mut Squad,
-    search: TargetSearch<'_>,
-    sectors: &[Point],
-    navigation: &Navigation<'_>,
-    range: f32,
-    attackable: impl Fn(&EconomyAsset) -> bool,
-    frame: i32,
-    tracer: &mut Tracer,
-) {
-    let origin = search.origin;
-    let reachable = |point| navigation.approach(point, range * 0.75).is_some();
-    let target = select_assault_target(search, |point, _| reachable(point), &attackable)
-        .or_else(|| continue_search(search, sectors, squad.id, reachable, attackable));
-    let previous = squad.mission;
-    squad.mission = target.map(|target| {
-        let previous = previous.filter(|old| {
-            old.target.source == target.source && match target.probe {
-                Some(probe) => old.target.probe == Some(probe),
-                None => old.target.point.distance(target.point) <= 96.0 || old.target.unit == target.unit,
-            }
-        });
-        if previous.is_none() {
-            ai.log(&format!(
-                "simple_assault squad={} members={} target={:?} at=({:.0},{:.0}) value={:.1} probe={:?}",
-                squad.id,
-                squad.members.len(),
-                target.source,
-                target.point.x,
-                target.point.z,
-                target.value,
-                target.probe,
-            ));
-            if tracer.enabled() {
-                let decision_id = tracer.next_decision_id();
-                squad.last_decision = Some(decision_id);
-                let first_member = squad.members.first().copied();
-                let cascade = [
-                    TargetSource::KnownEconomy,
-                    TargetSource::StartBox,
-                    TargetSource::ExpectedStart,
-                    TargetSource::WiderSearch,
-                ]
-                .into_iter()
-                .map(|src| {
-                    let status = if src == target.source {
-                        "accepted"
-                    } else if (src as u8) < (target.source as u8) {
-                        "rejected"
-                    } else {
-                        "skipped"
-                    };
-                    let reason = if src == target.source {
-                        format!(
-                            "selected {:?} at ({:.0},{:.0}) value={:.1}",
-                            target.source, target.point.x, target.point.z, target.value
-                        )
-                    } else if (src as u8) < (target.source as u8) {
-                        "no reachable eligible objective".into()
-                    } else {
-                        "earlier stage selected target".into()
-                    };
-                    BranchStep {
-                        name: match src {
-                            TargetSource::KnownEconomy => "KnownEconomy",
-                            TargetSource::StartBox => "StartBox",
-                            TargetSource::ExpectedStart => "ExpectedStart",
-                            TargetSource::WiderSearch => "WiderSearch",
-                        },
-                        status,
-                        reason,
-                    }
-                })
-                .collect();
-                tracer.decision(
-                    frame,
-                    DecisionRecord {
-                        decision_id,
-                        category: "squad_target",
-                        actor_id: first_member,
-                        actor_key: first_member.map(|id| tracer.unit_key(id)),
-                        pos: Some([target.point.x, target.point.z]),
-                        outcome: "accepted",
-                        summary: format!(
-                            "squad {} -> {:?} ({:.0},{:.0}) value={:.1}",
-                            squad.id, target.source, target.point.x, target.point.z, target.value
-                        ),
-                        cascade,
-                        perceptrons: Vec::new(),
-                        vetoes: Vec::new(),
-                        test_fixture: None,
-                    },
-                );
-            }
-        }
-        Mission {
-            target,
-            approach_from: previous.map_or(origin, |old| old.approach_from),
-        }
-    });
-}
-
-fn combatant(id: UnitId, point: Point, weapon: CombatProfile, visible: bool) -> Combatant {
+/// A visible, stationary stand-in. Callers override what they know better.
+fn combatant(id: UnitId, point: Point, weapon: CombatProfile) -> Combatant {
     Combatant {
         id,
         point,
         range: weapon.range,
         dps: weapon.dps,
         laser_dps: weapon.laser_dps,
-        visible,
+        visible: true,
+        speed: 0.0,
+        health: UNKNOWN_HEALTH,
+        targetable: true,
+    }
+}
+
+/// The squad's members that are on the map, as the tactical planner sees them.
+fn roster(ai: &Native, squad: &Squad, map_size: Point) -> Vec<Combatant> {
+    let profile = ai.combat_profile(squad.def);
+    let speed = ai.speed(squad.def);
+    squad
+        .members
+        .iter()
+        .filter_map(|&id| {
+            let point = ai.point(id);
+            point.on_map(map_size).then(|| Combatant {
+                speed,
+                health: ai.health(id).unwrap_or(UNKNOWN_HEALTH),
+                ..combatant(id, point, profile)
+            })
+        })
+        .collect()
+}
+
+/// Send one squad's orders, labelled for the trace with what they are for.
+fn issue_all(
+    ai: &Native,
+    issued: &mut BTreeMap<UnitId, (Order, i32)>,
+    orders: Vec<Order>,
+    frame: i32,
+    squad: &Squad,
+    task_label: &str,
+    tracer: &mut Tracer,
+) {
+    for order in orders {
+        issue(
+            ai,
+            issued,
+            order,
+            frame,
+            squad.id,
+            squad.def,
+            squad.last_decision,
+            task_label,
+            tracer,
+        );
     }
 }
 
@@ -1088,10 +1153,10 @@ mod tests {
             z: 3_000.0,
         }];
         let contact = |x| Point { x, z: 3_000.0 };
-        assert!(threatens_field(contact(2400.0), 250.0, &field));
-        assert!(!threatens_field(contact(2500.0), 250.0, &field));
-        assert!(!threatens_field(contact(2900.0), 2000.0, &field));
-        assert!(!threatens_field(contact(2000.0), 400.0, &[]));
+        assert!(threatens_field(contact(2400.0), 250.0, field));
+        assert!(!threatens_field(contact(2500.0), 250.0, field));
+        assert!(!threatens_field(contact(2900.0), 2000.0, field));
+        assert!(!threatens_field(contact(2000.0), 400.0, []));
     }
 
     #[test]

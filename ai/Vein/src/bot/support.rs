@@ -116,7 +116,7 @@ impl Survey {
                 tower,
                 Task::FactorySupport,
                 factory.point,
-                &self.reserved_exits(),
+                &self.reserved_ground(),
             )
             .filter(|order| order.site.point.distance(factory.point) <= radius);
         self.issue_one(ai, builder, plan, frame, decision_id, tracer)

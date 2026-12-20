@@ -7,7 +7,8 @@ from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 
-from ai.Vein.duel import SCENARIOS, outcome, run, start_script
+from ai.Vein.duel import SCENARIOS, outcome, run, stage, start_script
+from ai.Vein.install import LEGACY_FILES, MISSION_FILE
 
 
 def engine_log() -> str:
@@ -27,6 +28,20 @@ def engine_log() -> str:
 
 
 class DuelTests(TestCase):
+    def test_staging_preserves_old_checkpoints_and_records_new_mission_weights(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+            for filename in LEGACY_FILES:
+                (source / filename).write_text('"Vein"', encoding="utf-8")
+            old = stage(source, root / "staged", "VeinOld")
+            (source / MISSION_FILE).write_text("{}", encoding="utf-8")
+            new = stage(source, root / "staged", "VeinNew")
+            self.assertEqual(set(old), set(LEGACY_FILES))
+            self.assertEqual(set(new) - set(old), {MISSION_FILE})
+            self.assertEqual(new["SkirmishAI.dll"], old["SkirmishAI.dll"])
+
     def test_swaps_players_while_preserving_factions_and_custom_starts(self):
         args = Namespace(game="Beyond All Reason test", seed=12345, baseline=True, minutes=5)
         for side in (0, 1):

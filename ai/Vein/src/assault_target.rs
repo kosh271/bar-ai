@@ -19,12 +19,15 @@ pub struct EconomyAsset {
     pub value: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TargetSource {
     KnownEconomy,
     StartBox,
     ExpectedStart,
     WiderSearch,
+    /// Station near one of our units or a strongpoint to protect it.
+    Screen,
+    Regroup,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -38,6 +41,7 @@ pub enum Probe {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AssaultTarget {
     pub point: Point,
+    /// The enemy unit for known economy, our own for screening, else `None`.
     pub unit: Option<UnitId>,
     pub probe: Option<Probe>,
     /// Observed economic value for a known objective and metal income for a prospect.
@@ -49,8 +53,6 @@ pub struct AssaultTarget {
 /// references and scalar values, leaving the potentially large map in place.
 #[derive(Clone, Copy)]
 pub struct TargetSearch<'a> {
-    pub assets: &'a [EconomyAsset],
-    pub base_known: bool,
     pub starts: &'a [EnemyStartBox],
     pub expected: &'a [Point],
     pub clusters: &'a [Cluster],
@@ -138,7 +140,7 @@ pub fn find_juicy_target(
     best
 }
 
-fn search_prospects(
+pub fn search_prospects(
     search: &TargetSearch<'_>,
     eligible: impl Fn(Point, TargetSource) -> bool,
 ) -> Option<AssaultTarget> {
@@ -248,21 +250,6 @@ fn search_prospects(
     })
 }
 
-/// A public start box is a search area. Only observed economy groups produce
-/// a concrete target unit.
-pub fn select_assault_target(
-    search: TargetSearch<'_>,
-    reachable: impl Fn(Point, TargetSource) -> bool,
-    attackable: impl Fn(&EconomyAsset) -> bool,
-) -> Option<AssaultTarget> {
-    if search.base_known {
-        if let Some(target) = find_juicy_target(search.assets, search.origin, attackable) {
-            return Some(target);
-        }
-    }
-    search_prospects(&search, reachable)
-}
-
 /// Precompute a bounded second search for asymmetric spawns. First check
 /// the two axis reflections of our own start. The original prediction is
 /// usually a 180-degree rotation, which is wrong on some multiplayer maps.
@@ -318,21 +305,14 @@ pub fn wider_search(home: Point, size: Point, deposits: &[Deposit]) -> Vec<Point
     points
 }
 
-/// After all reachable start probes have been checked, follow any observed
-/// economy. Otherwise spread squads across the remaining search points.
+/// Spread scouts across wider search points after nearer probes are exhausted.
 /// Preserve the active probe so a new scout cannot redirect a moving squad.
 pub fn continue_search(
     search: TargetSearch<'_>,
     sectors: &[Point],
     squad: u32,
     eligible: impl Fn(Point) -> bool,
-    attackable: impl Fn(&EconomyAsset) -> bool,
 ) -> Option<AssaultTarget> {
-    if !search.base_known {
-        if let Some(target) = find_juicy_target(search.assets, search.origin, attackable) {
-            return Some(target);
-        }
-    }
     let objective = |index: usize, point: Point| AssaultTarget {
         point,
         unit: None,
@@ -402,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn searches_a_valid_start_box_before_enemy_economy_is_known() {
+    fn scout_can_search_a_public_start_box_with_known_economy_elsewhere() {
         let assets = [EconomyAsset {
             unit: 7,
             point: point(50.0, 50.0),
@@ -432,11 +412,9 @@ mod tests {
                 speed: 36.0,
             },
         );
-        let search = |known, eligible: fn(Point, TargetSource) -> bool| {
-            select_assault_target(
-                TargetSearch {
-                    assets: &assets,
-                    base_known: known,
+        let search = |eligible: fn(Point, TargetSource) -> bool| {
+            search_prospects(
+                &TargetSearch {
                     starts: &[EnemyStartBox {
                         min: point(500.0, 500.0),
                         max: point(800.0, 800.0),
@@ -449,23 +427,21 @@ mod tests {
                     active: None,
                 },
                 eligible,
-                |asset| eligible(asset.point, TargetSource::KnownEconomy),
             )
             .unwrap()
         };
-        let probe = search(false, |_, _| true);
+        let probe = search(|_, _| true);
         assert_eq!(probe.source, TargetSource::StartBox);
         assert_eq!(probe.unit, None);
         assert_eq!(probe.point, spots[1].point);
         assert_eq!(probe.value, 7.0);
         assert_eq!(
-            search(true, |_, source| source == TargetSource::KnownEconomy).unit,
+            find_juicy_target(&assets, point(0.0, 0.0), |_| true)
+                .unwrap()
+                .unit,
             Some(7)
         );
-        assert_eq!(
-            search(false, |point, _| point.x != 620.0).point,
-            spots[0].point
-        );
+        assert_eq!(search(|point, _| point.x != 620.0).point, spots[0].point);
     }
 
     #[test]
@@ -509,10 +485,8 @@ mod tests {
         for starts in [box_area.as_slice(), &[]] {
             let mut scouted = BTreeSet::new();
             let select = |scouted: &BTreeSet<Probe>, active, origin| {
-                select_assault_target(
-                    TargetSearch {
-                        assets: &[],
-                        base_known: false,
+                search_prospects(
+                    &TargetSearch {
                         starts,
                         expected: &[spots[2].point],
                         clusters: &fields,
@@ -522,7 +496,6 @@ mod tests {
                         active,
                     },
                     |_, _| true,
-                    |_| true,
                 )
                 .unwrap()
             };
@@ -569,8 +542,6 @@ mod tests {
             },
         );
         let search = TargetSearch {
-            assets: &[],
-            base_known: false,
             starts: &[],
             expected: &[point(3_200.0, 3_200.0)],
             clusters: &fields,
@@ -579,7 +550,7 @@ mod tests {
             scouted: &BTreeSet::new(),
             active: None,
         };
-        assert!(select_assault_target(search, |point, _| point.x < 1000.0, |_| true).is_none());
+        assert!(search_prospects(&search, |point, _| point.x < 1000.0).is_none());
     }
 
     #[test]
@@ -612,8 +583,6 @@ mod tests {
         assert!(sectors.iter().all(|&p| p.distance(home) > 800.0));
         let cleared = BTreeSet::from([Probe::ExpectedStart(0)]);
         let search = TargetSearch {
-            assets: &[],
-            base_known: false,
             starts: &[],
             expected: &[point(5600.0, 4300.0)],
             clusters: &[],
@@ -622,18 +591,18 @@ mod tests {
             scouted: &cleared,
             active: None,
         };
-        assert!(select_assault_target(search, |_, _| true, |_| true).is_none());
-        let first = continue_search(search, &sectors, 1, |_| true, |_| true).unwrap();
-        let second = continue_search(search, &sectors, 2, |_| true, |_| true).unwrap();
+        assert!(search_prospects(&search, |_, _| true).is_none());
+        let first = continue_search(search, &sectors, 1, |_| true).unwrap();
+        let second = continue_search(search, &sectors, 2, |_| true).unwrap();
         assert_ne!(first.probe, second.probe);
         let underway = TargetSearch {
             active: second.probe,
             ..search
         };
         assert_eq!(
-            continue_search(underway, &sectors, 1, |_| true, |_| true),
+            continue_search(underway, &sectors, 1, |_| true),
             Some(second)
         );
-        assert!(continue_search(search, &sectors, 1, |_| false, |_| true).is_none());
+        assert!(continue_search(search, &sectors, 1, |_| false).is_none());
     }
 }

@@ -6,7 +6,7 @@
 
 use crate::native::{DefId, Native};
 use crate::strategy::Point;
-use crate::terrain::Terrain;
+use crate::terrain::{Hull, Terrain};
 use std::collections::BTreeMap;
 
 /// Build one region map per unit definition on first use. None is cached
@@ -30,15 +30,9 @@ impl RegionCache {
             self.by_definition
                 .entry(def)
                 .or_insert_with(|| {
-                    let naval = ai.movement_class(def)? == 3;
+                    let hull = Hull::from_class(ai.movement_class(def)?);
                     let movement = ai.movement_limits(def)?;
-                    Some(terrain.components(|cell| {
-                        if naval {
-                            terrain.water_at_least(cell, movement.max_depth)
-                        } else {
-                            terrain.passable(cell, movement)
-                        }
-                    }))
+                    Some(terrain.components(|cell| terrain.traversable(cell, hull, movement)))
                 })
                 .as_deref()
         });

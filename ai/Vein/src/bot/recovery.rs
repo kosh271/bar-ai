@@ -129,7 +129,7 @@ impl Survey {
                 continue;
             }
             let plan = self
-                .plan_factory(ai, world, builder, def, task, &self.reserved_exits())
+                .plan_factory(ai, world, builder, def, task, &[])
                 .filter(|order| order.target == Some(unit.id));
             if self.issue_one(ai, builder, plan, frame, decision_id, tracer) {
                 return true;

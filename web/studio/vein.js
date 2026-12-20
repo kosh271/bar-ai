@@ -1012,7 +1012,7 @@
                 ["Energy", `${(e.energy || 0).toFixed(0)} / ${(e.energy_capacity || 0).toFixed(0)} (+${(e.energy_income || 0).toFixed(1)} / -${(e.energy_usage || 0).toFixed(1)})`],
                 ["Flags", `low_power=${Boolean(e.low_power)} · needs_power=${Boolean(e.needs_power)}`],
                 ["Targets", `workers=${e.workers_target} · towers=${e.tower_limit} · conv=${e.converter_limit} · force=${e.force_limit}`],
-                ["Strategy", `opening=${s.opening} · hostile_dist=${Math.round(s.hostile_distance || 0)} · tech_slope=${(s.tech_slope || 0).toFixed(2)} · tech_frame=${s.tech_frame}`],
+                ["Strategy", `opening=${s.opening} · hostile_dist=${Math.round(s.hostile_distance || 0)} · tech_slope=${(s.tech_slope || 0).toFixed(2)} · pressure=${(s.military_pressure || 0).toFixed(2)} · tech=${s.tech_approved ? "go" : (s.tech_score || 0).toFixed(2)}`],
                 ["Air Gate", s.air_eval ? `score=${Number(s.air_eval.score).toFixed(2)} · t2_ready=${s.air_eval.starting_t2_ready} · mex=${s.air_eval.completed_t2_mexes}/${s.air_eval.initial_deposit_count}` : `air_started=${Boolean(s.air_started)}`],
             ]) {
                 const card = element("div", "vein-kpi-card");
