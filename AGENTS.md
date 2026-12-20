@@ -44,6 +44,7 @@
 4. **Source-preserving edits:** BARbarIAn configs use JSONC (comments + trailing commas) and AngelScript (`.as`). `web/studio/config.js`, `scripts.js`, and `openings.js` edit targeted spans in the original text so comments, formatting, and unrecognized constructs are never silently discarded.
 5. **Single engine operation slot:** `MatchService` coordinates scans, test-match queues, tournaments, and parameter sweeps through a shared operation lock and resource-capped parallelism (`app/system_capacity.py`). Respect cooperative cancellation and artifact cleanup leases (`app/studio_storage.py`).
 6. **MCP & HTTP parity:** `app/studio_mcp.py` is a thin client over a running Studio server's HTTP API (fetching `WORKSHOP_TOKEN` from `/session.js` and maintaining a heartbeat). When changing HTTP endpoints or payloads used by MCP, keep `app/studio_mcp.py`, `docs/mcp.md`, and `tests/test_studio_mcp*.py` in sync.
+7. **Build retention:** Keep at most five completed, reusable native builds per AI across all local experiment build directories. Count explicitly requested checkpoints toward the five and retire the oldest unpinned outputs after each build. Remove disposable staging files after successful, failed, and cancelled builds. Protect active jobs, the current project runtime, and installed DLLs during cleanup. Retain source ZIPs, build logs and receipts needed for provenance. Match evidence and replay packages have their own lifecycle.
 
 ## Running Tests
 
