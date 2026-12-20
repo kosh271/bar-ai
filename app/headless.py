@@ -345,11 +345,11 @@ def build_script(map_name: str, game: str, players: list[Player], minutes: int, 
         if start_box in _START_BOX_RECTS:
             ally_fields.update(_START_BOX_RECTS[start_box][ally])
         lines.append(_section(f"ALLYTEAM{ally}", ally_fields))
-    options = {
+    options: dict[str, str | int | float] = {
         "MinSpeed": 20, "MaxSpeed": 20, "experimentallegionfaction": 1,
         "debugcommands": f"{minutes * 60 * 30}:quitforce",
     }
-    if extra_units:
+    if extra_units or (start_options and start_options.get("extra_units")):
         options["experimentalextraunits"] = 1
     if start_options is not None:
         options.update({
@@ -358,6 +358,19 @@ def build_script(map_name: str, game: str, players: list[Player], minutes: int, 
             "quick_start": "enabled" if start_options["starter_base"] else "disabled",
             "commanderbuildersenabled": "enabled" if start_options["build_turret"] else "disabled",
         })
+        if start_options.get("deathmode"):
+            options["deathmode"] = _value(start_options["deathmode"])
+        if start_options.get("tweakdefs"):
+            options["tweakdefs"] = _value(start_options["tweakdefs"])
+        if start_options.get("tweakunits"):
+            options["tweakunits"] = _value(start_options["tweakunits"])
+        for k, v in (start_options.get("modoptions") or {}).items():
+            if type(v) is bool:
+                options[k] = 1 if v else 0
+            elif type(v) is str:
+                options[k] = _value(v)
+            else:
+                options[k] = v
     lines.append(_section("MODOPTIONS", options))
     return "\n".join([*lines, "}", ""])
 

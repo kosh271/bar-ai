@@ -1155,6 +1155,24 @@ class StudioServerTests(unittest.TestCase):
         invalid = {"tournament": {**draft, "start_options": {**start_options, "start_box": "invalid"}}}
         self.assertEqual(self._request("/api/preferences", method="POST", body=invalid)[0], 400)
 
+    def test_match_presets_endpoint_returns_vibes_preset(self):
+        status, body, _ = self._request("/api/match/presets")
+        self.assertEqual(status, 200)
+        presets = body["presets"]
+        ids = [p["id"] for p in presets]
+        self.assertIn("vibes", ids)
+        vibes = next(p for p in presets if p["id"] == "vibes")
+        self.assertEqual(vibes["label"], "Vibes")
+        self.assertEqual(vibes["default_button_label"], "Vibes default")
+        self.assertIn("mod_option_fields", vibes)
+        self.assertEqual(vibes["start_options"]["deathmode"], "com")
+        self.assertEqual(vibes["start_options"]["start_box"], "default")
+        self.assertTrue(vibes["start_options"]["extra_units"])
+        self.assertTrue(vibes["start_options"]["tweakdefs"])
+        self.assertTrue(vibes["start_options"]["tweakunits"])
+        self.assertEqual(vibes["mod_option_fields"]["deathmode"], "com")
+        self.assertTrue(vibes["mod_option_fields"]["extra_units"])
+
     def test_closing_one_tab_keeps_server_open_until_last_tab_closes(self):
         with (
             patch.object(self.server, "_schedule_client_expiry_locked"),

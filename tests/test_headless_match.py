@@ -203,6 +203,71 @@ class HeadlessMatchTests(unittest.TestCase):
         with self.assertRaises(MatchError):
             headless.build_script("Map", "Game", self.players, 5, start_options={**base, "start_box": "diagonal"})
 
+    def test_custom_match_preset_and_tweak_modoptions(self):
+        import base64
+        from pathlib import Path
+        from app import match_presets, settings
+
+        preset = match_presets.get_match_preset("vibes")
+        self.assertEqual(preset["label"], "Vibes")
+        self.assertEqual(preset["default_button_label"], "Vibes default")
+        self.assertIn("mod_option_fields", preset)
+        options = preset["start_options"]
+        settings.validate_start_options(options)
+        script = headless.build_script("Special Creek 1.0", "Game", self.players, 5, start_options=options)
+        self.assertIn("StartPosType=0;", script)
+        self.assertIn("deathmode=com;", script)
+        self.assertIn("experimentallegionfaction=1;", script)
+        self.assertIn("experimentalextraunits=1;", script)
+        self.assertIn(f"tweakdefs={options['tweakdefs']};", script)
+        self.assertIn(f"tweakunits={options['tweakunits']};", script)
+        self.assertIn("proposed_unit_reworks=1;", script)
+        self.assertIn("naval_balance_tweaks=1;", script)
+        self.assertNotIn("startmetalstorage", options["modoptions"])
+        self.assertNotIn("startenergystorage", options["modoptions"])
+
+        # Verify formatted ASCII preset files exist and match their base64 headers
+        presets_dir = Path(__file__).resolve().parent.parent / "app" / "mod_presets"
+        for filename in ("vibes_tweakunits.lua", "vibes_tweakdefs.lua"):
+            path = presets_dir / filename
+            raw = path.read_text(encoding="ascii")
+            self.assertIn("-- BEGIN BASE64", raw)
+            self.assertIn("-- END BASE64", raw)
+            b64 = match_presets.load_mod_preset_base64(filename)
+            decoded = base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4)).decode("ascii")
+            body = raw.split("-- Formatted Lua source below", 1)[1].split("\n", 1)[1]
+            # Whitespace-insensitive check guarantees formatted body matches encoded Lua
+            self.assertEqual("".join(decoded.split()), "".join(body.split()), f"Mismatch in {filename}")
+
+        # Verify tweakunits bug fixes and cleanups
+        tu_b64 = options["tweakunits"]
+        tu_lua = base64.urlsafe_b64decode(tu_b64 + "=" * (-len(tu_b64) % 4)).decode("ascii")
+        self.assertIn("droneairtime=60", tu_lua)
+        self.assertIn("shield_power=750", tu_lua)
+        self.assertIn("power=750", tu_lua)
+        self.assertIn('soundstart="lghthvy1"', tu_lua)
+        self.assertNotIn("energyupkeep", tu_lua)
+        self.assertNotIn("tehlit3", tu_lua)
+        self.assertNotIn("energypershot=200", tu_lua)
+
+        # Ensure deep copy isolation
+        preset2 = match_presets.get_match_preset("vibes")
+        options["modoptions"]["proposed_unit_reworks"] = 0
+        self.assertEqual(preset2["start_options"]["modoptions"]["proposed_unit_reworks"], 1)
+
+        base = {"starting_metal": 2000, "starting_energy": 5000, "starter_base": False, "build_turret": True}
+        for bad in (
+            {**base, "deathmode": "invalid"},
+            {**base, "tweakdefs": "not base64;bad"},
+            {**base, "tweakunits": "abc\ndef"},
+            {**base, "modoptions": {"debugcommands": "0:quitforce"}},
+            {**base, "modoptions": {"bad-key": 1}},
+            {**base, "modoptions": {"custom": "a;b"}},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(MatchError):
+                    headless.build_script("Map", "Game", self.players, 5, start_options=bad)
+
     def test_match_telemetry_associates_startup_and_explicit_team_events(self):
         log = r"""
 [t=00:00:08.800001][f=-000001] Skirmish AI <AI-1>: Load script: LuaRules\Configs\BARb\stable\script\hard\main.as

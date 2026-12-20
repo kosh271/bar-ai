@@ -23,9 +23,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 from . import (
-    cpp_workspace, discovery, game_sources, installation, legacy_native, native_build, native_runtime,
-    profile_exchange, profile_text, project_archive, project_history, projects, replay_analysis,
-    rust_build, rust_workspace, unit_icons,
+    cpp_workspace, discovery, game_sources, installation, legacy_native, match_presets, native_build,
+    native_runtime, profile_exchange, profile_text, project_archive, project_history, projects,
+    replay_analysis, rust_build, rust_workspace, unit_icons,
 )
 from .headless import MatchError
 from .settings import (Settings, SettingsError, load_settings, load_studio_preferences, save_settings,
@@ -398,6 +398,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     ))
                 except Exception as error:
                     return self._handle_error(error)
+            if parsed.path == "/api/match/presets" and not parsed.query:
+                return self._json(200, {"presets": match_presets.list_match_presets()})
             if parsed.path == "/api/match/history":
                 try:
                     query = (

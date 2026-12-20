@@ -212,6 +212,11 @@ def create_server(studio: StudioClient):
         start_box: Literal[
             "default", "north_south", "east_west", "nw_se", "ne_sw", "random", "full_map"
         ] | None = None
+        extra_units: bool | None = None
+        deathmode: Literal["killall", "com", "neverend"] | None = None
+        tweakdefs: str | None = Field(default=None, max_length=65_536)
+        tweakunits: str | None = Field(default=None, max_length=65_536)
+        modoptions: dict[str, str | int | float | bool] | None = None
 
     class CohortSpec(BaseModel):
         model_config = ConfigDict(extra="forbid", strict=True)

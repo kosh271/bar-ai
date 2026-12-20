@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import tempfile
@@ -31,8 +32,21 @@ START_BOX_MODES = (
     "random",
     "full_map",
 )
+DEATH_MODES = ("killall", "com", "neverend")
+MAX_TWEAK_LENGTH = 65536
+MAX_CUSTOM_MODOPTIONS = 64
+MAX_MODOPTION_VALUE_LENGTH = 256
+_TWEAK_RE = re.compile(r"^[A-Za-z0-9_\-+=]*$")
+_MODOPTION_KEY_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+_RESERVED_MODOPTION_KEYS = frozenset({
+    "debugcommands", "minspeed", "maxspeed", "tweakdefs", "tweakunits",
+    "deathmode", "startmetal", "startenergy", "quick_start",
+    "commanderbuildersenabled", "experimentallegionfaction",
+})
 _START_OPTION_REQUIRED = frozenset(QUICKSTART_DEFAULTS)
-_START_OPTION_ALLOWED = _START_OPTION_REQUIRED | {"start_box"}
+_START_OPTION_ALLOWED = _START_OPTION_REQUIRED | {
+    "start_box", "extra_units", "deathmode", "tweakdefs", "tweakunits", "modoptions",
+}
 
 
 def validate_start_options(options: object) -> None:
@@ -47,6 +61,39 @@ def validate_start_options(options: object) -> None:
         type(options["start_box"]) is not str or options["start_box"] not in START_BOX_MODES
     ):
         raise SettingsError("Choose a valid start box configuration.")
+    if "extra_units" in options and type(options["extra_units"]) is not bool:
+        raise SettingsError("Extra units must be on or off.")
+    if "deathmode" in options and (
+        type(options["deathmode"]) is not str or options["deathmode"] not in DEATH_MODES
+    ):
+        raise SettingsError("Choose a valid death mode (killall, com, or neverend).")
+    for key in ("tweakdefs", "tweakunits"):
+        if key in options:
+            val = options[key]
+            if type(val) is not str or len(val) > MAX_TWEAK_LENGTH or not _TWEAK_RE.fullmatch(val):
+                raise SettingsError(f"{key} must be a base64 string up to {MAX_TWEAK_LENGTH:,} characters.")
+    if "modoptions" in options:
+        custom = options["modoptions"]
+        if not isinstance(custom, dict) or len(custom) > MAX_CUSTOM_MODOPTIONS:
+            raise SettingsError(f"modoptions must be an object with at most {MAX_CUSTOM_MODOPTIONS} entries.")
+        for k, v in custom.items():
+            if type(k) is not str or not _MODOPTION_KEY_RE.fullmatch(k):
+                raise SettingsError(f"Invalid modoption key: {k!r}.")
+            if k.lower() in _RESERVED_MODOPTION_KEYS:
+                raise SettingsError(f"Modoption key {k!r} is managed by Studio and cannot be overridden here.")
+            if type(v) is bool:
+                continue
+            if type(v) is int:
+                continue
+            if type(v) is float:
+                if not math.isfinite(v):
+                    raise SettingsError(f"Modoption {k!r} must be a finite number.")
+                continue
+            if type(v) is str:
+                if len(v) > MAX_MODOPTION_VALUE_LENGTH or any(c in v for c in ";\r\n[]{}"):
+                    raise SettingsError(f"Invalid value for modoption {k!r}.")
+                continue
+            raise SettingsError(f"Modoption {k!r} must be a string, number, or boolean.")
 
 
 @dataclass(frozen=True)

@@ -16,6 +16,15 @@ const START_BOX_OPTIONS = Object.freeze([
     ["full_map", "Full map", "Allow both sides to spawn anywhere on the map."],
 ]);
 const START_BOX_LABELS = new Map(START_BOX_OPTIONS.map(([value, label]) => [value, label]));
+const DEATH_MODE_OPTIONS = Object.freeze([
+    ["killall", "Kill all", "A side loses when all of its units are destroyed."],
+    ["com", "Commander ends", "A team loses when its commander is destroyed."],
+    ["neverend", "Never end", "Disable automatic defeat checks."],
+]);
+const DEATH_MODE_LABELS = new Map(DEATH_MODE_OPTIONS.map(([value, label]) => [value, label]));
+const CUSTOM_START_DEFAULTS = Object.freeze({
+    extra_units: false, deathmode: "killall", tweakdefs: "", tweakunits: "", modoptions: {}
+});
 const DEFAULT_START_OPTIONS = Object.freeze({...QUICKSTART_DEFAULTS, start_box: "default"});
 const state = {
     projects: [], projectIssues: [], project: "", profile: "", files: [], page: "overview",
@@ -28,7 +37,7 @@ const state = {
         content: null, cached: false, cacheKey: "", cacheError: "", game: "", map: "",
         first: "", second: "", faction1: "Armada", faction2: "Cortex",
         side1: [], side2: [], seriesGames: 1, swapSides: false, seriesMaps: [], factionPairs: [],
-        minutes: 120, skip: false, startOptions: DEFAULT_START_OPTIONS, snapshot: null, statusError: "", capacity: null,
+        minutes: 120, skip: false, startOptions: DEFAULT_START_OPTIONS, presets: [], snapshot: null, statusError: "", capacity: null,
         history: [], historyOffset: 0, historyNext: null, historyTotalEntries: 0, historyTotalRuns: 0,
         historyTotalBytes: 0, deletingHistory: false,
         historyFilters: {project: "", profile: "", map: "", checkpoint: ""}, historyError: ""
@@ -315,6 +324,12 @@ async function refreshState(project, profile, {deferSelection = false} = {}) {
     setSettings(data.settings);
     await loadIconStatus();
     state.defaultBarRoot = data.default_bar_root || "";
+    try {
+        const presetData = await api("/api/match/presets");
+        state.match.presets = Array.isArray(presetData?.presets) ? presetData.presets : [];
+    } catch {
+        state.match.presets = [];
+    }
     await loadCachedMatchContent();
     if (deferSelection) return workspaceSelection(project, profile);
     selectWorkspace(project, profile);
@@ -3687,15 +3702,178 @@ function gameParallelControl() {
     return control;
 }
 
+function formatModoptionsText(modoptions) {
+    if (!modoptions || typeof modoptions !== "object") return "";
+    return Object.entries(modoptions).map(([k, v]) => `${k}=${v}`).join("\n");
+}
+
+function parseModoptionsText(text) {
+    const result = {};
+    const lines = String(text || "").split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i].trim();
+        if (!line || line.startsWith("#")) continue;
+        const eq = line.indexOf("=");
+        if (eq <= 0) throw new Error(`Line ${i + 1}: expected key=value.`);
+        const key = line.slice(0, eq).trim();
+        const raw = line.slice(eq + 1).trim();
+        if (!/^[A-Za-z0-9_]{1,64}$/.test(key)) throw new Error(`Line ${i + 1}: invalid key "${key}".`);
+        if (raw === "true") result[key] = true;
+        else if (raw === "false") result[key] = false;
+        else if (/^-?\d+$/.test(raw)) result[key] = Number.parseInt(raw, 10);
+        else if (/^-?\d+\.\d+$/.test(raw)) result[key] = Number.parseFloat(raw);
+        else result[key] = raw;
+    }
+    return result;
+}
+
+function normalizeStartOptions(raw) {
+    const out = {
+        starting_metal: raw.starting_metal,
+        starting_energy: raw.starting_energy,
+        starter_base: Boolean(raw.starter_base),
+        build_turret: Boolean(raw.build_turret),
+        start_box: raw.start_box || "default",
+    };
+    if (raw.extra_units === true) out.extra_units = true;
+    if (raw.deathmode && raw.deathmode !== "killall") out.deathmode = raw.deathmode;
+    if (raw.tweakdefs && String(raw.tweakdefs).trim()) out.tweakdefs = String(raw.tweakdefs).trim();
+    if (raw.tweakunits && String(raw.tweakunits).trim()) out.tweakunits = String(raw.tweakunits).trim();
+    if (raw.modoptions && Object.keys(raw.modoptions).length) out.modoptions = {...raw.modoptions};
+    return out;
+}
+
+function getPresetModOptionFields(preset) {
+    if (!preset) return {...CUSTOM_START_DEFAULTS, modoptions: {}};
+    const source = preset.mod_option_fields || preset.start_options || {};
+    return {
+        extra_units: Boolean(source.extra_units),
+        deathmode: source.deathmode || "killall",
+        tweakdefs: source.tweakdefs ? String(source.tweakdefs).trim() : "",
+        tweakunits: source.tweakunits ? String(source.tweakunits).trim() : "",
+        modoptions: source.modoptions && typeof source.modoptions === "object" ? {...source.modoptions} : {},
+    };
+}
+
+function modOptionsMapsEqual(a, b) {
+    const mapA = a && typeof a === "object" ? a : {};
+    const mapB = b && typeof b === "object" ? b : {};
+    const keysA = Object.keys(mapA);
+    const keysB = Object.keys(mapB);
+    if (keysA.length !== keysB.length) return false;
+    for (const key of keysA) {
+        if (!Object.prototype.hasOwnProperty.call(mapB, key)) return false;
+        const va = mapA[key], vb = mapB[key];
+        if (va === vb) continue;
+        if (String(va) !== String(vb)) return false;
+    }
+    return true;
+}
+
+function modOptionsMatchPreset(options, preset) {
+    if (!options || !preset) return false;
+    const f = getPresetModOptionFields(preset);
+    return (
+        Boolean(options.extra_units) === f.extra_units &&
+        (options.deathmode || "killall") === f.deathmode &&
+        String(options.tweakdefs || "").trim() === f.tweakdefs &&
+        String(options.tweakunits || "").trim() === f.tweakunits &&
+        modOptionsMapsEqual(options.modoptions, f.modoptions)
+    );
+}
+
+function hasCustomModOptions(options) {
+    if (!options) return false;
+    return Boolean(
+        options.extra_units ||
+        (options.deathmode && options.deathmode !== "killall") ||
+        String(options.tweakdefs || "").trim() ||
+        String(options.tweakunits || "").trim() ||
+        (options.modoptions && typeof options.modoptions === "object" && Object.keys(options.modoptions).length)
+    );
+}
+
+function detectModOptionsMode(options, presets) {
+    for (const preset of presets || []) {
+        if (modOptionsMatchPreset(options, preset)) return preset.id;
+    }
+    return hasCustomModOptions(options) ? "custom" : "none";
+}
+
+async function copyTextToClipboard(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        try {
+            await navigator.clipboard.writeText(text);
+            return;
+        } catch (_err) {
+            // Fall through to execCommand fallback
+        }
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-1000px";
+    ta.style.opacity = "0";
+    document.body.append(ta);
+    ta.select();
+    try {
+        if (!document.execCommand("copy")) {
+            throw new Error("Could not copy text to clipboard.");
+        }
+    } finally {
+        ta.remove();
+    }
+}
+
 function startingConditions(options, changed) {
-    options = {...DEFAULT_START_OPTIONS, ...options};
+    options = {...DEFAULT_START_OPTIONS, ...CUSTOM_START_DEFAULTS, ...options};
+    options.modoptions = options.modoptions ? {...options.modoptions} : {};
+    const presets = state.match.presets || [];
     const fields = element("fieldset", "match-start-options");
     const startFields = element("div", "row");
     const resourceInputs = new Map();
     const toggleInputs = new Map();
+    let modOptionsSelect = null;
+    let copyRow = null;
+    let copyTweakUnitsBtn = null;
+    let copyTweakDefsBtn = null;
+    function syncModOptionsSelect() {
+        if (!modOptionsSelect) return;
+        const mode = detectModOptionsMode(options, presets);
+        let customOption = modOptionsSelect.querySelector('option[value="custom"]');
+        if (mode === "custom") {
+            if (!customOption) {
+                customOption = document.createElement("option");
+                customOption.value = "custom";
+                customOption.textContent = "Custom";
+                customOption.disabled = true;
+                modOptionsSelect.append(customOption);
+            }
+        } else if (customOption) {
+            customOption.remove();
+        }
+        modOptionsSelect.value = mode;
+        const showVibesCopy = mode === "vibes";
+        const showUnits = showVibesCopy && Boolean(options.tweakunits);
+        const showDefs = showVibesCopy && Boolean(options.tweakdefs);
+        if (copyTweakUnitsBtn) {
+            copyTweakUnitsBtn.classList.toggle("hidden", !showUnits);
+        }
+        if (copyTweakDefsBtn) {
+            copyTweakDefsBtn.classList.toggle("hidden", !showDefs);
+        }
+        if (copyRow) {
+            copyRow.classList.toggle("hidden", !(showUnits || showDefs));
+        }
+    }
+    function emitOptions() {
+        syncModOptionsSelect();
+        changed(normalizeStartOptions(options));
+    }
     function updateStartOption(key, value) {
         options = {...options, [key]: value};
-        changed(options);
+        emitOptions();
     }
     for (const [key, title] of [["starting_metal", "Starting metal"], ["starting_energy", "Starting energy"]]) {
         const label = element("label", "field", title), input = element("input");
@@ -3731,41 +3909,217 @@ function startingConditions(options, changed) {
     );
     const startBoxSelect = startBoxField.querySelector("select");
     startFields.append(startBoxField);
-    fields.append(element("legend", "", "Starting conditions"), startFields,
-        button("Apply Quickstart defaults", () => {
-            for (const [key, input] of resourceInputs) input.value = QUICKSTART_DEFAULTS[key];
-            for (const [key, input] of toggleInputs) input.checked = QUICKSTART_DEFAULTS[key];
-            options = {...options, ...QUICKSTART_DEFAULTS};
-            changed(options);
-        }),
+
+    const modOptionChoices = [["none", "None"], ...presets.map(p => [p.id, p.label])];
+    const modOptionHelp = [
+        ["None", "Use standard BAR rules without custom tweakdefs, tweakunits, extra units, or replay modoptions."],
+        ...presets.map(p => [p.label, p.description || `Apply ${p.label} mod options.`]),
+    ];
+    const modOptionsField = dropdown(
+        "Mod Options",
+        modOptionChoices,
+        "none",
+        value => {
+            if (value === "none") {
+                applyValues({...options, ...CUSTOM_START_DEFAULTS, modoptions: {}});
+                emitOptions();
+                return;
+            }
+            const preset = presets.find(p => p.id === value);
+            if (!preset) return;
+            const modFields = getPresetModOptionFields(preset);
+            applyValues({...options, ...modFields});
+            customDetails.open = true;
+            emitOptions();
+        },
+        modOptionHelp
+    );
+    modOptionsSelect = modOptionsField.querySelector("select");
+    startFields.append(modOptionsField);
+
+    // Custom tweaks & modoptions disclosure
+    const customDetails = element("details", "custom-modoptions");
+    if (hasCustomModOptions(options)) {
+        customDetails.open = true;
+    }
+    customDetails.append(element("summary", "", "Custom tweaks & modoptions"));
+    const customRow = element("div", "row");
+    const deathModeField = dropdown(
+        "Death mode",
+        DEATH_MODE_OPTIONS.map(([value, label]) => [value, label]),
+        options.deathmode || "killall",
+        value => updateStartOption("deathmode", value),
+        DEATH_MODE_OPTIONS.map(([, label, text]) => [label, text])
+    );
+    const deathModeSelect = deathModeField.querySelector("select");
+    customRow.append(deathModeField);
+    const extraLabel = element("label", "field", "Extra units"), extraInput = element("input");
+    extraInput.type = "checkbox"; extraInput.checked = Boolean(options.extra_units);
+    describeControl(extraInput, "Enable experimentalextraunits modoption.");
+    extraInput.addEventListener("change", () => updateStartOption("extra_units", extraInput.checked));
+    extraLabel.append(extraInput);
+    customRow.append(extraLabel);
+    customDetails.append(customRow);
+
+    function makeCopyTweakButton(label, getValue, copiedMessage, helpText) {
+        let timer = null;
+        const btn = button(label, async () => {
+            const value = String(getValue() || "").trim();
+            if (!value) return;
+            try {
+                await copyTextToClipboard(value);
+                message(copiedMessage);
+                btn.textContent = "Copied!";
+                if (timer) clearTimeout(timer);
+                timer = setTimeout(() => { btn.textContent = label; timer = null; }, 1500);
+            } catch (error) {
+                message(errorText(error), true);
+            }
+        });
+        describeControl(btn, helpText);
+        return btn;
+    }
+    copyRow = element("div", "row");
+    copyTweakUnitsBtn = makeCopyTweakButton(
+        "Copy tweakunits (base64)",
+        () => options.tweakunits,
+        "Tweakunits base64 copied.",
+        "Copy the URL-safe base64 tweakunits string to your clipboard for pasting into BAR."
+    );
+    copyTweakDefsBtn = makeCopyTweakButton(
+        "Copy tweakdefs (base64)",
+        () => options.tweakdefs,
+        "Tweakdefs base64 copied.",
+        "Copy the URL-safe base64 tweakdefs string to your clipboard for pasting into BAR."
+    );
+    copyRow.append(copyTweakUnitsBtn, copyTweakDefsBtn);
+    customDetails.append(copyRow);
+
+    const tdLabel = element("label", "field", "Tweakdefs (base64)");
+    const tdInput = element("textarea");
+    tdInput.rows = 2; tdInput.spellcheck = false; tdInput.value = options.tweakdefs || "";
+    tdInput.addEventListener("change", () => updateStartOption("tweakdefs", tdInput.value.trim()));
+    tdLabel.append(tdInput);
+    const tuLabel = element("label", "field", "Tweakunits (base64)");
+    const tuInput = element("textarea");
+    tuInput.rows = 2; tuInput.spellcheck = false; tuInput.value = options.tweakunits || "";
+    tuInput.addEventListener("change", () => updateStartOption("tweakunits", tuInput.value.trim()));
+    tuLabel.append(tuInput);
+    const moLabel = element("label", "field", "Additional modoptions (key=value per line)");
+    const moInput = element("textarea");
+    moInput.rows = 3; moInput.spellcheck = false; moInput.value = formatModoptionsText(options.modoptions);
+    const moError = element("p", "error hidden", "");
+    moInput.addEventListener("change", () => {
+        try {
+            const parsed = parseModoptionsText(moInput.value);
+            moInput.setCustomValidity("");
+            moError.textContent = ""; moError.classList.add("hidden");
+            updateStartOption("modoptions", parsed);
+        } catch (err) {
+            moInput.setCustomValidity(err.message);
+            moError.textContent = err.message; moError.classList.remove("hidden");
+        }
+    });
+    moLabel.append(moInput);
+    customDetails.append(tdLabel, tuLabel, moLabel, moError);
+
+    function applyValues(next) {
+        options = {...DEFAULT_START_OPTIONS, ...CUSTOM_START_DEFAULTS, ...next};
+        options.modoptions = next?.modoptions ? {...next.modoptions} : {};
+        for (const [key, input] of resourceInputs) input.value = options[key];
+        for (const [key, input] of toggleInputs) input.checked = options[key];
+        startBoxSelect.value = options.start_box || "default";
+        deathModeSelect.value = options.deathmode || "killall";
+        extraInput.checked = Boolean(options.extra_units);
+        tdInput.value = options.tweakdefs || "";
+        tuInput.value = options.tweakunits || "";
+        moInput.value = formatModoptionsText(options.modoptions);
+        moInput.setCustomValidity("");
+        moError.textContent = ""; moError.classList.add("hidden");
+        syncModOptionsSelect();
+    }
+
+    const buttonRow = element("div", "row");
+    buttonRow.append(button("Apply Quickstart defaults", () => {
+        applyValues({...QUICKSTART_DEFAULTS, ...CUSTOM_START_DEFAULTS, start_box: options.start_box || "default"});
+        emitOptions();
+    }));
+    for (const preset of presets) {
+        const label = preset.default_button_label || `${preset.label} default`;
+        const presetBtn = button(label, () => {
+            applyValues({...(preset.start_options || {}), start_box: options.start_box || "default"});
+            customDetails.open = true;
+            emitOptions();
+        });
+        if (preset.description) describeControl(presetBtn, preset.description);
+        buttonRow.append(presetBtn);
+    }
+
+    syncModOptionsSelect();
+
+    fields.append(element("legend", "", "Starting conditions"), startFields, buttonRow, customDetails,
         element("p", "muted", "With Starter base on, BAR deducts up to 800 metal and 400 energy from these amounts."));
     const inputs = [...resourceInputs, ...toggleInputs];
     return {
         fields,
         reset(next) {
-            options = {...DEFAULT_START_OPTIONS, ...next};
-            for (const [key, input] of resourceInputs) input.value = options[key];
-            for (const [key, input] of toggleInputs) input.checked = options[key];
-            startBoxSelect.value = options.start_box || "default";
+            applyValues(next);
         },
         read() {
             if (![...resourceInputs.values()].every(input => input.reportValidity())) return null;
+            let parsedModoptions = {};
+            try {
+                parsedModoptions = parseModoptionsText(moInput.value);
+                moInput.setCustomValidity("");
+                moError.textContent = ""; moError.classList.add("hidden");
+            } catch (err) {
+                moInput.setCustomValidity(err.message);
+                moError.textContent = err.message; moError.classList.remove("hidden");
+                moInput.reportValidity();
+                return null;
+            }
             const values = Object.fromEntries(inputs.map(([key, input]) => [
                 key, input.type === "checkbox" ? input.checked : input.valueAsNumber
             ]));
             values.start_box = startBoxSelect.value || "default";
-            return values;
+            values.extra_units = extraInput.checked;
+            values.deathmode = deathModeSelect.value || "killall";
+            values.tweakdefs = tdInput.value.trim();
+            values.tweakunits = tuInput.value.trim();
+            values.modoptions = parsedModoptions;
+            return normalizeStartOptions(values);
         }
     };
 }
 
 function startingConditionsText(options) {
     if (!options) return "";
-    const {starting_metal, starting_energy, starter_base, build_turret, start_box} = options;
+    const {starting_metal, starting_energy, starter_base, build_turret, start_box,
+        extra_units, deathmode, tweakdefs, tweakunits, modoptions} = options;
     const boxLabel = START_BOX_LABELS.get(start_box || "default") || start_box || "Default";
-    return `${starting_metal.toLocaleString()} metal · ${starting_energy.toLocaleString()} energy · ` +
-        `Starter base ${starter_base ? "on" : "off"} · Base Builder Turret ${build_turret ? "on" : "off"} · ` +
-        `Start boxes: ${boxLabel}`;
+    const parts = [
+        `${starting_metal.toLocaleString()} metal`,
+        `${starting_energy.toLocaleString()} energy`,
+        `Starter base ${starter_base ? "on" : "off"}`,
+        `Base Builder Turret ${build_turret ? "on" : "off"}`,
+        `Start boxes: ${boxLabel}`,
+    ];
+    const presets = state.match.presets || [];
+    const mode = detectModOptionsMode(options, presets);
+    const matchedPreset = presets.find(p => p.id === mode);
+    if (matchedPreset) {
+        parts.push(`Mod Options: ${matchedPreset.label}`);
+    } else {
+        if (deathmode && deathmode !== "killall") {
+            parts.push(`Death mode: ${DEATH_MODE_LABELS.get(deathmode) || deathmode}`);
+        }
+        if (extra_units) parts.push("Extra units");
+        if (tweakdefs) parts.push("Tweakdefs");
+        if (tweakunits) parts.push("Tweakunits");
+        const extraCount = modoptions && typeof modoptions === "object" ? Object.keys(modoptions).length : 0;
+        if (extraCount) parts.push(`${extraCount} modoption${extraCount === 1 ? "" : "s"}`);
+    }
+    return parts.join(" · ");
 }
 
 function matchView(target) {
@@ -4092,7 +4446,7 @@ function matchView(target) {
                         minutes: m.minutes,
                         skip_smoke: m.skip,
                         record_demo: m.recordDemo === true,
-                        extra_units: m.extraUnits === true,
+                        extra_units: m.extraUnits === true || startOptions.extra_units === true,
                         start_options: startOptions,
                     };
                     if ((m.seriesGames || 1) > 1) {

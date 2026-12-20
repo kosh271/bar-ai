@@ -12,7 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from app import studio_matches  # noqa: E402
+from app import match_presets, studio_matches  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -26,8 +26,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--game", default=None, help="Installed game name (defaults to saved preference or BAR $VERSION).")
     parser.add_argument("--minutes", type=int, default=120, help="Simulated game-time limit in minutes.")
     parser.add_argument("--factions", default="Armada", help="Comma-separated factions per side.")
-    parser.add_argument("--starting-metal", type=int, default=2000)
-    parser.add_argument("--starting-energy", type=int, default=5000)
+    parser.add_argument("--preset", default=None, help="Built-in custom match preset id (e.g., vibes).")
+    parser.add_argument("--starting-metal", type=int, default=None)
+    parser.add_argument("--starting-energy", type=int, default=None)
+    parser.add_argument("--start-box", default=None)
+    parser.add_argument("--starter-base", action="store_true", default=None)
+    parser.add_argument("--build-turret", action="store_true", default=None)
+    parser.add_argument("--extra-units", action="store_true", default=None)
     parser.add_argument("--skip-smoke", action="store_true")
     parser.add_argument("--no-demo", action="store_true")
     args = parser.parse_args(argv)
@@ -74,24 +79,40 @@ def main(argv: list[str] | None = None) -> int:
         }
         for f in factions
     ]
-    start_options = {
-        "starting_metal": args.starting_metal,
-        "starting_energy": args.starting_energy,
-        "starter_base": False,
-        "build_turret": False,
-        "start_box": "default",
-    }
+    if args.preset:
+        start_options = match_presets.get_match_preset(args.preset)["start_options"]
+    else:
+        start_options = {
+            "starting_metal": 2000,
+            "starting_energy": 5000,
+            "starter_base": False,
+            "build_turret": False,
+            "start_box": "default",
+        }
+    if args.starting_metal is not None:
+        start_options["starting_metal"] = args.starting_metal
+    if args.starting_energy is not None:
+        start_options["starting_energy"] = args.starting_energy
+    if args.start_box is not None:
+        start_options["start_box"] = args.start_box
+    if args.starter_base is not None:
+        start_options["starter_base"] = args.starter_base
+    if args.build_turret is not None:
+        start_options["build_turret"] = args.build_turret
+    if args.extra_units is not None:
+        start_options["extra_units"] = args.extra_units
 
     svc = studio_matches.MatchService(REPO_ROOT)
     resp = svc.start(
         bar_root,
         engine,
-        args.game,
+        game_name,
         args.map_name,
         players,
         args.minutes,
         skip_smoke=args.skip_smoke,
         record_demo=not args.no_demo,
+        extra_units=bool(start_options.get("extra_units")),
         start_options=start_options,
     )
     print(f"STARTED: {resp.get('id')} version={ai_version} map={args.map_name}", flush=True)

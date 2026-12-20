@@ -69,7 +69,7 @@ Call `get_installed_content` for the exact game, map, AI version, and profile na
 
 For saved results, `list_matches` supports filters for `project`, `profile`, `map_name`, and `checkpoint`. To read `infolog.txt`, `stdout.txt`, or `result.json`, use the game's artifact ID from `logs.run_id` in a queue row or `run_dir` in match history. Pass `next_offset` as `offset` to read the next page of a log or results list.
 
-`start_test_match` and `start_experiment` accept `parallel_games` and `start_options`. The start options specify `starting_metal`, `starting_energy`, `starter_base`, `build_turret`, and an optional `start_box` (`default`, `north_south`, `east_west`, `nw_se`, `ne_sw`, `random`, or `full_map`). Setting parallel capacity to zero stops dispatch of additional games while active games finish. Use `set_parallel_games` with a positive capacity to resume dispatch.
+`start_test_match` and `start_experiment` accept `parallel_games` and `start_options`. The start options specify `starting_metal`, `starting_energy`, `starter_base`, `build_turret`, and optional `start_box` (`default`, `north_south`, `east_west`, `nw_se`, `ne_sw`, `random`, or `full_map`), `extra_units`, `deathmode` (`killall`, `com`, or `neverend`), `tweakdefs`, `tweakunits` (base64 strings), and `modoptions` (extra non-reserved `key: value` modoptions). Setting parallel capacity to zero stops dispatch of additional games while active games finish. Use `set_parallel_games` with a positive capacity to resume dispatch.
 
 ### Run experiments
 

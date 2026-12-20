@@ -2083,7 +2083,7 @@ class MatchService:
             raise headless.MatchError("Provide a source profile and opponent for the sweep.")
         if start_options is not None:
             settings.validate_start_options(start_options)
-            start_options = start_options.copy()
+            start_options = copy.deepcopy(start_options)
         maps, players, sweep = list(maps), copy.deepcopy(players), copy.deepcopy(sweep)
 
         def work() -> tuple[dict, dict, str]:
@@ -2466,7 +2466,7 @@ class MatchService:
             raise headless.MatchError("extra_units must be a boolean.")
         if start_options is not None:
             settings.validate_start_options(start_options)
-            start_options = start_options.copy()
+            start_options = copy.deepcopy(start_options)
         if parallel_games is not None:
             self._validate_parallel_games(parallel_games)
         with self._submission_lock:
