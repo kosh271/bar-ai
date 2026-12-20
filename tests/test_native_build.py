@@ -17,15 +17,23 @@ import zipfile
 
 from app import native_build
 
+_REAL_DOCKER_CAPACITY = native_build._docker_capacity
 
-def _tar(name, data, *, file_type=tarfile.REGTYPE):
+
+def _tar(name, data, *, file_type=tarfile.REGTYPE, extra=()):
     output = io.BytesIO()
     with tarfile.open(fileobj=output, mode="w") as archive:
-        entry = tarfile.TarInfo(name)
-        entry.type = file_type
-        entry.size = len(data)
-        archive.addfile(entry, io.BytesIO(data))
+        for member, contents in ((name, data), *extra):
+            entry = tarfile.TarInfo(member)
+            entry.type = file_type
+            entry.size = len(contents)
+            archive.addfile(entry, io.BytesIO(contents))
     return output.getvalue()
+
+
+def _built(data):
+    """What the compile container returns: the DLL and its unstripped twin."""
+    return _tar("SkirmishAI.dll", data, extra=[(native_build.SYMBOLS, b"unstripped " + data)])
 
 
 class NativeBuildTest(unittest.TestCase):
@@ -37,6 +45,9 @@ class NativeBuildTest(unittest.TestCase):
         self.dll = self.root / "result.dll"
         self.log = self.root / "build.log"
         self.stop = threading.Event()
+        capacity_patcher = patch("app.native_build._docker_capacity", return_value=None)
+        capacity_patcher.start()
+        self.addCleanup(capacity_patcher.stop)
         self._write_source("CircuitAI-pinned/")
 
     def _write_source(self, prefix):
@@ -64,7 +75,7 @@ class NativeBuildTest(unittest.TestCase):
             if "--network=none" in args:
                 limits["result"] = capture_limit
                 self.assertEqual(capture.name, "result.tar")
-                capture.write_bytes(_tar("SkirmishAI.dll", dll_bytes))
+                capture.write_bytes(_built(dll_bytes))
             return 0
 
         with (
@@ -83,7 +94,8 @@ class NativeBuildTest(unittest.TestCase):
         self.assertIn("--user=65534:65534", compile)
         self.assertIn("--read-only", compile)
         self.assertIn("--cpus=4", compile)
-        self.assertIn("--memory=8g", compile)
+        self.assertIn("--memory=8192m", compile)
+        self.assertIn("BUILD_JOBS=4", compile)
         self.assertIn("CCACHE_DISABLE=1", compile)
         self.assertIn("/build/artifacts:rw,exec,nosuid,nodev,mode=1777,size=3g", compile)
         self.assertIn("/tmp:rw,exec,nosuid,nodev,mode=1777,size=512m", compile)
@@ -101,6 +113,8 @@ class NativeBuildTest(unittest.TestCase):
         self.assertEqual(receipt["dll_sha256"], hashlib.sha256(dll_bytes).hexdigest())
         self.assertEqual(receipt["source_sha256"], self.runtime.source_sha256)
         self.assertEqual(receipt["engine_revision"], native_build.ENGINE_REVISION)
+        symbols = self.log.with_name(f"symbols-{receipt['dll_sha256'][:16]}.dll")
+        self.assertEqual(symbols.read_bytes(), b"unstripped " + dll_bytes)
 
     def test_checks_sources_before_starting_docker(self):
         cases = [
@@ -138,9 +152,17 @@ class NativeBuildTest(unittest.TestCase):
                 self.assertIn(image_id, args)
                 self.assertNotIn(native_build.MANAGED_IMAGE, args)
                 self.assertIn("--network=none", args)
-                self.assertEqual(args.count("--mount"), 1)
+                mounts = [args[i + 1] for i, arg in enumerate(args) if arg == "--mount"]
+                self.assertEqual(len(mounts), 2)
+                self.assertTrue(any(mount.endswith("target=/input-source.tar,readonly") for mount in mounts))
+                self.assertIn(
+                    f"type=volume,source={native_build.COMPILER_CACHE_VOLUME},target=/build/cache",
+                    mounts,
+                )
+                self.assertNotIn("CCACHE_DISABLE=1", args)
+                self.assertIn(f"CCACHE_MAXSIZE={native_build.COMPILER_CACHE_MAX_SIZE}", args)
                 self.assertEqual(args[-1], native_build._MANAGED_ENGINE_ARCHIVE)
-                capture.write_bytes(_tar("SkirmishAI.dll", b"validated fixture"))
+                capture.write_bytes(_built(b"validated fixture"))
             return 0
 
         for store, image_id in (("containerd", manifest), ("classic", config)):
@@ -150,7 +172,10 @@ class NativeBuildTest(unittest.TestCase):
                 commands = []
                 for number in range(2):
                     output = self.root / f"{store}-{number}.dll"
-                    native_build.build(self.runtime, output, self.log, stop=self.stop, managed=True, image_cache=cache)
+                    native_build.build(
+                        self.runtime, output, self.log, stop=self.stop,
+                        managed=True, image_cache=cache, compiler_cache=True,
+                    )
                     self.assertTrue(output.is_file())
                 self.assertEqual(sum(args[1:3] == ["buildx", "build"] for args in commands), 1)
                 self.assertEqual([args[1] for args in commands[-2:]], ["image", "run"])
@@ -252,8 +277,14 @@ class NativeBuildTest(unittest.TestCase):
         archive = self.root / "result.tar"
         archive.write_bytes(_tar("SkirmishAI.dll", b"", file_type=tarfile.SYMTYPE))
         with self.assertRaisesRegex(native_build.BuildError, "regular.*SkirmishAI.dll"):
-            native_build._extract_dll(archive, self.dll)
+            native_build._extract_dll(archive, self.dll, self.root / "symbols.dll")
         self.assertFalse(self.dll.exists())
+
+    def test_result_must_include_the_symbol_copy(self):
+        archive = self.root / "result.tar"
+        archive.write_bytes(_tar("SkirmishAI.dll", b"stripped only"))
+        with self.assertRaisesRegex(native_build.BuildError, "symbol copy"):
+            native_build._extract_dll(archive, self.dll, self.root / "symbols.dll")
 
     def test_source_archive_accepts_flat_tree_and_one_wrapper(self):
         for prefix in ("", "CircuitAI-tree/"):
@@ -266,6 +297,54 @@ class NativeBuildTest(unittest.TestCase):
                         {entry.name for entry in archive if entry.isfile()},
                         {"CMakeLists.txt", "src/AIExport.cpp", "data/AIInfo.lua"},
                     )
+
+    def test_build_resources_scale_with_docker_capacity(self):
+        cases = [
+            (None, 16, (4, 8192)),
+            ((32, 31538200576), 32, (13, 24064)),
+            ((8, 64 * 1024**3), 16, (8, 16384)),
+            ((32, 8 * 1024**3), 32, (4, 10240)),
+            ((2, 64 * 1024**3), 2, (2, 8192)),
+        ]
+        for capacity, host_cpus, expected in cases:
+            with self.subTest(capacity=capacity, host_cpus=host_cpus):
+                self.assertEqual(native_build._build_resources(capacity, host_cpus), expected)
+        jobs, _ = native_build._build_resources((64, 256 * 1024**3), 64)
+        self.assertEqual(jobs, 32)
+
+    def test_docker_capacity_parses_and_falls_back(self):
+        with patch("app.native_build.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, stdout="32 31538200576\n")
+            self.assertEqual(_REAL_DOCKER_CAPACITY(), (32, 31538200576))
+            run.return_value = subprocess.CompletedProcess([], 0, stdout="not numbers\n")
+            self.assertIsNone(_REAL_DOCKER_CAPACITY())
+            run.return_value = subprocess.CompletedProcess([], 1, stdout="32 31538200576\n")
+            self.assertIsNone(_REAL_DOCKER_CAPACITY())
+            run.side_effect = OSError("docker unavailable")
+            self.assertIsNone(_REAL_DOCKER_CAPACITY())
+
+    def test_default_build_does_not_mount_compiler_cache_volume(self):
+        commands = []
+
+        def run(args, _log, _stop, _deadline, *, capture=None, capture_limit=0):
+            commands.append(args)
+            if "--network=bridge" in args:
+                capture.write_bytes(_tar("VERSION", b"2026.09.03\n"))
+            if "--network=none" in args:
+                capture.write_bytes(_built(b"validated fixture"))
+            return 0
+
+        with (
+            patch("app.native_build._run", side_effect=run),
+            patch("app.native_build._remove_container"),
+            patch("app.native_runtime.validate_dll"),
+        ):
+            native_build.build(self.runtime, self.dll, self.log, stop=self.stop)
+
+        compile = next(args for args in commands if args[1] == "run" and "--network=none" in args)
+        mounts = [compile[i + 1] for i, arg in enumerate(compile) if arg == "--mount"]
+        self.assertFalse(any("type=volume" in mount for mount in mounts))
+        self.assertIn("CCACHE_DISABLE=1", compile)
 
     def test_compiler_input_archive_normalizes_host_file_metadata(self):
         inputs = []

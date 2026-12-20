@@ -166,8 +166,9 @@ class StudioServerTests(unittest.TestCase):
         compiling, cancelled = threading.Event(), threading.Event()
         snapshots = []
 
-        def fake_build(runtime, output, log, *, stop, managed, image_cache):
+        def fake_build(runtime, output, log, *, stop, managed, image_cache, compiler_cache=False):
             self.assertTrue(managed)
+            self.assertTrue(compiler_cache)
             snapshots.append(runtime.source_sha256)
             count = len(snapshots)
             if count == 3:
@@ -305,7 +306,7 @@ class StudioServerTests(unittest.TestCase):
         struct.pack_into("<HHIIIHH", dll, 0x84, 0x8664, 1, 0, 0, 0, 0xf0, 0x2022)
         struct.pack_into("<H", dll, 0x98, 0x20b)
 
-        def fake_build(runtime, output, log, *, stop, managed=False, image_cache=None):
+        def fake_build(runtime, output, log, *, stop, managed=False, image_cache=None, compiler_cache=False):
             log.write_text("[1/362] Building A\n[142/362] Building CXX object foo.cpp.obj\n", encoding="utf-8")
             entered.set()
             finish.wait(10)

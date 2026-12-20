@@ -273,7 +273,7 @@ class RuntimeBuilds:
                         stage_dir=(self.directory / "rust-stage" / project_key) if cpp else None,
                     )
                 else:
-                    options = {"managed": True, "image_cache": self.directory / "images"} if cpp else {}
+                    options = {"managed": True, "image_cache": self.directory / "images", "compiler_cache": True} if cpp else {}
                     receipt = native_build.build(runtime, output, run / "build.log", stop=stop, **options)
                 if cpp:
                     source_kind = native_runtime.RUST_SOURCE_KIND if language == "rust" else native_runtime.CPP_SOURCE_KIND

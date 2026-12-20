@@ -34,10 +34,18 @@ COMPILER_IMAGE = (
 )
 BUILD_TIMEOUT = 30 * 60
 DOCKER_CLEANUP_TIMEOUT = 15
+DEFAULT_BUILD_JOBS = 4
+DEFAULT_BUILD_MEMORY_MIB = 8192
+MAX_BUILD_JOBS = 32
+BUILD_BASE_MEMORY_MIB = 4096      # room for the 3g artifacts tmpfs + 512m /tmp + slack
+BUILD_JOB_MEMORY_MIB = 1536
+COMPILER_CACHE_MAX_SIZE = "5G"
 MAX_LOG_BYTES = 8 * 1024 * 1024
 MAX_CLEANUP_LOG_BYTES = 4096
 MAX_ENGINE_ARCHIVE_BYTES = 1024 * 1024 * 1024
-MAX_DLL_ARCHIVE_BYTES = native_runtime.MAX_DLL_BYTES + 1024 * 1024
+SYMBOLS = "SkirmishAI.symbols.dll"
+MAX_SYMBOL_BYTES = 512 * 1024 * 1024
+MAX_DLL_ARCHIVE_BYTES = native_runtime.MAX_DLL_BYTES + MAX_SYMBOL_BYTES + 1024 * 1024
 
 _FETCH_ENGINE = """set -euo pipefail
 umask 022
@@ -64,14 +72,20 @@ mkdir "$work"
     tar --no-same-owner -xf "${1:-/input-engine.tar}" -C "$work/src"
     mkdir -p "$work/src/AI/Skirmish/BARb"
     tar --no-same-owner -xf /input-source.tar -C "$work/src/AI/Skirmish/BARb"
+    if [ -z "${CCACHE_DISABLE:-}" ]; then ccache --zero-stats; fi
     cmake -S "$work/src" -B "$work/out" -G Ninja '-DAI_EXCLUDE_REGEX=^CppTestAI$' \
-        -DUSERDOCS_PLAIN=ON -DCMAKE_BUILD_TYPE=Release
-    cmake --build "$work/out" --target BARb --parallel 4
+        -DUSERDOCS_PLAIN=ON -DCMAKE_BUILD_TYPE=Release \
+        '-DCMAKE_C_FLAGS_RELEASE=-O3 -DNDEBUG -g1' '-DCMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG -g1'
+    cmake --build "$work/out" --target BARb --parallel "$BUILD_JOBS"
+    if [ -z "${CCACHE_DISABLE:-}" ]; then ccache --show-stats; fi
     dll="$work/out/AI/Skirmish/BARb/data/SkirmishAI.dll"
+    # Keep an unstripped twin so a crash offset from infolog.txt can be resolved:
+    # x86_64-w64-mingw32-addr2line -f -C -i -e SkirmishAI.symbols.dll <image base + offset>
+    cp "$dll" /build/artifacts/SkirmishAI.symbols.dll
     x86_64-w64-mingw32-strip --strip-debug --strip-unneeded "$dll"
     cp "$dll" /build/artifacts/SkirmishAI.dll
 } >&2
-tar -cf - -C /build/artifacts -- SkirmishAI.dll
+tar -cf - -C /build/artifacts -- SkirmishAI.dll SkirmishAI.symbols.dll
 """
 
 _MANAGED_ENGINE_ARCHIVE = "/opt/studio-recoil.tar"
@@ -83,6 +97,7 @@ _MANAGED_DOCKERFILE = (
 )
 _MANAGED_RECIPE = hashlib.sha256(_MANAGED_DOCKERFILE.encode()).hexdigest()[:24]
 MANAGED_IMAGE = f"bar-ai-studio/recoil:{_MANAGED_RECIPE}"
+COMPILER_CACHE_VOLUME = f"bar-ai-studio-ccache-{_MANAGED_RECIPE}"
 _IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}\Z")
 DOCKER_INSTALL_URL = (
     "https://docs.docker.com/desktop/setup/install/windows-install/" if os.name == "nt"
@@ -114,6 +129,41 @@ def prerequisites() -> dict:
         return {**result, "legacy_ready": True, "message": "Install Docker Buildx to generate DLLs.",
                 "install_url": "https://docs.docker.com/build/concepts/overview/#buildx", "install_command": install}
     return {**result, "ready": True, "legacy_ready": True, "message": "Docker is ready."}
+
+
+def _docker_capacity() -> tuple[int, int] | None:
+    try:
+        probe = subprocess.run(
+            ["docker", "info", "--format", "{{.NCPU}} {{.MemTotal}}"],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=4,
+            check=False, errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if probe.returncode:
+        return None
+    parts = probe.stdout.strip().split()
+    if len(parts) != 2:
+        return None
+    try:
+        ncpu, mem_bytes = int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+    if ncpu <= 0 or mem_bytes <= 0:
+        return None
+    return ncpu, mem_bytes
+
+
+def _build_resources(capacity: tuple[int, int] | None, host_cpus: int | None) -> tuple[int, int]:
+    if capacity is None:
+        return DEFAULT_BUILD_JOBS, DEFAULT_BUILD_MEMORY_MIB
+    ncpu, mem_bytes = capacity
+    cpu_cap = max(1, min(host_cpus or 1, ncpu, MAX_BUILD_JOBS))
+    mem_cap = (mem_bytes * 85 // 100 // (1024 * 1024) - BUILD_BASE_MEMORY_MIB) // BUILD_JOB_MEMORY_MIB
+    jobs = max(min(DEFAULT_BUILD_JOBS, cpu_cap), min(cpu_cap, mem_cap))
+    memory = max(DEFAULT_BUILD_MEMORY_MIB, BUILD_BASE_MEMORY_MIB + jobs * BUILD_JOB_MEMORY_MIB)
+    return jobs, memory
 
 
 class BuildError(projects.ProjectError):
@@ -336,16 +386,20 @@ def _pack_sources(runtime: native_runtime.Runtime, archive: Path, extracted: Pat
     archive.chmod(0o644)
 
 
-def _extract_dll(archive: Path, output: Path) -> None:
-    """Accept only the one regular file returned by Docker cp."""
+def _extract_dll(archive: Path, output: Path, symbols: Path) -> None:
+    """Accept only the DLL and its unstripped twin, both regular files."""
+    invalid = "Docker must return a regular SkirmishAI.dll and its symbol copy, and nothing else."
+    expected = (("SkirmishAI.dll", output, native_runtime.MAX_DLL_BYTES), (SYMBOLS, symbols, MAX_SYMBOL_BYTES))
     try:
         with tarfile.open(archive, "r:") as packed:
-            entry = packed.next()
-            if (entry is None or not entry.isfile() or entry.name != "SkirmishAI.dll"
-                    or not 0 < entry.size <= native_runtime.MAX_DLL_BYTES or packed.next() is not None):
-                raise BuildError("Docker must return one regular SkirmishAI.dll.")
-            with packed.extractfile(entry) as source, output.open("xb") as target:
-                shutil.copyfileobj(source, target, 64 * 1024)
+            for name, path, limit in expected:
+                entry = packed.next()
+                if entry is None or not entry.isfile() or entry.name != name or not 0 < entry.size <= limit:
+                    raise BuildError(invalid)
+                with packed.extractfile(entry) as source, path.open("xb") as target:
+                    shutil.copyfileobj(source, target, 64 * 1024)
+            if packed.next() is not None:
+                raise BuildError(invalid)
     except tarfile.TarError as error:
         raise BuildError("Docker returned an invalid DLL archive.") from error
 
@@ -407,7 +461,8 @@ def _prepare_managed_image(scratch: Path, log: _BuildLog, stop: threading.Event,
 
 
 def build(runtime: native_runtime.Runtime, output: Path, log: Path, *,
-          stop: threading.Event, managed: bool = False, image_cache: Path | None = None) -> dict[str, str]:
+          stop: threading.Event, managed: bool = False, image_cache: Path | None = None,
+          compiler_cache: bool = False) -> dict[str, str]:
     """Build a source-only runtime using Studio's recipe and publish a validated DLL."""
     deadline = time.monotonic() + BUILD_TIMEOUT
     _check_stop(stop, deadline)
@@ -439,17 +494,28 @@ def build(runtime: native_runtime.Runtime, output: Path, log: Path, *,
                 compile_args = []
 
             _check_stop(stop, deadline)
+            jobs, memory = _build_resources(_docker_capacity(), os.cpu_count())
             writer.write(b"Building BARb in an offline container.\n")
+            writer.write(f"Compiling with {jobs} parallel jobs ({memory} MiB container memory limit).\n".encode("ascii"))
+            cache_args = (
+                [
+                    "--env", f"CCACHE_MAXSIZE={COMPILER_CACHE_MAX_SIZE}",
+                    "--mount", f"type=volume,source={COMPILER_CACHE_VOLUME},target=/build/cache",
+                ]
+                if compiler_cache
+                else ["--env", "CCACHE_DISABLE=1"]
+            )
             name = "bar-ai-native-" + uuid4().hex
             result = scratch / "result.tar"
             try:
                 _require(_run([
                     *_container(name, "none"), "--user=65534:65534",
-                    "--read-only", "--memory=8g", "--cpus=4",
+                    "--read-only", f"--memory={memory}m", f"--cpus={jobs}",
                     "--tmpfs", "/build/artifacts:rw,exec,nosuid,nodev,mode=1777,size=3g",
                     "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777,size=512m",
-                    "--env", "CCACHE_DISABLE=1",
+                    "--env", f"BUILD_JOBS={jobs}",
                     "--env", f"SOURCE_DATE_EPOCH={ENGINE_COMMIT_TIME}",
+                    *cache_args,
                     *engine_mount,
                     "--mount", _readonly_mount(packed_sources, "/input-source.tar"),
                     image, "bash", "-c", _COMPILE, *compile_args,
@@ -457,12 +523,16 @@ def build(runtime: native_runtime.Runtime, output: Path, log: Path, *,
                     capture_limit=MAX_DLL_ARCHIVE_BYTES), "Compiling the BARb target")
             finally:
                 _remove_container(name, writer)
-            dll = scratch / "SkirmishAI.dll"
-            _extract_dll(result, dll)
+            dll, symbols = scratch / "SkirmishAI.dll", scratch / SYMBOLS
+            _extract_dll(result, dll, symbols)
             native_runtime.validate_dll(dll)
             digest = native_runtime.sha256(dll)
             _check_stop(stop, deadline)
             writer.write(f"\nBuilt SkirmishAI.dll with SHA-256 {digest}.\n".encode("ascii"))
+            # BAR names an installed AI folder after this hash, so a crash log leads back here.
+            kept = log.with_name(f"symbols-{digest[:16]}.dll")
+            os.replace(symbols, kept)
+            writer.write(f"Debug symbols kept as {kept.name}.\n".encode("ascii"))
             os.link(dll, output)
     except BuildError:
         raise
