@@ -683,7 +683,7 @@ dialog.viewer #dialog-content{flex:1;min-height:0;display:flex;flex-direction:co
     gap:10px;
     margin:6px 0 14px;
 }
-.workspace-manager-header h3,.workspace-profile-editor h3 {
+.workspace-manager-header h2,.workspace-manager-header h3,.workspace-profile-editor h3 {
     margin:0;
     overflow-wrap:anywhere;
 }
@@ -760,6 +760,19 @@ dialog.viewer #dialog-content{flex:1;min-height:0;display:flex;flex-direction:co
     flex-wrap:wrap;
     gap:8px;
 }
+.workspace-project-actions {
+    justify-content:space-between;
+    align-items:center;
+}
+.panel .button.danger,.button.danger {
+    background:#9e2a2b;
+    border-color:#c44545;
+    color:#fff4f4;
+}
+.panel .button.danger:hover,.button.danger:hover {
+    background:#b73234;
+    border-color:#d85a5a;
+}
 .workspace-manager-delete {
     display:flex;
     flex-wrap:wrap;
@@ -782,9 +795,20 @@ dialog.viewer #dialog-content{flex:1;min-height:0;display:flex;flex-direction:co
 .workspace-manager [role="status"]:empty {
     margin:0;
 }
+.workspace-manager .field input,
 .workspace-manager-disclosure .field input {
     width:100%;
     box-sizing:border-box;
+}
+.native-runtime-head {
+    display:flex;
+    align-items:center;
+    gap:8px;
+    flex-wrap:wrap;
+    margin-bottom:14px;
+}
+.native-runtime-head h2 {
+    margin:0;
 }
 .native-runtime-summary-badge {
     display:inline-flex;

@@ -116,6 +116,9 @@ window.StudioTips = (() => {
     };
 
     const navigation = {
+        projects: "Rename, organize, merge, or delete projects and profiles.",
+        runtime: "Enable native C++ or Rust sources, generate the AI DLL, or attach a prebuilt runtime.",
+        import: "Import or export Studio profile ZIPs and full project ZIPs.",
         manage: "Choose which BAR installation and engine Studio uses, and manage the AI copies BAR can run.",
         overview: "See the selected profile, check its settings, or jump to an editor.",
         opening: "Set the first units a new factory tries to build. These queues can delay regular production.",

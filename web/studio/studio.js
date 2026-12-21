@@ -27,7 +27,7 @@ const CUSTOM_START_DEFAULTS = Object.freeze({
 });
 const DEFAULT_START_OPTIONS = Object.freeze({...QUICKSTART_DEFAULTS, start_box: "default"});
 const state = {
-    projects: [], projectIssues: [], project: "", profile: "", files: [], page: "overview",
+    projects: [], projectIssues: [], project: "", profile: "", files: [], page: "overview", lastEditorPage: "overview",
     dismissedLegacyNative: new Set(),
     layer: {}, factory: "", situation: "land", response: "", file: "",
     settings: null, defaultBarRoot: "", catalog: null, unitNames: new Map(), icons: {available: false, message: "", cache: new Map()}, saving: false, history: [], installStatus: null,
@@ -44,6 +44,9 @@ const state = {
     }
 };
 const pages = {
+    projects: ["Project & profiles", "Manage profiles, rename or remove the project, and clean up unused copies.", "▤"],
+    runtime: ["AI runtime", "Configure native C++ or Rust sources, build the AI DLL, or attach a custom runtime.", "❖"],
+    import: ["Import / Export", "Import or export saved profile and project ZIP archives.", "⇵"],
     manage: ["AI install & remove", "Choose a BAR installation, then install or remove the selected AI.", "⇄"],
     overview: ["Overview", "Your strategy, at a glance.", "◫"],
     opening: ["Opening", "Shape the first units a new factory queues.", "◷"],
@@ -203,7 +206,7 @@ function status() {
     $("review").disabled = !count;
     $("compare-profiles").disabled = state.saving || !state.profile;
     $("project-history").disabled = state.saving || !state.project;
-    $("manage-project").disabled = state.saving;
+    if ($("manage-project")) $("manage-project").disabled = state.saving;
     $("dialog-close").disabled = state.saving && $("dialog-content").firstElementChild?.classList.contains("workspace-manager");
 }
 function assign(file, text, record = true) {
@@ -4657,10 +4660,12 @@ async function pollMatch(restart = false) {
         }
     } finally { if (matchPoll === poll) matchPoll = null; }
 }
+const EDITOR_PAGES = new Set(["overview", "opening", "production", "economy", "defense", "combat", "units", "placement", "advanced"]);
 function navigate(page) {
     if (state.page === "vein" && page !== "vein" && typeof window.stopVeinLivePolling === "function") {
         window.stopVeinLivePolling();
     }
+    if (EDITOR_PAGES.has(page)) state.lastEditorPage = page;
     state.page = page;
     render();
     if (page === "match") {
@@ -4671,11 +4676,23 @@ function navigate(page) {
 }
 function render() {
     $("breadcrumb").textContent = pages[state.page][0];
-    document.querySelectorAll("#navigation button").forEach(b => {
+    document.querySelectorAll("#navigation button[data-page]").forEach(b => {
         b.classList.toggle("active", b.dataset.page === state.page);
         if (b.dataset.page === state.page) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
     });
     const target = $("content"); target.replaceChildren(header(state.page));
+    if (state.page === "projects") {
+        projectsView(target);
+        return;
+    }
+    if (state.page === "runtime") {
+        runtimeView(target);
+        return;
+    }
+    if (state.page === "import") {
+        importView(target);
+        return;
+    }
     if (state.page === "manage") {
         message("");
         manageAIs(target);
@@ -4862,7 +4879,7 @@ async function saveAndInstall({thenTest = false} = {}) {
             : `${title} is already installed and up to date.`;
         message(msg);
         if (thenTest) navigate("match");
-        else if (["match", "overview", "manage"].includes(state.page)) render();
+        else if (["match", "overview", "manage", "projects", "runtime"].includes(state.page)) render();
     } catch (error) {
         message("Save & install failed: " + errorText(error), true);
     } finally {
@@ -5166,8 +5183,8 @@ function createProject(project = "", initialTemplate = "bar") {
         }
     }), sourceBox);
     const barCopy = "Select an installed game version to copy its working hard profile. The source and your existing AIs are not changed.";
-    const scratchCopy = "Create a minimal native C++ SkirmishAI using Recoil's OOAICallback wrapper (no BARbarIAn code). Open Manage projects & profiles → AI runtime afterward to generate its DLL.";
-    const rustCopy = "Create a minimal native Rust SkirmishAI using Recoil's C AI interface (no BARbarIAn code). Open Manage projects & profiles → AI runtime afterward to generate its DLL with Cargo.";
+    const scratchCopy = "Create a minimal native C++ SkirmishAI using Recoil's OOAICallback wrapper (no BARbarIAn code). Open AI runtime afterward to generate its DLL.";
+    const rustCopy = "Create a minimal native Rust SkirmishAI using Recoil's C AI interface (no BARbarIAn code). Open AI runtime afterward to generate its DLL with Cargo.";
     if (!project) {
         templateSelect = element("select");
         selectOptions(templateSelect, [
@@ -5213,9 +5230,9 @@ function createProject(project = "", initialTemplate = "bar") {
             await refreshState(result.project, result.profile || (isNative ? "default" : "hard")); await loadProfile(); $("dialog").close();
             const history = result.history_error ? "\nProject history unavailable: " + result.history_error : "";
             const note = selectedTemplate === "rust"
-                ? "From-scratch Rust AI created. Open Manage projects & profiles → AI runtime to generate its DLL."
+                ? "From-scratch Rust AI created. Open AI runtime to generate its DLL."
                 : selectedTemplate === "scratch"
-                    ? "From-scratch C++ AI created. Open Manage projects & profiles → AI runtime to generate its DLL."
+                    ? "From-scratch C++ AI created. Open AI runtime to generate its DLL."
                     : `${project ? "Profile" : "AI"} created from the selected game version.`;
             message(note + history, !!history);
         } catch (error) { feedback.textContent = errorText(error); }
@@ -5253,12 +5270,12 @@ function workspaceFeedback() {
     return feedback;
 }
 function nativeRuntimePanel(project) {
-    const panel = element("details", "workspace-manager-disclosure native-runtime");
-    const summary = element("summary", "native-runtime-summary");
-    const summaryLabel = element("span", "", "AI runtime");
+    const panel = element("section", "panel workspace-manager native-runtime");
+    const head = element("div", "panel-head native-runtime-head");
+    const summaryLabel = element("h2", "", "AI runtime");
     const summaryBadge = element("span", "native-runtime-summary-badge");
     summaryBadge.hidden = true;
-    summary.append(summaryLabel, summaryBadge);
+    head.append(summaryLabel, summaryBadge);
     const body = element("div", "native-runtime-body");
     const statusCard = element("div", "native-build-status");
     statusCard.hidden = true;
@@ -5332,14 +5349,14 @@ function nativeRuntimePanel(project) {
     attachment.append(element("summary", "", "Attach or replace runtime"), engineLabel, dllLabel, sourceLabel,
         repoLabel, commitLabel, attach);
     body.append(cpp, statusCard, log, setup, info, controls, attachment);
-    panel.append(summary, body);
+    panel.append(head, body);
     let busy = false, refreshTimer, elapsedTimer, previousJob = "", completedJob = "", announcedBuildId = "";
     let ownsAttachment = false;
     let runtimeStatus, cppStatus, requirements, legacyBuild, prerequisiteError = "";
     let refreshId = 0, prerequisiteId = 0;
     const jobStarts = new Map();
 
-    function visible() { return panel.isConnected && panel.open && $("dialog").open; }
+    function visible() { return panel.isConnected; }
     function activeBuild() {
         if (cppStatus?.build?.state === "running") return cppStatus.build;
         if (runtimeStatus?.build?.state === "running") return runtimeStatus.build;
@@ -5738,20 +5755,17 @@ function nativeRuntimePanel(project) {
             catch (error) { feedback.textContent = errorText(error); }
         });
     }
-    panel.addEventListener("toggle", () => {
-        if (panel.open) {
+    return {
+        panel,
+        load() {
             void refresh();
             void checkRequirements();
-        } else {
-            clearTimeout(refreshTimer);
-            stopElapsedTimer();
         }
-    });
-    return panel;
+    };
 }
 function showWorkspaceFeedback(feedback, text) {
     feedback.textContent = text;
-    if (feedback.isConnected && $("dialog").open) feedback.scrollIntoView({block: "nearest"});
+    if (feedback.isConnected) feedback.scrollIntoView({block: "nearest"});
 }
 async function openUpdatedWorkspace(result, success, feedback) {
     const profile = result.profile ?? state.profile;
@@ -5769,11 +5783,11 @@ async function openUpdatedWorkspace(result, success, feedback) {
         try {
             await refreshState(result.project, profile);
             await loadProfile();
-            if (feedback.isConnected) $("dialog").close();
+            if (feedback.isConnected && $("dialog").open) $("dialog").close();
             message(success);
         } catch (error) {
             const detail = `${success} Workspace reload failed. ${errorText(error)}`;
-            if (feedback.isConnected && $("dialog").open) {
+            if (feedback.isConnected) {
                 feedback.textContent = detail;
                 feedback.after(retry);
                 retry.disabled = false;
@@ -5937,197 +5951,285 @@ function mergeProfiles(project, profile) {
     box.append(actions, feedback, results);
     showDialog("Merge profiles", box);
 }
-function manageProject() {
-    const project = selectedProject();
-    const box = element("div", "workspace-manager"), projectImportFeedback = workspaceFeedback(), archive = element("input");
-    archive.type = "file"; archive.accept = ".zip,application/zip";
-    describeControl(archive, "Choose a Studio project ZIP to import. The archive can include several profiles.");
-    const archiveLabel = element("label", "field", "Project ZIP");
-    archiveLabel.append(archive);
-
-    async function mutate(event, submit, success, feedback, apply) {
+async function workspaceMutate(event, submit, success, feedback, apply) {
+    const control = event.currentTarget;
+    if (state.saving || (!apply && !confirmDiscard())) return;
+    state.saving = true; status(); control.disabled = true;
+    let submitted = false;
+    try {
+        const result = await submit();
+        if (apply) {
+            apply();
+            if (feedback.isConnected) showWorkspaceFeedback(feedback, success);
+            else message(success);
+        } else {
+            submitted = true;
+            await openUpdatedWorkspace(result, success, feedback);
+        }
+    } catch (error) {
+        if (feedback.isConnected) showWorkspaceFeedback(feedback, errorText(error));
+        else message(errorText(error), true);
+    }
+    finally { state.saving = false; status(); control.disabled = submitted; }
+}
+function workspaceExportZip(label, url, filename, success, feedback) {
+    return button(label, async event => {
         const control = event.currentTarget;
-        if (state.saving || (!apply && !confirmDiscard())) return;
-        state.saving = true; status(); control.disabled = true;
-        let submitted = false;
+        control.disabled = true;
         try {
-            const result = await submit();
-            if (apply) {
-                apply();
-                if (feedback.isConnected && $("dialog").open) showWorkspaceFeedback(feedback, success);
-                else message(success);
-            } else {
-                submitted = true;
-                await openUpdatedWorkspace(result, success, feedback);
-            }
+            await downloadArchive(url, filename);
+            showWorkspaceFeedback(feedback, success);
         } catch (error) {
-            if (feedback.isConnected && $("dialog").open) showWorkspaceFeedback(feedback, errorText(error));
-            else message(errorText(error), true);
+            showWorkspaceFeedback(feedback, `Could not export ${filename}. ${errorText(error)}`);
         }
-        finally { state.saving = false; status(); control.disabled = submitted; }
+        finally { control.disabled = false; }
+    }, "button");
+}
+function projectsView(target) {
+    const project = selectedProject();
+    if (!project) {
+        const empty = element("section", "panel");
+        const actions = element("div", "row");
+        actions.append(
+            button("New AI from BAR", () => createProject("", "bar"), "button primary"),
+            button("Import / Export", () => navigate("import"))
+        );
+        empty.append(
+            element("h2", "", "No AI project selected"),
+            element("p", "muted", "Create a new AI project or import a saved project ZIP to manage profiles."),
+            actions
+        );
+        target.append(empty);
+        if (state.projectIssues.length) target.append(projectInventoryIssues());
+        return;
     }
-    const change = (event, action, fields, success, feedback, apply) => mutate(event, () => api("/api/project/manage", {
-        project: project.key, action, ...fields
-    }), success, feedback, apply);
+    const change = (event, action, fields, success, feedback, apply) => workspaceMutate(
+        event,
+        () => api("/api/project/manage", {project: project.key, action, ...fields}),
+        success, feedback, apply
+    );
     const byName = (a, b) => a.name.localeCompare(b.name, undefined, {sensitivity: "base"});
-    function disclosure(title, ...children) {
-        const details = element("details", "workspace-manager-disclosure");
-        const body = element("div", "tree-body");
-        body.append(...children);
-        details.append(element("summary", "", title), body);
-        return details;
-    }
-    function exportZip(label, url, filename, success, feedback) {
-        return button(label, async event => {
-            const control = event.currentTarget;
-            control.disabled = true;
-            try {
-                await downloadArchive(url, filename);
-                showWorkspaceFeedback(feedback, success);
-            } catch (error) {
-                showWorkspaceFeedback(feedback, `Could not export ${filename}. ${errorText(error)}`);
-            }
-            finally { control.disabled = false; }
-        }, "button");
-    }
-    if (project) {
-        const top = element("div", "workspace-manager-header");
-        const projectHeading = element("h3", "", project.name);
-        top.append(projectHeading,
-            button("New profile from BAR", () => { if (!state.saving) createProject(project.key); }, "button"));
-        const list = element("div", "workspace-profile-list");
-        list.setAttribute("role", "group");
-        list.setAttribute("aria-label", "Profiles");
-        const editor = element("section", "workspace-profile-editor");
-        editor.setAttribute("aria-labelledby", "managed-profile-heading");
-        const profiles = element("div", "workspace-profiles");
-        const profileFeedback = workspaceFeedback();
-        profiles.append(list, editor);
-        let managedKey = state.profile || project.profiles[0]?.key;
-        const aiRuntime = nativeRuntimePanel(project.key);
+    const legacyBanner = legacyNativeBanner(project);
+    if (legacyBanner) target.append(legacyBanner);
 
-        function showProfile() {
-            const profile = project.profiles.find(item => item.key === managedKey);
-            if (!profile) {
-                profiles.hidden = true;
-                return;
-            }
-            const isDefault = project.default_profile.toLowerCase() === profile.key.toLowerCase();
-            const isOpen = state.profile === profile.key;
-            const heading = element("h3", "", profile.name);
-            heading.id = "managed-profile-heading";
-            const [profileLabel, profileName] = textInput("Profile display name", profile.name);
-            const rename = button("Rename profile", event => {
-                const name = profileName.value.trim();
-                change(event, "rename_profile", {profile: profile.key, name}, "Profile renamed.", profileFeedback, () => {
-                    profile.name = name;
-                    project.profiles.sort(byName);
-                    updateProfiles();
-                });
-            }, "button");
-            rename.disabled = true;
-            profileName.addEventListener("input", () => {
-                const name = profileName.value.trim();
-                rename.disabled = !name || name === profile.name;
-            });
-            const open = button("Open in editor", async event => {
-                if (state.saving || !confirmDiscard()) return;
-                const control = event.currentTarget;
-                state.saving = true; status(); control.disabled = true;
-                try {
-                    await loadProfile(profile.key);
-                    if (box.isConnected) $("dialog").close();
-                    message("");
-                } catch (error) { showWorkspaceFeedback(profileFeedback, errorText(error)); }
-                finally { state.saving = false; status(); control.disabled = false; }
-            }, "button primary");
-            const setDefault = button("Make default", event => change(event, "set_default", {profile: profile.key},
-                "Default profile updated. Install the AI to apply its new default in BAR.", profileFeedback, () => {
-                    project.default_profile = profile.key;
-                    updateProfiles();
-                }), "button");
-            setDefault.disabled = isDefault;
-            const remove = button("Delete profile", event => {
-                const next = isOpen ? " Studio will open the default profile." : "";
-                if (state.saving || !confirm(`Permanently delete the ${profile.name} profile?${next}`)) return;
-                change(event, "delete_profile", {profile: profile.key, confirm: true}, "Profile deleted.", profileFeedback, isOpen ? null : () => {
-                    project.profiles = project.profiles.filter(item => item.key !== profile.key);
-                    managedKey = state.profile;
-                    updateProfiles();
-                });
-            }, "button subtle workspace-manager-danger");
-            remove.disabled = isDefault || project.profiles.length <= 1;
-            const query = new URLSearchParams({project: project.key, profile: profile.key});
-            const actions = element("div", "workspace-manager-actions");
-            if (!isOpen) actions.append(open);
-            actions.append(setDefault, exportZip("Export profile ZIP", `/api/profile/export?${query}`,
-                profile.key + ".profile.zip", `Exported the saved ${profile.name} profile.`, profileFeedback),
-                button("Merge profiles", () => { if (!state.saving) mergeProfiles(project, profile); }, "button"));
-            const nameRow = element("div", "workspace-manager-name");
-            nameRow.append(profileLabel, rename);
-            const deletion = element("div", "workspace-manager-delete");
-            deletion.append(remove);
-            if (remove.disabled) deletion.append(element("span", "muted", project.profiles.length <= 1
-                ? "A project must keep at least one profile." : "Choose another default before deleting this profile."));
-            editor.replaceChildren(heading, nameRow, actions, deletion);
-        }
-        function renderList() {
-            const counts = new Map();
-            for (const {name} of project.profiles) counts.set(name, (counts.get(name) || 0) + 1);
-            const choices = project.profiles.map(profile => {
-                const choice = button(profile.name, () => {
-                    if (state.saving || managedKey === profile.key) return;
-                    managedKey = profile.key;
-                    for (const item of list.children) item.setAttribute("aria-pressed", String(item === choice));
-                    profileFeedback.textContent = "";
-                    showProfile();
-                }, "workspace-profile-choice");
-                choice.textContent = "";
-                choice.append(element("span", "workspace-profile-name", profile.name));
-                if (counts.get(profile.name) > 1) choice.append(element("span", "path", profile.key));
-                const badges = element("span", "workspace-profile-badges");
-                if (profile.key === state.profile) badges.append(element("span", "tag", "Open"));
-                if (profile.key.toLowerCase() === project.default_profile.toLowerCase()) badges.append(element("span", "tag", "Default"));
-                if (badges.childElementCount) choice.append(badges);
-                choice.setAttribute("aria-pressed", String(profile.key === managedKey));
-                return choice;
-            });
-            list.replaceChildren(...choices);
-        }
-        function updateProfiles() {
-            selectOptions($("profile"), project.profiles.map(item => [item.key, item.name]), state.profile);
-            renderList();
-            showProfile();
-            if (box.isConnected && $("dialog").open) list.querySelector('[aria-pressed="true"]')?.focus({preventScroll: true});
+    const settingsPanel = element("section", "panel workspace-manager");
+    const [projectLabel, projectName] = textInput("Project display name", project.name);
+    const projectFeedback = workspaceFeedback();
+    const projectActions = element("div", "workspace-manager-actions workspace-project-actions");
+    let projectHeading = null;
+    const renameProject = button("Rename project", event => {
+        const name = projectName.value.trim();
+        change(event, "rename_project", {name}, "Project renamed.", projectFeedback, () => {
+            project.name = projectName.value = name;
+            if (projectHeading) projectHeading.textContent = name;
+            state.projects.sort(byName);
+            selectOptions($("project"), state.projects.map(item => [item.key, item.name]), state.project);
             void loadInstallStatus();
+        });
+    }, "button");
+    const deleteProject = button("Delete project", event => {
+        if (!state.saving && confirm(`Permanently delete ${project.name}, its profiles, and its checkpoint history?`)) {
+            change(event, "delete_project", {confirm: true}, "Project deleted.", projectFeedback);
         }
+    }, "button danger");
+    projectActions.append(renameProject, deleteProject);
+    settingsPanel.append(element("h2", "", "Project settings"), projectLabel, projectActions, projectFeedback);
+    target.append(settingsPanel);
+
+    const profilesPanel = element("section", "panel workspace-manager");
+    const top = element("div", "workspace-manager-header");
+    projectHeading = element("h2", "", project.name);
+    const newProfileBtn = button("New profile from BAR", () => { if (!state.saving) createProject(project.key); }, "button");
+    newProfileBtn.hidden = true;
+    top.append(projectHeading, newProfileBtn);
+    const list = element("div", "workspace-profile-list");
+    list.setAttribute("role", "group");
+    list.setAttribute("aria-label", "Profiles");
+    const editor = element("section", "workspace-profile-editor");
+    editor.setAttribute("aria-labelledby", "managed-profile-heading");
+    const profiles = element("div", "workspace-profiles");
+    const profileFeedback = workspaceFeedback();
+    profiles.append(list, editor);
+    let managedKey = state.profile || project.profiles[0]?.key;
+
+    function showProfile() {
+        const profile = project.profiles.find(item => item.key === managedKey);
+        if (!profile) {
+            profiles.hidden = true;
+            return;
+        }
+        const isDefault = project.default_profile.toLowerCase() === profile.key.toLowerCase();
+        const isOpen = state.profile === profile.key;
+        const heading = element("h3", "", profile.name);
+        heading.id = "managed-profile-heading";
+        const [profileLabel, profileName] = textInput("Profile display name", profile.name);
+        const rename = button("Rename profile", event => {
+            const name = profileName.value.trim();
+            change(event, "rename_profile", {profile: profile.key, name}, "Profile renamed.", profileFeedback, () => {
+                profile.name = name;
+                project.profiles.sort(byName);
+                updateProfiles();
+            });
+        }, "button");
+        rename.disabled = true;
+        profileName.addEventListener("input", () => {
+            const name = profileName.value.trim();
+            rename.disabled = !name || name === profile.name;
+        });
+        const open = button("Open in editor", async event => {
+            if (state.saving || !confirmDiscard()) return;
+            const control = event.currentTarget;
+            state.saving = true; status(); control.disabled = true;
+            try {
+                await loadProfile(profile.key);
+                message("");
+                navigate(state.lastEditorPage || "overview");
+            } catch (error) { showWorkspaceFeedback(profileFeedback, errorText(error)); }
+            finally { state.saving = false; status(); control.disabled = false; }
+        }, "button primary");
+        const setDefault = button("Make default", event => change(event, "set_default", {profile: profile.key},
+            "Default profile updated. Install the AI to apply its new default in BAR.", profileFeedback, () => {
+                project.default_profile = profile.key;
+                updateProfiles();
+            }), "button");
+        setDefault.disabled = isDefault;
+        const remove = button("Delete profile", event => {
+            const next = isOpen ? " Studio will open the default profile." : "";
+            if (state.saving || !confirm(`Permanently delete the ${profile.name} profile?${next}`)) return;
+            change(event, "delete_profile", {profile: profile.key, confirm: true}, "Profile deleted.", profileFeedback, isOpen ? null : () => {
+                project.profiles = project.profiles.filter(item => item.key !== profile.key);
+                managedKey = state.profile;
+                updateProfiles();
+            });
+        }, "button subtle workspace-manager-danger");
+        remove.disabled = isDefault || project.profiles.length <= 1;
+        const actions = element("div", "workspace-manager-actions");
+        if (!isOpen) actions.append(open);
+        actions.append(setDefault,
+            button("Merge profiles", () => { if (!state.saving) mergeProfiles(project, profile); }, "button"));
+        const nameRow = element("div", "workspace-manager-name");
+        nameRow.append(profileLabel, rename);
+        const deletion = element("div", "workspace-manager-delete");
+        deletion.append(remove);
+        if (remove.disabled) deletion.append(element("span", "muted", project.profiles.length <= 1
+            ? "A project must keep at least one profile." : "Choose another default before deleting this profile."));
+        editor.replaceChildren(heading, nameRow, actions, deletion);
+    }
+    function renderList() {
+        const counts = new Map();
+        for (const {name} of project.profiles) counts.set(name, (counts.get(name) || 0) + 1);
+        const choices = project.profiles.map(profile => {
+            const choice = button(profile.name, () => {
+                if (state.saving || managedKey === profile.key) return;
+                managedKey = profile.key;
+                for (const item of list.children) item.setAttribute("aria-pressed", String(item === choice));
+                profileFeedback.textContent = "";
+                showProfile();
+            }, "workspace-profile-choice");
+            choice.textContent = "";
+            choice.append(element("span", "workspace-profile-name", profile.name));
+            if (counts.get(profile.name) > 1) choice.append(element("span", "path", profile.key));
+            const badges = element("span", "workspace-profile-badges");
+            if (profile.key === state.profile) badges.append(element("span", "tag", "Open"));
+            if (profile.key.toLowerCase() === project.default_profile.toLowerCase()) badges.append(element("span", "tag", "Default"));
+            if (badges.childElementCount) choice.append(badges);
+            choice.setAttribute("aria-pressed", String(profile.key === managedKey));
+            return choice;
+        });
+        list.replaceChildren(...choices);
+    }
+    function updateProfiles() {
+        selectOptions($("profile"), project.profiles.map(item => [item.key, item.name]), state.profile);
         renderList();
         showProfile();
-        box.append(top, profiles, profileFeedback);
+        if (profilesPanel.isConnected) list.querySelector('[aria-pressed="true"]')?.focus({preventScroll: true});
+        void loadInstallStatus();
+    }
+    renderList();
+    showProfile();
+    profilesPanel.append(top, profiles, profileFeedback);
+    target.append(profilesPanel);
+    api(`/api/runtime?${new URLSearchParams({project: project.key})}`).then(result => {
+        if (profilesPanel.isConnected) newProfileBtn.hidden = result?.scope !== "stock";
+    }).catch(() => {});
+    if (state.projectIssues.length) target.append(projectInventoryIssues());
+}
+function runtimeView(target) {
+    const project = selectedProject();
+    if (!project) {
+        const empty = element("section", "panel");
+        const actions = element("div", "row");
+        actions.append(
+            button("New AI from BAR", () => createProject("", "bar"), "button primary"),
+            button("Import / Export", () => navigate("import"))
+        );
+        empty.append(
+            element("h2", "", "No AI project selected"),
+            element("p", "muted", "Create or select an AI project before configuring its native runtime."),
+            actions
+        );
+        target.append(empty);
+        if (state.projectIssues.length) target.append(projectInventoryIssues());
+        return;
+    }
+    const legacyBanner = legacyNativeBanner(project);
+    if (legacyBanner) target.append(legacyBanner);
+    const {panel, load} = nativeRuntimePanel(project.key);
+    target.append(panel);
+    load();
+    if (state.projectIssues.length) target.append(projectInventoryIssues());
+}
+function importView(target) {
+    const project = selectedProject();
+    const exportPanel = element("section", "panel workspace-manager");
+    exportPanel.append(element("h2", "", "Export"));
+    if (project) {
+        const exportFeedback = workspaceFeedback();
+        exportPanel.append(element("p", "muted", `Download saved ZIP archives for ${project.name}.`));
+        const exportActions = element("div", "workspace-manager-actions");
+        if (project.profiles.length) {
+            let exportProfileKey = state.profile || project.profiles[0].key;
+            const exportProfileField = dropdown(
+                "Profile to export",
+                project.profiles.map(item => [item.key, item.name]),
+                exportProfileKey,
+                value => {
+                    exportProfileKey = value;
+                    exportFeedback.textContent = "";
+                }
+            );
+            exportPanel.append(exportProfileField);
+            exportActions.append(button("Export profile ZIP", async event => {
+                const selected = project.profiles.find(item => item.key === exportProfileKey) || project.profiles[0];
+                const query = new URLSearchParams({project: project.key, profile: selected.key});
+                const control = event.currentTarget;
+                control.disabled = true;
+                try {
+                    await downloadArchive(`/api/profile/export?${query}`, selected.key + ".profile.zip");
+                    showWorkspaceFeedback(exportFeedback, `Exported the saved ${selected.name} profile.`);
+                } catch (error) {
+                    showWorkspaceFeedback(exportFeedback, `Could not export ${selected.key}.profile.zip. ${errorText(error)}`);
+                } finally {
+                    control.disabled = false;
+                }
+            }, "button"));
+        }
+        exportActions.append(workspaceExportZip(
+            "Export project ZIP",
+            `/api/project/export?project=${encodeURIComponent(project.key)}`,
+            project.key + ".zip",
+            "Project ZIP exported.",
+            exportFeedback
+        ));
+        exportPanel.append(exportActions, exportFeedback);
+    } else {
+        exportPanel.append(element("p", "muted", "Create or select a project to export its profiles or project ZIP."));
+    }
+    target.append(exportPanel);
 
-        const [projectLabel, projectName] = textInput("Project display name", project.name);
-        const projectFeedback = workspaceFeedback();
-        const projectActions = element("div", "workspace-manager-actions");
-        const renameProject = button("Rename project", event => {
-            const name = projectName.value.trim();
-            change(event, "rename_project", {name}, "Project renamed.", projectFeedback, () => {
-                project.name = projectHeading.textContent = projectName.value = name;
-                state.projects.sort(byName);
-                selectOptions($("project"), state.projects.map(item => [item.key, item.name]), state.project);
-                render();
-                void loadInstallStatus();
-            });
-        }, "button");
-        projectActions.append(renameProject,
-            exportZip("Export project ZIP", `/api/project/export?project=${encodeURIComponent(project.key)}`,
-                project.key + ".zip", "Project ZIP exported.", projectFeedback));
-        const deleteProject = button("Delete project", event => {
-            if (!state.saving && confirm(`Permanently delete ${project.name}, its profiles, and its checkpoint history?`)) {
-                change(event, "delete_project", {confirm: true}, "Project deleted.", projectFeedback);
-            }
-        }, "button subtle workspace-manager-danger");
-        const projectDeletion = element("div", "workspace-manager-delete");
-        projectDeletion.append(deleteProject);
+    const profilePanel = element("section", "panel workspace-manager");
+    profilePanel.append(element("h2", "", "Import a profile"));
+    if (project) {
         const profileArchive = element("input");
         profileArchive.type = "file"; profileArchive.accept = ".zip,application/zip";
         describeControl(profileArchive, "Choose a Studio profile ZIP to import into this project. The archive supplies the new profile's files.");
@@ -6149,24 +6251,37 @@ function manageProject() {
                 return;
             }
             const query = new URLSearchParams({project: project.key, name: name.value});
-            mutate(event, async () => (await projectArchiveRequest(`/api/profile/import?${query}`, profileArchive.files[0])).json(),
+            workspaceMutate(event, async () => (await projectArchiveRequest(`/api/profile/import?${query}`, profileArchive.files[0])).json(),
                 "Profile imported.", profileImportFeedback);
-        });
-        const legacyBanner = legacyNativeBanner(project);
-        if (legacyBanner) box.append(legacyBanner);
-        box.append(aiRuntime,
-            disclosure("Import a profile", profileArchiveLabel, nameLabel, importProfile, profileImportFeedback),
-            disclosure("Project settings", projectLabel, projectActions, projectDeletion, projectFeedback));
+        }, "button primary");
+        profilePanel.append(
+            element("p", "muted", `Add a saved profile ZIP into ${project.name}.`),
+            profileArchiveLabel, nameLabel, importProfile, profileImportFeedback
+        );
+    } else {
+        profilePanel.append(element("p", "muted", "Create or import a project before importing a profile ZIP."));
     }
-    const importProject = disclosure("Import a project", archiveLabel, button("Import project ZIP", event => {
+    target.append(profilePanel);
+
+    const projectPanel = element("section", "panel workspace-manager");
+    const archive = element("input");
+    archive.type = "file"; archive.accept = ".zip,application/zip";
+    describeControl(archive, "Choose a Studio project ZIP to import. The archive can include several profiles.");
+    const archiveLabel = element("label", "field", "Project ZIP");
+    archiveLabel.append(archive);
+    const projectImportFeedback = workspaceFeedback();
+    const importProject = button("Import project ZIP", event => {
         if (!archive.files.length) { showWorkspaceFeedback(projectImportFeedback, "Choose a project ZIP."); return; }
-        mutate(event, async () => (await projectArchiveRequest("/api/project/import", archive.files[0])).json(),
+        workspaceMutate(event, async () => (await projectArchiveRequest("/api/project/import", archive.files[0])).json(),
             "Project imported with a fresh baseline checkpoint.", projectImportFeedback);
-    }), projectImportFeedback);
-    importProject.open = !project;
-    box.append(importProject);
-    if (state.projectIssues.length) box.append(projectInventoryIssues());
-    showDialog("Manage projects and profiles", box);
+    }, "button primary");
+    projectPanel.append(
+        element("h2", "", "Import a project"),
+        element("p", "muted", "Import a full Studio project ZIP as a new AI project with a fresh baseline checkpoint."),
+        archiveLabel, importProject, projectImportFeedback
+    );
+    target.append(projectPanel);
+    if (state.projectIssues.length) target.append(projectInventoryIssues());
 }
 function manageAIs(target) {
     const setup = element("div", "panel"), [rootLabel, root] = textInput(
@@ -6814,7 +6929,6 @@ $("dialog").addEventListener("close", () => {
     }
 });
 $("new-project").addEventListener("click", () => createProject());
-$("manage-project").addEventListener("click", manageProject);
 $("clone").addEventListener("click", cloneProfile);
 $("reload").addEventListener("click", async () => {
     if (!confirmDiscard()) return;
@@ -6855,7 +6969,7 @@ $("profile").addEventListener("change", async event => {
     catch (error) { message(errorText(error), true); }
     finally { state.saving = false; status(); }
 });
-document.querySelectorAll("#navigation button").forEach(b => b.addEventListener("click", () => navigate(b.dataset.page)));
+document.querySelectorAll("#navigation button[data-page]").forEach(b => b.addEventListener("click", () => navigate(b.dataset.page)));
 window.addEventListener("beforeunload", event => { if (dirty().length) { event.preventDefault(); event.returnValue = ""; } });
 clientId = crypto.randomUUID();
 let sessionConnectionError = false;

@@ -539,10 +539,8 @@ test("AI runtime accepts source-only packages and displays a completed build", a
     const {fixture, page, requests} = await workshop(t);
     Object.assign(fixture.cpp.prerequisites, {ready: false, legacy_ready: true, message: "Install Docker Buildx."});
     await page.setViewportSize({width: 375, height: 650});
-    await page.getByRole("button", {name: "Manage projects & profiles"}).click();
-    const heading = page.getByText("AI runtime", {exact: true});
-    const runtime = page.locator(".native-runtime").filter({has: heading});
-    await heading.click();
+    await nav(page, "AI runtime").click();
+    const runtime = page.locator(".native-runtime");
     await runtime.getByText("Stock BARbarian DLL", {exact: true}).waitFor();
     await runtime.getByText("Attach or replace runtime", {exact: true}).click();
     await runtime.getByLabel("Target engine").fill("recoil_2026.09.03");
@@ -575,10 +573,8 @@ test("AI C++ enables before Docker is ready and persists across profile switchin
     let releasePrerequisites;
     fixture.prerequisiteGate = new Promise(resolve => { releasePrerequisites = resolve; });
     await page.setViewportSize({width: 375, height: 650});
-    await page.getByRole("button", {name: "Manage projects & profiles"}).click();
-    const heading = page.getByText("AI runtime", {exact: true});
-    await heading.click();
-    const runtime = page.locator(".native-runtime").filter({has: heading});
+    await nav(page, "AI runtime").click();
+    const runtime = page.locator(".native-runtime");
     const generate = runtime.getByRole("button", {name: "Generate DLL", exact: true});
     try {
         await runtime.getByText("Stock BARbarian DLL", {exact: true}).waitFor();
@@ -618,7 +614,9 @@ test("AI C++ enables before Docker is ready and persists across profile switchin
     page.once("dialog", dialog => dialog.dismiss());
     await generate.click();
     assert.equal(cppRequests().length, 2);
-    await page.getByRole("dialog").getByRole("button", {name: "Easy", exact: true}).click();
+    await nav(page, "Project & profiles").click();
+    await page.locator("#content").getByRole("button", {name: "Easy", exact: true}).click();
+    await nav(page, "AI runtime").click();
     await runtime.getByText("projects/fixture/cpp", {exact: true}).waitFor();
     assert.equal(await page.getByText("Profile runtime", {exact: true}).count(), 0);
     let prompt;
@@ -659,8 +657,8 @@ test("profile manager targets another profile and preserves unsaved editor work"
     const editor = page.locator("#content textarea");
     const draft = commander + "\n// unsaved change";
     await editor.fill(draft);
-    await page.getByRole("button", {name: "Manage projects & profiles"}).click();
-    const manager = page.getByRole("dialog");
+    await nav(page, "Project & profiles").click();
+    const manager = page.locator("#content");
     await manager.getByRole("button", {name: /^Easy/}).click();
     await manager.getByRole("textbox", {name: "Profile display name"}).fill("Experiment");
     await manager.getByRole("button", {name: "Rename profile", exact: true}).click();
@@ -670,17 +668,16 @@ test("profile manager targets another profile and preserves unsaved editor work"
     assert.equal(await manager.getByRole("button", {name: "Delete profile", exact: true}).isDisabled(), true);
 
     await page.setViewportSize({width: 375, height: 440});
-    assert.equal(await manager.locator(".dialog-inner").evaluate(node => node.scrollWidth <= node.clientWidth), true);
+    assert.equal(await manager.evaluate(node => node.scrollWidth <= node.clientWidth + 1), true);
     await manager.getByRole("button", {name: /^Test/}).click();
     page.once("dialog", dialog => dialog.accept());
     await manager.getByRole("button", {name: "Delete profile", exact: true}).click();
     await manager.getByRole("status").filter({hasText: "Profile deleted."}).waitFor();
     assert.equal(await manager.getByRole("button", {name: /^Test/}).count(), 0);
-    await manager.getByText("Project settings", {exact: true}).click();
     await manager.getByRole("textbox", {name: "Project display name"}).fill("Renamed Project");
     await manager.getByRole("button", {name: "Rename project", exact: true}).click();
     await manager.getByRole("heading", {name: "Renamed Project", exact: true}).waitFor();
-    await manager.getByRole("button", {name: "Close", exact: true}).click();
+    await nav(page, "All files").click();
     assert.equal(await page.locator("#profile").inputValue(), "hard");
     assert.equal(await editor.inputValue(), draft);
     assert.deepEqual(requests.filter(item => item.pathname === "/api/project/manage").map(({data}) =>
@@ -688,43 +685,43 @@ test("profile manager targets another profile and preserves unsaved editor work"
         ["rename_profile", "easy"], ["set_default", "easy"], ["delete_profile", "test"], ["rename_project", undefined]
     ]);
 
-    await page.getByRole("button", {name: "Manage projects & profiles"}).click();
+    await nav(page, "Project & profiles").click();
     await manager.getByRole("button", {name: /^Experiment/}).click();
     page.once("dialog", dialog => dialog.dismiss());
     await manager.getByRole("button", {name: "Open in editor", exact: true}).click();
-    assert.equal(await manager.isVisible(), true);
+    assert.equal(await page.locator("#profile").inputValue(), "hard");
 
     fixture.unavailableProfile = "easy";
     page.once("dialog", dialog => dialog.accept());
     await manager.getByRole("button", {name: "Open in editor", exact: true}).click();
     await manager.getByRole("status").filter({hasText: "Fixture profile could not be loaded."}).waitFor();
     assert.equal(await page.locator("#profile").inputValue(), "hard");
+    await nav(page, "All files").click();
     assert.equal(await editor.inputValue(), draft);
 
+    await nav(page, "Project & profiles").click();
+    await manager.getByRole("button", {name: /^Experiment/}).click();
     fixture.unavailableProfile = null;
     let enableProfileLoad;
     fixture.profileLoadGate = new Promise(resolve => { enableProfileLoad = resolve; });
     page.once("dialog", dialog => dialog.accept());
     try {
         await manager.getByRole("button", {name: "Open in editor", exact: true}).click();
-        assert.equal(await manager.getByRole("button", {name: "Close", exact: true}).isDisabled(), true);
-        await page.keyboard.press("Escape");
-        assert.equal(await manager.isVisible(), true);
+        assert.equal(await page.locator("#profile").isDisabled(), true);
     } finally {
         enableProfileLoad();
     }
-    await manager.waitFor({state: "hidden"});
-    assert.equal(await page.locator("#profile").inputValue(), "easy");
+    await page.waitForFunction(() => document.querySelector("#profile").value === "easy");
     assert.equal(await editor.inputValue(), commander);
 
-    await page.getByRole("button", {name: "Manage projects & profiles"}).click();
+    await nav(page, "Project & profiles").click();
     await manager.getByRole("button", {name: /^Hard/}).click();
     await manager.getByRole("button", {name: "Make default", exact: true}).click();
     await manager.getByRole("status").filter({hasText: "Default profile updated."}).waitFor();
     await manager.getByRole("button", {name: /^Experiment/}).click();
     page.once("dialog", dialog => dialog.accept());
     await manager.getByRole("button", {name: "Delete profile", exact: true}).click();
-    await manager.waitFor({state: "hidden"});
+    await page.waitForFunction(() => document.querySelector("#profile").value === "hard");
     assert.equal(await page.locator("#profile").inputValue(), "hard");
 });
 

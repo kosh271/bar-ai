@@ -33,9 +33,11 @@
       <label class="side-field">Profile <select id="profile" aria-label="Profile" data-workspace-tip></select></label>
       <button id="new-project" class="side-action" data-workspace-tip>＋ New AI</button>
       <button id="clone" class="side-action" data-workspace-tip>＋ Duplicate profile</button>
-      <button id="manage-project" class="side-action" data-workspace-tip>Manage projects &amp; profiles</button>
       <nav id="navigation" aria-label="Workshop sections">
         <div class="side-label nav-label">MANAGE</div>
+        <button data-page="projects"><span>▤</span> Project &amp; profiles</button>
+        <button data-page="runtime"><span>❖</span> AI runtime</button>
+        <button data-page="import"><span>⇵</span> Import / Export</button>
         <button data-page="manage"><span>⇄</span> AI install / remove</button>
         <div class="side-label nav-label">DESIGN</div>
         <button data-page="overview"><span>◫</span> Overview</button>
@@ -47,6 +49,7 @@
         <button data-page="units"><span>⬡</span> Unit behavior</button>
         <button data-page="placement"><span>▧</span> Building placement</button>
         <button data-page="advanced"><span>⚙</span> All files</button>
+        <div class="side-label nav-label">TEST</div>
         <button data-page="match"><span>▶</span> Test match</button>
         <button data-page="experiments"><span>▥</span> Tournaments &amp; sweeps</button>
         <button data-page="replays"><span>↻</span> Played games</button>

@@ -212,6 +212,60 @@ window.StudioGuides = {
             ["Diff", "A view of added, removed, or modified text."]
         ]
     },
+    projects: {
+        intro: "Project & profiles lets you organize your active AI project and its strategies. Rename or remove the project under Project settings, and rename, switch, merge, or remove profiles below.",
+        brief: [
+            "Use Project settings at the top to rename or permanently delete the project. For ZIP backups, use Import / Export in the sidebar.",
+            "Select a profile on the left to inspect or manage it without losing unsaved edits in the editor.",
+            "Use Rename profile, Make default, Merge profiles, or Delete profile for the selected profile.",
+            "Use Open in editor to load the selected profile and jump back to your last editor page."
+        ],
+        detail: [
+            ["Managing without switching", "Selecting a profile in the list targets it for management actions without discarding pending edits in the currently open profile. Open in editor switches the active editor profile and asks for confirmation if there are unsaved changes."],
+            ["Default profile and deletion", "Each project keeps at least one profile and one default profile. To delete the current default profile, mark another profile as default first. Deleting a profile removes it from the project workspace."],
+            ["Exports and backups", "Use Import / Export in the sidebar to download or import profile ZIPs and full project ZIPs."]
+        ],
+        glossary: [
+            ["Project", "An editable AI folder containing one or more profiles and optional native runtime files."],
+            ["Profile", "A named strategy inside a project."],
+            ["Default profile", "The profile BAR uses when no alternate profile is selected."]
+        ]
+    },
+    runtime: {
+        intro: "AI runtime controls the native DLL used by all profiles of the selected AI project. Enable C++ or Rust sources, compile a new SkirmishAI.dll locally, inspect build logs, or attach a custom runtime package.",
+        brief: [
+            "Check the source status and toolchain requirements shown at the top of the panel.",
+            "For BARbarIAn C++ or from-scratch C++/Rust projects, click Enable C++ (when needed) or Generate DLL to compile locally.",
+            "Use View build log or Download full build log to inspect compiler output, and Download DLL or Download native source to save artifacts.",
+            "Expand Attach or replace runtime to supply a prebuilt Windows x64 DLL or a native source ZIP."
+        ],
+        detail: [
+            ["Project-wide runtime", "A single native runtime and DLL belong to the AI project root and are shared by every profile inside that project. Rebuilding or attaching a runtime applies to all profiles of the AI."],
+            ["Toolchain checks", "Studio checks Docker for C++ builds and local Cargo/rustc for Rust builds. If a build is already running, Generate DLL can cancel and restart it using the latest saved source files."],
+            ["Legacy layouts", "If a project still uses per-profile C++ folders or runtimes, a warning banner appears with Review & update layout to migrate it to the project root."]
+        ],
+        glossary: [
+            ["SkirmishAI.dll", "The compiled Windows native AI library loaded by BAR's engine."],
+            ["Source ZIP", "A packaged archive of native AI source files used for reproducible builds and provenance."]
+        ]
+    },
+    import: {
+        intro: "Import / Export lets you download backups and bring saved Studio ZIP archives into your workspace. Export or import a single profile ZIP within the selected project, or export and import a full project ZIP.",
+        brief: [
+            "Under Export, choose a profile and click Export profile ZIP, or click Export project ZIP to download the entire project.",
+            "To add a profile to the active project, choose a Studio profile ZIP under Import a profile, enter a name, and click Import profile ZIP.",
+            "To add a whole AI project (including multiple profiles), choose a Studio project ZIP under Import a project and click Import project ZIP.",
+            "Studio asks before discarding unsaved edits when switching to a newly imported profile or project."
+        ],
+        detail: [
+            ["Profile vs. project archives", "A profile ZIP contains one strategy's configuration and script files and is exported from or added inside the currently selected AI project. A project ZIP contains the project manifest, all profiles, and optional runtime metadata, and creates a separate AI project on import."],
+            ["Safety checks", "Exports read saved files on disk. On import, Studio validates archive paths, sizes, and structure so existing projects are not overwritten."]
+        ],
+        glossary: [
+            ["Profile ZIP", "An exported archive of one profile's files."],
+            ["Project ZIP", "An exported archive of an entire AI project."]
+        ]
+    },
     manage: {
         intro: "AI install & remove connects your Studio projects to an installed copy of Beyond All Reason. Choose the BAR folder and engine that will run your AI, then install the selected project's saved profiles. Install again after editing if you want BAR to use the new files. This page can also remove a copy previously installed by Studio. Close BAR before installing or removing and reopen it to refresh the AI list.",
         brief: [
