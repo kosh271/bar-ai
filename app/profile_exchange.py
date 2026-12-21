@@ -97,7 +97,8 @@ def load_archive(project: Path, name: str, source: BinaryIO) -> Path:
         raise projects.ProjectError("Compressed profile archive exceeds its size limit.")
     target = _destination(project, name)
     with tempfile.TemporaryDirectory(prefix=".staging-", dir=target.parent) as temporary:
-        staged = Path(temporary)
+        staged = Path(temporary) / target.name
+        staged.mkdir()
         try:
             with zipfile.ZipFile(source) as archive:
                 project_archive._extract(archive, staged)
@@ -110,7 +111,7 @@ def load_archive(project: Path, name: str, source: BinaryIO) -> Path:
             raise projects.ProjectError("A profile ZIP may contain only metadata, configuration, and scripts.")
         metadata["name"] = name.strip()
         (staged / "profile.json").write_bytes(_metadata_bytes(metadata, files))
-        staged.rename(target)
+        projects.rename_directory(staged, target)
     return target
 
 
@@ -430,12 +431,13 @@ def merge(preferred: dict[str, bytes], other: dict[str, bytes]) -> tuple[dict[st
 def save_merge(project: Path, name: str, files: dict[str, bytes]) -> Path:
     target = _destination(project, name)
     with tempfile.TemporaryDirectory(prefix=".staging-", dir=target.parent) as temporary:
-        staged = Path(temporary)
+        staged = Path(temporary) / target.name
+        staged.mkdir()
         for path, data in files.items():
             destination = staged / path
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(data)
         metadata = {"name": name.strip()}
         (staged / "profile.json").write_bytes(_metadata_bytes(metadata, files))
-        staged.rename(target)
+        projects.rename_directory(staged, target)
     return target

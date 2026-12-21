@@ -164,7 +164,8 @@ def load(root: Path, source: BinaryIO) -> Path:
         raise projects.ProjectError("Projects directory cannot be a link.")
     root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".staging-", dir=root) as temporary:
-        staged = Path(temporary)
+        staged = Path(temporary) / "project"
+        staged.mkdir()
         try:
             with zipfile.ZipFile(source) as archive:
                 _extract(archive, staged)
@@ -188,6 +189,13 @@ def load(root: Path, source: BinaryIO) -> Path:
                 except UnicodeError as error:
                     raise projects.ProjectError(f"Profile file must be UTF-8: {relative}") from error
         target = projects._unique_child(root, key)
-        project_history.ensure(staged)
-        staged.rename(target)
+        projects.rename_directory(staged, target)
+    try:
+        project_history.ensure(target)
+    except Exception:
+        try:
+            projects._delete_tree(target)
+        except (OSError, projects.ProjectError):
+            pass
+        raise
     return target

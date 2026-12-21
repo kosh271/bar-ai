@@ -8,6 +8,7 @@ import re
 import shutil
 import stat
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -65,6 +66,18 @@ def _key(name: str, *, project: bool) -> str:
     if key.upper() in _DEVICES:
         raise ProjectError(f"{name!r} is a reserved Windows name.")
     return key
+
+
+def rename_directory(source: Path, destination: Path) -> None:
+    """Retry transient Windows directory-rename locks after bulk file extraction."""
+    for attempt in range(25):
+        try:
+            source.rename(destination)
+            return
+        except PermissionError as error:
+            if os.name != "nt" or getattr(error, "winerror", None) not in (5, 32) or attempt == 24:
+                raise
+            time.sleep(min(0.25, 0.05 * (attempt + 1)))
 
 
 def _unique_child(parent: Path, key: str) -> Path:
@@ -302,7 +315,7 @@ def create_project(root: Path, name: str, stock: Path, *, source_label: str = ""
         profile = staged / "profiles" / "hard"
         _copy_profile(stock, profile, "hard", "Hard", source_label)
         _write_metadata(staged / "project.json", {"name": name.strip(), "short_name": key, "default_profile": "hard"})
-        staged.rename(target)
+        rename_directory(staged, target)
     return target
 
 
@@ -349,7 +362,7 @@ def _create_native_template_project(
             source_url="",
             source_revision=source_revision,
         )
-        staged.rename(target)
+        rename_directory(staged, target)
     return target
 
 
@@ -418,7 +431,7 @@ def _create_profile(
             metadata["name"] = name.strip()
             metadata.pop("game_key", None)
             _write_metadata(staged / "profile.json", metadata)
-        staged.rename(target)
+        rename_directory(staged, target)
     return target
 
 

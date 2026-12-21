@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from app import cpp_workspace, native_runtime, project_archive, projects, rust_workspace
+from app import cpp_workspace, native_runtime, project_archive, project_history, projects, rust_workspace
 
 from app.projects import (
     ProjectError,
@@ -296,6 +296,103 @@ class ProjectTests(unittest.TestCase):
         with self.assertRaisesRegex(ProjectError, "reserved Windows"):
             create_rust_project(self.projects, "CON")
         self.assertEqual([entry.name for entry in self.projects.iterdir()], ["RustBot"])
+
+    def test_rename_directory_retries_transient_windows_locks(self):
+        def win_permission_error(winerror):
+            error = PermissionError("Access is denied")
+            error.winerror = winerror
+            return error
+
+        source = self.root / "stage"
+        target = self.root / "dest"
+        source.mkdir()
+        (source / "marker.txt").write_text("ok", encoding="utf-8")
+        real_rename = Path.rename
+        transient = [win_permission_error(5), win_permission_error(32)]
+
+        def flaky_rename(path, destination):
+            if path == source and transient:
+                raise transient.pop(0)
+            return real_rename(path, destination)
+
+        with patch("app.projects.os.name", "nt"), \
+             patch("app.projects.time.sleep") as sleep, \
+             patch.object(Path, "rename", flaky_rename):
+            projects.rename_directory(source, target)
+        self.assertFalse(source.exists())
+        self.assertEqual((target / "marker.txt").read_text(encoding="utf-8"), "ok")
+        self.assertEqual(sleep.call_count, 2)
+
+        for code in (13, None):
+            with self.subTest(winerror=code):
+                err = win_permission_error(code)
+                with patch("app.projects.os.name", "nt"), \
+                     patch("app.projects.time.sleep") as sleep, \
+                     patch.object(Path, "rename", side_effect=err):
+                    with self.assertRaises(PermissionError):
+                        projects.rename_directory(target, source)
+                sleep.assert_not_called()
+
+        with patch("app.projects.os.name", "nt"), \
+             patch("app.projects.time.sleep") as sleep, \
+             patch.object(Path, "rename", side_effect=win_permission_error(5)):
+            with self.assertRaises(PermissionError):
+                projects.rename_directory(target, source)
+        self.assertEqual(sleep.call_count, 24)
+
+    def test_zip_import_retries_rename_and_initializes_history_after_publish(self):
+        project = create_project(self.projects, "My AI", self.stock)
+        archive = io.BytesIO()
+        project_archive.write(project, archive)
+        archive.seek(0)
+
+        destination = self.root / "imported"
+        destination.mkdir()
+        real_rename = Path.rename
+        real_ensure = project_history.ensure
+        history_paths = []
+        failed_once = False
+
+        def flaky_rename(path, target):
+            nonlocal failed_once
+            if target == destination / "MyAI" and not failed_once:
+                failed_once = True
+                error = PermissionError("Access is denied")
+                error.winerror = 5
+                raise error
+            return real_rename(path, target)
+
+        def spy_ensure(path):
+            history_paths.append(path)
+            return real_ensure(path)
+
+        with patch("app.projects.os.name", "nt"), \
+             patch("app.projects.time.sleep") as sleep, \
+             patch.object(Path, "rename", flaky_rename), \
+             patch.object(project_archive.project_history, "ensure", side_effect=spy_ensure):
+            imported = project_archive.load(destination, archive)
+
+        self.assertTrue(failed_once)
+        sleep.assert_called_once()
+        self.assertEqual(imported, destination / "MyAI")
+        self.assertEqual(history_paths, [imported])
+        self.assertTrue(all(".staging-" not in p.name for p in history_paths))
+        self.assertTrue((imported / ".git").is_dir())
+        self.assertEqual([entry.name for entry in destination.iterdir()], ["MyAI"])
+
+    def test_zip_import_cleans_target_when_history_initialization_fails(self):
+        project = create_project(self.projects, "My AI", self.stock)
+        archive = io.BytesIO()
+        project_archive.write(project, archive)
+        archive.seek(0)
+
+        destination = self.root / "imported-fail"
+        destination.mkdir()
+        with patch.object(project_archive.project_history, "ensure",
+                          side_effect=project_history.HistoryError("git unavailable")):
+            with self.assertRaisesRegex(project_history.HistoryError, "git unavailable"):
+                project_archive.load(destination, archive)
+        self.assertEqual(list(destination.iterdir()), [])
 
 
 if __name__ == "__main__":

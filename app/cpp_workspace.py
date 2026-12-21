@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import stat
 import tempfile
-import time
 import zipfile
 import zlib
 
@@ -35,16 +34,7 @@ def enabled(project: Path) -> bool:
     return os.path.lexists(project / DIRECTORY)
 
 
-def _rename_directory(source: Path, destination: Path) -> None:
-    """Retry transient Windows directory-rename locks after bulk file extraction."""
-    for attempt in range(20):
-        try:
-            source.rename(destination)
-            return
-        except PermissionError as error:
-            if os.name != "nt" or getattr(error, "winerror", None) not in (5, 32) or attempt == 19:
-                raise
-            time.sleep(min(0.25, 0.05 * (attempt + 1)))
+_rename_directory = projects.rename_directory
 
 
 def enable(project: Path, *, template: str = "barbarian") -> None:

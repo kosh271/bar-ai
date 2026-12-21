@@ -1116,7 +1116,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 projects.list_profiles(staged)
                 if any(child.name.casefold() == key.casefold() for child in root.iterdir()):
                     raise projects.ProjectError(f"{key!r} already exists in {root}.")
-                staged.rename(root / key)
+                projects.rename_directory(staged, root / key)
         except OSError as error:
             raise projects.ProjectError(f"Cannot clone project: {error}") from error
         result = {"project": key, "name": name}

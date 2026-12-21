@@ -271,7 +271,7 @@ def create_bundle(
         read(stage, verify_source_crc=True)
         if directory.exists():
             directory.rmdir()
-        stage.rename(directory)
+        projects.rename_directory(stage, directory)
     return read(directory)
 
 
@@ -324,20 +324,20 @@ def set_runtime(project: Path, bundle: Path | None) -> None:
         if _read_attachment(slots) != previous or (bundle is not None and not previous and slots):
             raise projects.ProjectError("The native runtime changed before it could be replaced.")
         if previous:
-            destination.rename(saved)
+            projects.rename_directory(destination, saved)
         try:
             if previous and read(saved).fingerprint != previous.fingerprint:
                 raise projects.ProjectError("The native runtime changed before it could be replaced.")
             if bundle is not None:
-                staged.rename(destination)
+                projects.rename_directory(staged, destination)
                 moved = True
             committed = True
         except (OSError, projects.ProjectError) as error:
             try:
                 if moved:
-                    destination.rename(staged)
+                    projects.rename_directory(destination, staged)
                 if saved.exists():
-                    saved.rename(destination)
+                    projects.rename_directory(saved, destination)
             except OSError as rollback:
                 retain_for_recovery = True
                 raise projects.ProjectError(
