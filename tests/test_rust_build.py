@@ -210,23 +210,24 @@ class RustBuildTest(unittest.TestCase):
         self.assertEqual(receipt["dll_sha256"], hashlib.sha256(dll_bytes).hexdigest())
 
     def test_build_checks_inputs_and_rejects_bad_cargo_outputs(self):
+        prereqs = {
+            "ready": True, "legacy_ready": True, "engine": rust_build.ENGINE,
+            "toolchain": "rust", "target": "x86_64-pc-windows-msvc", "cross_target": "",
+            "rustc_version": "rustc 1.93.1", "message": "Rust ready",
+        }
         cases = [
             ("recipe", "recoil-windows-x64", "Rust build recipe"),
             ("engine", "recoil_other", "2026.09.03"),
             ("source_sha256", "0" * 64, "source.*changed"),
             ("dll", self.root / "supplied.dll", "already.*DLL"),
         ]
-        for field, value, message in cases:
-            with self.subTest(field=field):
-                runtime = SimpleNamespace(**{**vars(self.runtime), field: value})
-                with self.assertRaisesRegex(native_build.BuildError, message):
-                    rust_build.build(runtime, self.dll, self.log, stop=self.stop)
+        with patch("app.rust_build.prerequisites", return_value=prereqs):
+            for field, value, message in cases:
+                with self.subTest(field=field):
+                    runtime = SimpleNamespace(**{**vars(self.runtime), field: value})
+                    with self.assertRaisesRegex(native_build.BuildError, message):
+                        rust_build.build(runtime, self.dll, self.log, stop=self.stop)
 
-        prereqs = {
-            "ready": True, "legacy_ready": True, "engine": rust_build.ENGINE,
-            "toolchain": "rust", "target": "x86_64-pc-windows-msvc", "cross_target": "",
-            "rustc_version": "rustc 1.93.1", "message": "Rust ready",
-        }
         outside_dll = self.root / "outside.dll"
         outside_dll.write_bytes(b"escape")
 

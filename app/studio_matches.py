@@ -84,6 +84,7 @@ class MatchBatch:
     games: list[QueuedGame] = field(default_factory=list)
     completion: tuple[dict, dict, str] | None = None
     history_error: str | None = None
+    record_telemetry: bool = False
 
 
 @dataclass(kw_only=True)
@@ -1652,6 +1653,7 @@ class MatchService:
     def _run_game(
         self, engine_dir: Path, data: Path, map_name: str, game: str, players: list[headless.Player],
         minutes: int, *, skip_smoke: bool, task: GameExecution, record_demo: bool = False,
+        record_telemetry: bool = False,
         extra_units: bool = False, real_time_deadline: float | None = None,
         start_options: dict | None = None,
     ) -> tuple[str, Path, bool, bool, list[dict]]:
@@ -1706,6 +1708,7 @@ class MatchService:
             summary, path = headless.run_match(
                 engine_dir, data, self.local_data, map_name, game, players, minutes, game_stop,
                 progress, skip_smoke=skip_smoke, process_started=process_started, record_demo=record_demo,
+                record_telemetry=record_telemetry,
                 extra_units=extra_units, capture_stats=True, start_options=start_options,
             )
         except Exception as error:
@@ -2406,6 +2409,7 @@ class MatchService:
         self, bar_root: str | Path, engine: str, game: str, map_name: str,
         players: list[dict], minutes: int, skip_smoke: bool, series: dict | None,
         record_demo: bool, extra_units: bool, start_options: dict | None,
+        *, record_telemetry: bool = False,
     ) -> MatchBatch:
         selected, engine_dir = self._selected(bar_root, engine)
         missing = discovery.engine_readiness(selected, engine)
@@ -2428,7 +2432,8 @@ class MatchService:
         self._prepare_storage(engine_dir, selected.data)
         projects = self._capture_project_snapshots(roster, selected.data, engine)
         batch = MatchBatch(uuid.uuid4().hex, engine_dir, selected.data, engine, game, minutes,
-                           skip_smoke, record_demo, extra_units, start_options, series, projects, roster)
+                           skip_smoke, record_demo, extra_units, start_options, series, projects, roster,
+                           record_telemetry=record_telemetry)
         maps = series["maps"] if series else [map_name]
         batch.provenance = studio_experiments.run_provenance(engine_dir, maps, roster)
         pairs = series["faction_pairs"] if series else []
@@ -2456,12 +2461,14 @@ class MatchService:
     def start(
         self, bar_root: str | Path, engine: str, game: str, map_name: str,
         players: list[dict], minutes: int, skip_smoke: bool = False,
-        series: dict | None = None, *, record_demo: bool = False, extra_units: bool = False,
-        parallel_games: int | None = None, start_options: dict | None = None,
+        series: dict | None = None, *, record_demo: bool = False, record_telemetry: bool = False,
+        extra_units: bool = False, parallel_games: int | None = None, start_options: dict | None = None,
     ) -> dict:
         """Queue a match or benchmark series from the last successful scan."""
         if type(record_demo) is not bool:
             raise headless.MatchError("record_demo must be a boolean.")
+        if type(record_telemetry) is not bool:
+            raise headless.MatchError("record_telemetry must be a boolean.")
         if type(extra_units) is not bool:
             raise headless.MatchError("extra_units must be a boolean.")
         if start_options is not None:
@@ -2483,7 +2490,8 @@ class MatchService:
             try:
                 try:
                     batch = self._prepare_batch(bar_root, engine, game, map_name, players, minutes, skip_smoke,
-                                                series, record_demo, extra_units, start_options)
+                                                series, record_demo, extra_units, start_options,
+                                                record_telemetry=record_telemetry)
                 except (headless.MatchError, OSError, ValueError) as error:
                     if self._admitting_to_queue or self.is_busy():
                         raise
@@ -2569,7 +2577,8 @@ class MatchService:
         try:
             summary, path, timed_out, cancelled, events = self._run_game(
                 batch.engine_dir, batch.data, row["map"], batch.game, task.players, batch.minutes,
-                skip_smoke=batch.skip_smoke, record_demo=batch.record_demo, extra_units=batch.extra_units, task=task,
+                skip_smoke=batch.skip_smoke, record_demo=batch.record_demo,
+                record_telemetry=batch.record_telemetry, extra_units=batch.extra_units, task=task,
                 start_options=batch.start_options,
             )
             if timed_out:

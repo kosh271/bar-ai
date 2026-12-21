@@ -106,6 +106,8 @@ class MatchServiceTests(unittest.TestCase):
     def test_record_demo_is_strict_and_result_artifacts_are_exposed(self):
         with self.assertRaisesRegex(MatchError, "record_demo must be a boolean"):
             self.service.start("bar", "engine", "Game", "Map", PLAYERS, 1, record_demo=1)
+        with self.assertRaisesRegex(MatchError, "record_telemetry must be a boolean"):
+            self.service.start("bar", "engine", "Game", "Map", PLAYERS, 1, record_telemetry=1)
         self.assertEqual(self.scan()["state"], "completed")
         run = self.service.local_data / "matches" / "match-test"
         (run / "demos").mkdir(parents=True)
@@ -114,9 +116,10 @@ class MatchServiceTests(unittest.TestCase):
         replays = [{"path": "demos/recorded.sdfz", "size_bytes": 4}]
         (run / "result.json").write_text(json.dumps({"telemetry": telemetry, "replays": replays}), encoding="utf-8")
         with patch("app.studio_matches.headless.run_match", return_value=("Done", run)) as launch:
-            self.service.start("bar", "engine", "Game", "Map", PLAYERS, 1, record_demo=True)
+            self.service.start("bar", "engine", "Game", "Map", PLAYERS, 1, record_demo=True, record_telemetry=True)
             status = self.wait()
             self.assertIs(launch.call_args.kwargs["record_demo"], True)
+            self.assertIs(launch.call_args.kwargs["record_telemetry"], True)
         self.assertEqual(status["result"]["telemetry"], telemetry)
         self.assertEqual(status["logs"]["run_id"], "match-test")
         self.assertEqual(status["logs"]["replays"], replays)
@@ -140,7 +143,7 @@ class MatchServiceTests(unittest.TestCase):
         self.assertEqual(self.scan()["result"]["content"], CONTENT)
 
         def run(engine, data, local, map_name, game, players, minutes, stop, progress, *,
-                skip_smoke, process_started, record_demo, extra_units, capture_stats, start_options):
+                skip_smoke, process_started, record_demo, extra_units, capture_stats, start_options, record_telemetry=False):
             self.assertTrue(skip_smoke)
             self.assertTrue(extra_units)
             self.assertEqual(players[0].name, "Display")
@@ -261,7 +264,7 @@ class MatchServiceTests(unittest.TestCase):
         match.poll.return_value = None
 
         def run(engine, data, local, map_name, game, players, minutes, stop, progress, *,
-                skip_smoke, process_started, record_demo, extra_units, capture_stats, start_options):
+                skip_smoke, process_started, record_demo, extra_units, capture_stats, start_options, record_telemetry=False):
             process_started(smoke)
             smoke_ready.set()
             advance.wait(2)
@@ -344,7 +347,7 @@ class MatchServiceTests(unittest.TestCase):
         self.assertIn("Profile", status["error"])
 
         def run(engine, data, local, map_name, game, players, minutes, stop, progress, *,
-                skip_smoke, process_started, record_demo, extra_units, capture_stats, start_options):
+                skip_smoke, process_started, record_demo, extra_units, capture_stats, start_options, record_telemetry=False):
             progress(MatchProgress("smoke", "Failed", 1, "Smoke logs: smoke"))
             return "Smoke test failed", self.root / "smoke"
 
@@ -373,7 +376,7 @@ class MatchServiceTests(unittest.TestCase):
         self.assertEqual(status["result"]["catalog"], catalog)
         self.assertEqual(self.service.latest_catalog(), catalog)
         def fail_smoke(engine, data, local, map_name, game, players, minutes, stop, progress, *,
-                       skip_smoke, process_started, record_demo, extra_units, capture_stats, start_options):
+                       skip_smoke, process_started, record_demo, extra_units, capture_stats, start_options, record_telemetry=False):
             progress(MatchProgress("smoke", "Failed"))
             return "Smoke test failed", self.root
         with patch("app.studio_matches.headless.run_match", side_effect=fail_smoke):
@@ -485,7 +488,7 @@ class MatchServiceTests(unittest.TestCase):
                 pass
 
         def run(engine, data, local, map_name, game, players, minutes, stop, progress, *,
-                skip_smoke, process_started, record_demo, extra_units, capture_stats, start_options):
+                skip_smoke, process_started, record_demo, extra_units, capture_stats, start_options, record_telemetry=False):
             self.assertTrue(stop.is_set())
             raise MatchError("Stopped")
 
@@ -813,10 +816,10 @@ class BenchmarkSeriesAndHistoryTests(unittest.TestCase):
             stop.wait(3)
             raise MatchError("Stopped by user.")
 
-        def delayed_prepare(*args):
+        def delayed_prepare(*args, **kwargs):
             preparing.set()
             continue_preparation.wait(3)
-            return prepare(*args)
+            return prepare(*args, **kwargs)
 
         # The generic test roster contains two profiles of the same installed AI.
         def start():

@@ -156,6 +156,25 @@ class HeadlessMatchTests(unittest.TestCase):
             self.assertEqual(result["start_options"], options)
         self.assertEqual(popen.call_count, 2)
 
+    def test_match_environment_controls_telemetry_flags(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = root / "run"
+            with patch.dict("os.environ", {"VEIN_TRACE_DIR": "old-dir"}, clear=False):
+                disabled = headless._match_environment(root, run, root, record_telemetry=False)
+                self.assertEqual(disabled["STUDIO_AI_TELEMETRY"], "0")
+                self.assertEqual(disabled["VEIN_TRACE_LIVE"], "off")
+                self.assertNotIn("VEIN_TRACE_DIR", disabled)
+
+                enabled = headless._match_environment(root, run, root, record_telemetry=True)
+                self.assertEqual(enabled["STUDIO_AI_TELEMETRY"], "1")
+                self.assertEqual(enabled["VEIN_TRACE_DIR"], str(run))
+                self.assertEqual(enabled["VEIN_TRACE_LIVE"], "0")
+
+        with self.assertRaisesRegex(MatchError, "record_telemetry must be a boolean"):
+            run_match(Path("."), Path("."), Path("."), "Map", "Game", self.players, 1, self.stop,
+                      record_telemetry="yes")
+
     def test_start_box_configurations_emit_expected_start_pos_type_and_rects(self):
         base = {"starting_metal": 2000, "starting_energy": 5000, "starter_base": True, "build_turret": True}
 

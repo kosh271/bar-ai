@@ -971,13 +971,18 @@ class StudioServerTests(unittest.TestCase):
         with patch.object(self.server.match_service, "start", return_value={}) as start:
             self.assertEqual(self._request("/api/match/start", method="POST", body=payload)[0], 200)
             self.assertIs(start.call_args.kwargs["record_demo"], False)
+            self.assertIs(start.call_args.kwargs["record_telemetry"], False)
             self.assertEqual(self._request("/api/match/start", method="POST",
-                                           body={**payload, "record_demo": True, "parallel_games": 3})[0], 200)
+                                           body={**payload, "record_demo": True, "record_telemetry": True,
+                                                 "parallel_games": 3})[0], 200)
             self.assertIs(start.call_args.kwargs["record_demo"], True)
+            self.assertIs(start.call_args.kwargs["record_telemetry"], True)
             self.assertEqual(start.call_args.kwargs["parallel_games"], 3)
             for invalid in (None, "false", 1, []):
                 self.assertEqual(self._request("/api/match/start", method="POST",
                                                body={**payload, "record_demo": invalid})[0], 400)
+                self.assertEqual(self._request("/api/match/start", method="POST",
+                                               body={**payload, "record_telemetry": invalid})[0], 400)
             self.assertEqual(start.call_count, 2)
 
     def test_match_cancel_game_targets_an_authenticated_queue_and_game(self):

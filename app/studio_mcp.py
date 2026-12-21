@@ -481,17 +481,20 @@ def create_server(studio: StudioClient):
 
     @register_tool(annotations=starts_work)
     def start_test_match(game: str, map_name: str, players: list[MatchPlayer], game_minutes: int,
-                         record_demo: bool = False, parallel_games: int | None = None,
+                         record_demo: bool = False, record_telemetry: bool = False,
+                         parallel_games: int | None = None,
                          start_options: StartOptions | None = None,
                          series: BenchmarkSeries | None = None) -> dict[str, Any]:
         """Queue a headless test match with installed players. Each player needs short_name, version, profile,
         faction (Armada, Cortex, or Legion), and ally (0 or 1). game_minutes is simulated game time.
+        Set record_telemetry=True to enable AI telemetry recording and live streaming (defaults to False).
         Supply series for repeated benchmark games, optional map and faction rotations, and swapped sides.
         If supplied, parallel_games changes the shared limit for concurrent games."""
         return _status(studio.request("/api/match/start", {
             **studio.installation(), "game": game, "map_name": map_name,
             "players": [player.model_dump() for player in players],
             "minutes": game_minutes, "skip_smoke": False, "record_demo": record_demo,
+            "record_telemetry": record_telemetry,
             "parallel_games": parallel_games,
             "start_options": start_options.model_dump(exclude_none=True) if start_options else None,
             "series": series.model_dump(exclude_none=True) if series else None,

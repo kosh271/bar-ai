@@ -3889,12 +3889,15 @@ function startingConditions(options, changed) {
         startFields.append(label);
         resourceInputs.set(key, input);
     }
-    for (const [key, title] of [["starter_base", "Starter base"], ["build_turret", "Base Builder Turret"]]) {
+    const toggleHelp = {
+        starter_base: "Enable BAR's Quick Start buildings. BAR deducts 800 metal and 400 energy per player, leaving less to spend on later orders.",
+        build_turret: "Give each player a construction turret near their start. The extra building power can speed up the opening and spend resources faster.",
+        extra_units: "Enable BAR's Extra Units Pack (experimentalextraunits) for this match. The extra build options can change an AI's choices, so keep this setting fixed for comparisons.",
+    };
+    for (const [key, title] of [["starter_base", "Starter base"], ["build_turret", "Base Builder Turret"], ["extra_units", "Extra Units Pack"]]) {
         const label = element("label", "field", title), input = element("input");
-        input.type = "checkbox"; input.checked = options[key];
-        describeControl(input, key === "starter_base" ?
-            "Enable BAR's Quick Start buildings. BAR deducts 800 metal and 400 energy per player, leaving less to spend on later orders." :
-            "Give each player a construction turret near their start. The extra building power can speed up the opening and spend resources faster.");
+        input.type = "checkbox"; input.checked = Boolean(options[key]);
+        describeControl(input, toggleHelp[key]);
         input.addEventListener("change", () => updateStartOption(key, input.checked));
         label.append(input);
         startFields.append(label);
@@ -3949,12 +3952,6 @@ function startingConditions(options, changed) {
     );
     const deathModeSelect = deathModeField.querySelector("select");
     customRow.append(deathModeField);
-    const extraLabel = element("label", "field", "Extra units"), extraInput = element("input");
-    extraInput.type = "checkbox"; extraInput.checked = Boolean(options.extra_units);
-    describeControl(extraInput, "Enable experimentalextraunits modoption.");
-    extraInput.addEventListener("change", () => updateStartOption("extra_units", extraInput.checked));
-    extraLabel.append(extraInput);
-    customRow.append(extraLabel);
     customDetails.append(customRow);
 
     function makeCopyTweakButton(label, getValue, copiedMessage, helpText) {
@@ -4023,10 +4020,9 @@ function startingConditions(options, changed) {
         options = {...DEFAULT_START_OPTIONS, ...CUSTOM_START_DEFAULTS, ...next};
         options.modoptions = next?.modoptions ? {...next.modoptions} : {};
         for (const [key, input] of resourceInputs) input.value = options[key];
-        for (const [key, input] of toggleInputs) input.checked = options[key];
+        for (const [key, input] of toggleInputs) input.checked = Boolean(options[key]);
         startBoxSelect.value = options.start_box || "default";
         deathModeSelect.value = options.deathmode || "killall";
-        extraInput.checked = Boolean(options.extra_units);
         tdInput.value = options.tweakdefs || "";
         tuInput.value = options.tweakunits || "";
         moInput.value = formatModoptionsText(options.modoptions);
@@ -4077,7 +4073,6 @@ function startingConditions(options, changed) {
                 key, input.type === "checkbox" ? input.checked : input.valueAsNumber
             ]));
             values.start_box = startBoxSelect.value || "default";
-            values.extra_units = extraInput.checked;
             values.deathmode = deathModeSelect.value || "killall";
             values.tweakdefs = tdInput.value.trim();
             values.tweakunits = tuInput.value.trim();
@@ -4406,11 +4401,11 @@ function matchView(target) {
             describeControl(replay, "Save a replay file for watching the match later. Recording uses disk space and enables Copy to BAR demos when a replay is available.");
             replay.addEventListener("change", () => { m.recordDemo = replay.checked; });
             replayLabel.append(replay);
-            const extra = element("input"), extraLabel = element("label", "field", "Extra Units Pack");
-            extra.type = "checkbox"; extra.checked = m.extraUnits === true;
-            describeControl(extra, "Enable BAR's Extra Units Pack for this match. The extra build options can change an AI's choices, so keep this setting fixed for comparisons.");
-            extra.addEventListener("change", () => { m.extraUnits = extra.checked; });
-            extraLabel.append(extra);
+            const telemetry = element("input"), telemetryLabel = element("label", "field", "Telemetry");
+            telemetry.type = "checkbox"; telemetry.checked = m.recordTelemetry === true;
+            describeControl(telemetry, "Enable AI telemetry recording and live stream (Vein Inspector) for this match. Starts disabled to avoid extra disk and runtime overhead.");
+            telemetry.addEventListener("change", () => { m.recordTelemetry = telemetry.checked; });
+            telemetryLabel.append(telemetry);
             const startLabel = (m.seriesGames || 1) > 1 ? `Queue ${m.seriesGames}-game series` : "Queue match";
             const queueFeedback = element("p", "inline-error");
             queueFeedback.setAttribute("role", "status");
@@ -4441,7 +4436,8 @@ function matchView(target) {
                         minutes: m.minutes,
                         skip_smoke: m.skip,
                         record_demo: m.recordDemo === true,
-                        extra_units: m.extraUnits === true || startOptions.extra_units === true,
+                        record_telemetry: m.recordTelemetry === true,
+                        extra_units: startOptions.extra_units === true,
                         start_options: startOptions,
                     };
                     if ((m.seriesGames || 1) > 1) {
@@ -4470,7 +4466,7 @@ function matchView(target) {
             submit.id = "match-submit";
             describeControl(submit, "Add this match or series to the queue with the chosen settings. Studio runs it as soon as an engine slot is available.");
             submit.disabled = !canQueueMatch(m);
-            settings.append(minuteLabel, skipLabel, replayLabel, extraLabel, submit);
+            settings.append(minuteLabel, skipLabel, replayLabel, telemetryLabel, submit);
             panel.append(settings, queueFeedback);
             if (content.warnings.length) panel.append(notice("Scan warnings: " + content.warnings.join("; "), true));
         }

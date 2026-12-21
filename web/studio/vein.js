@@ -199,7 +199,44 @@
         ].join("\n");
     }
 
+    const TERRAIN_LAYERS = [
+        {id: "vehicle", label: "Terrain: Vehicle", key: "vehicle_rows"},
+        {id: "bot", label: "Terrain: Bot", key: "bot_rows"},
+        {id: "hover", label: "Terrain: Hover", key: "hover_rows"},
+        {id: "climber", label: "Terrain: Climber", key: "climber_rows"},
+        {id: "amphibious", label: "Terrain: Amphibious", key: "amphibious_rows"},
+        {id: "sea_shallow", label: "Terrain: Sea (shallow)", key: "sea_shallow_rows"},
+        {id: "sea_deep", label: "Terrain: Sea (deep)", key: "sea_deep_rows"},
+    ];
+
+    function availableTerrainLayers(terrainGrid) {
+        if (!terrainGrid || typeof terrainGrid !== "object") return [];
+        return TERRAIN_LAYERS.filter(
+            layer => Array.isArray(terrainGrid[layer.key]) && terrainGrid[layer.key].length > 0,
+        );
+    }
+
+    function isValidControlGrid(cg) {
+        return Boolean(cg && Array.isArray(cg.rows) && cg.rows.length > 0 && Number(cg.cell_size) > 0);
+    }
+
+    function hasControlGridData(trace) {
+        if (isValidControlGrid(trace?.map_survey?.control_grid)) return true;
+        return Array.isArray(trace?.snapshots) && trace.snapshots.some(s => isValidControlGrid(s?.control_grid));
+    }
+
+    function controlCellColor(ch) {
+        if (ch === "F" || ch === "1") return "rgba(74, 222, 128, 0.22)";
+        if (ch === "H" || ch === "2") return "rgba(240, 90, 90, 0.22)";
+        if (ch === "C" || ch === "3") return "rgba(250, 204, 21, 0.24)";
+        return null;
+    }
+
     const core = {
+        TERRAIN_LAYERS,
+        availableTerrainLayers,
+        hasControlGridData,
+        controlCellColor,
         formatClock,
         evaluatePerceptronJs,
         cloneWeights,
@@ -381,11 +418,26 @@
         const init = veinState.trace.init || {};
         const snap = findSnapshotAtFrame(veinState.trace.snapshots, veinState.currentFrame);
 
-        // 1. Terrain passability grid
-        if (veinState.terrainLayer !== "off" && survey.terrain_grid) {
+        // 1. Terrain passability / Map control grid
+        if (veinState.terrainLayer === "map_control") {
+            const cg = snap?.control_grid || survey.control_grid || null;
+            if (cg && Array.isArray(cg.rows) && cg.rows.length && cg.cell_size) {
+                const cs = cg.cell_size * scale;
+                for (let gz = 0; gz < cg.rows.length; gz += 1) {
+                    const row = cg.rows[gz];
+                    for (let gx = 0; gx < row.length; gx += 1) {
+                        const color = controlCellColor(row[gx]);
+                        if (!color) continue;
+                        ctx.fillStyle = color;
+                        ctx.fillRect(ox + gx * cs, oy + gz * cs, cs + 0.5, cs + 0.5);
+                    }
+                }
+            }
+        } else if (veinState.terrainLayer !== "off" && survey.terrain_grid) {
             const tg = survey.terrain_grid;
-            const rows = veinState.terrainLayer === "vehicle" ? tg.vehicle_rows : tg.bot_rows;
-            if (Array.isArray(rows) && tg.cell_size) {
+            const layerDef = TERRAIN_LAYERS.find(l => l.id === veinState.terrainLayer);
+            const rows = layerDef ? tg[layerDef.key] : null;
+            if (Array.isArray(rows) && rows.length && tg.cell_size) {
                 const cs = tg.cell_size * scale;
                 for (let gz = 0; gz < rows.length; gz += 1) {
                     const row = rows[gz];
@@ -433,20 +485,43 @@
             for (const p of (survey.passages || [])) {
                 const px = toX(p.x);
                 const py = toY(p.z);
+                const isDeadEnd = Boolean(p.leads_nowhere);
+                const strokeRing = isDeadEnd
+                    ? "rgba(148, 163, 184, 0.3)"
+                    : p.domain === "hover"
+                        ? "rgba(56, 189, 248, 0.7)"
+                        : p.domain === "amphibious"
+                            ? "rgba(45, 212, 191, 0.7)"
+                            : "rgba(250, 204, 21, 0.7)";
+                const strokeAnchor = isDeadEnd
+                    ? "rgba(148, 163, 184, 0.18)"
+                    : p.domain === "hover"
+                        ? "rgba(56, 189, 248, 0.35)"
+                        : p.domain === "amphibious"
+                            ? "rgba(45, 212, 191, 0.35)"
+                            : "rgba(250, 204, 21, 0.35)";
+                const fillCenter = isDeadEnd
+                    ? "#64748b"
+                    : p.domain === "hover"
+                        ? "#38bdf8"
+                        : p.domain === "amphibious"
+                            ? "#2dd4bf"
+                            : "#fde047";
                 if (Array.isArray(p.anchors) && p.anchors.length === 2) {
                     ctx.beginPath();
                     ctx.moveTo(toX(p.anchors[0][0]), toY(p.anchors[0][1]));
                     ctx.lineTo(px, py);
                     ctx.lineTo(toX(p.anchors[1][0]), toY(p.anchors[1][1]));
-                    ctx.strokeStyle = "rgba(250, 204, 21, 0.35)";
-                    ctx.lineWidth = 1.2;
+                    ctx.strokeStyle = strokeAnchor;
+                    ctx.lineWidth = p.primary ? 1.8 : 1.2;
                     ctx.stroke();
                 }
                 ctx.beginPath();
                 ctx.arc(px, py, Math.max(4, (p.width * 0.5) * scale), 0, Math.PI * 2);
-                ctx.strokeStyle = "rgba(250, 204, 21, 0.7)";
+                ctx.strokeStyle = strokeRing;
+                ctx.lineWidth = p.primary ? 2.0 : 1.0;
                 ctx.stroke();
-                ctx.fillStyle = "#fde047";
+                ctx.fillStyle = fillCenter;
                 ctx.fillRect(px - 3, py - 3, 6, 6);
             }
         }
@@ -1222,8 +1297,47 @@
 
         let canvasEl = null;
         let canvasStatusEl = null;
+        let terrainSelEl = null;
+        let terrainOptionsSig = "";
+
+        const syncTerrainSelector = () => {
+            const available = availableTerrainLayers(veinState.trace?.map_survey?.terrain_grid);
+            const hasControl = hasControlGridData(veinState.trace);
+            if (
+                veinState.terrainLayer !== "off"
+                && !(veinState.terrainLayer === "map_control" && hasControl)
+                && !available.some(l => l.id === veinState.terrainLayer)
+            ) {
+                veinState.terrainLayer = "off";
+            }
+            if (!terrainSelEl) return;
+            const sig = [hasControl ? "map_control" : "", ...available.map(l => l.id)].join(",");
+            if (sig !== terrainOptionsSig || terrainSelEl.options.length === 0) {
+                terrainOptionsSig = sig;
+                const opts = [];
+                const offOpt = document.createElement("option");
+                offOpt.value = "off";
+                offOpt.textContent = "Off";
+                opts.push(offOpt);
+                if (hasControl) {
+                    const ctrlOpt = document.createElement("option");
+                    ctrlOpt.value = "map_control";
+                    ctrlOpt.textContent = "Map: Control";
+                    opts.push(ctrlOpt);
+                }
+                for (const layer of available) {
+                    const opt = document.createElement("option");
+                    opt.value = layer.id;
+                    opt.textContent = layer.label;
+                    opts.push(opt);
+                }
+                terrainSelEl.replaceChildren(...opts);
+            }
+            terrainSelEl.value = veinState.terrainLayer;
+        };
 
         const refreshAll = () => {
+            syncTerrainSelector();
             renderDiagnostics();
             renderScrubber();
             if (canvasEl) drawMapCanvas(canvasEl, canvasStatusEl);
@@ -1553,19 +1667,14 @@
 
         function renderMapPanel() {
             const toolbar = element("div", "vein-layer-bar");
-            const terrainSel = document.createElement("select");
-            for (const [val, label] of [["off", "Terrain: Off"], ["vehicle", "Terrain: Vehicle"], ["bot", "Terrain: Bot"]]) {
-                const opt = document.createElement("option");
-                opt.value = val;
-                opt.textContent = label;
-                opt.selected = veinState.terrainLayer === val;
-                terrainSel.append(opt);
-            }
-            terrainSel.addEventListener("change", () => {
-                veinState.terrainLayer = terrainSel.value;
+            terrainSelEl = document.createElement("select");
+            terrainOptionsSig = "";
+            syncTerrainSelector();
+            terrainSelEl.addEventListener("change", () => {
+                veinState.terrainLayer = terrainSelEl.value;
                 drawMapCanvas(canvasEl, canvasStatusEl);
             });
-            toolbar.append(terrainSel);
+            toolbar.append(terrainSelEl);
 
             for (const [key, label] of [
                 ["metal", "Metal"],

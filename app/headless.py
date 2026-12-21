@@ -854,13 +854,22 @@ def _smoke_unknown_ai_errors(text: str, players: list[Player]) -> list[str]:
     return ["The engine reported an unknown Skirmish AI ([FetchSkirmishAILibrary]). Refresh installed content or reinstall the AI."]
 
 
-def _match_environment(data: Path, run: Path, local_data: Path) -> dict[str, str]:
+def _match_environment(
+    data: Path, run: Path, local_data: Path, *, record_telemetry: bool = False,
+) -> dict[str, str]:
     env = {
         **os.environ, "SPRING_DATADIR": str(data), "SPRING_WRITEDIR": str(run),
         "VEIN_FACTORY_CACHE": str((local_data / "vein-factory-cache").resolve()),
     }
-    if os.environ.get("VEIN_RECORD_MATCH_TRACES", "").strip().lower() in {"1", "true", "yes"}:
+    env_record = os.environ.get("VEIN_RECORD_MATCH_TRACES", "").strip().lower() in {"1", "true", "yes"}
+    if record_telemetry or env_record:
+        env["STUDIO_AI_TELEMETRY"] = "1"
         env["VEIN_TRACE_DIR"] = str(run)
+        env.setdefault("VEIN_TRACE_LIVE", "0")
+    else:
+        env["STUDIO_AI_TELEMETRY"] = "0"
+        env.pop("VEIN_TRACE_DIR", None)
+        env["VEIN_TRACE_LIVE"] = "off"
     return env
 
 
@@ -960,6 +969,7 @@ def _run_match(
     engine: Path, data: Path, local_data: Path, map_name: str, game: str,
     players: list[Player], minutes: int, stop: threading.Event, *, archive_cache: Path,
     process_started: Callable[[subprocess.Popen], None] | None = None, record_demo: bool = False,
+    record_telemetry: bool = False,
     extra_units: bool = False, capture_stats: bool = False,
     progress: Callable[[MatchProgress], None] | None = None,
     start_options: dict | None = None,
@@ -978,7 +988,7 @@ def _run_match(
         widgets.mkdir(parents=True)
         (widgets.parent / "Config").mkdir()
         shutil.copyfile(Path(__file__).with_name("match_stats.lua"), widgets / "studio_match_stats.lua")
-    env = _match_environment(data, run, local_data)
+    env = _match_environment(data, run, local_data, record_telemetry=record_telemetry)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as host:
         host.bind(("127.0.0.1", 0))
         host.settimeout(0.25)
@@ -1140,8 +1150,11 @@ def run_match(
     players: list[Player], minutes: int, stop: threading.Event,
     progress: Callable[[MatchProgress], None] | None = None, *, skip_smoke: bool = False,
     process_started: Callable[[subprocess.Popen], None] | None = None, record_demo: bool = False,
+    record_telemetry: bool = False,
     extra_units: bool = False, capture_stats: bool = False, start_options: dict | None = None,
 ) -> tuple[str, Path]:
+    if type(record_telemetry) is not bool:
+        raise MatchError("record_telemetry must be a boolean.")
     build_script(map_name, game, players, minutes, record_demo, extra_units=extra_units, start_options=start_options)
     if stop.is_set():
         raise MatchError("Stopped before the match started.")
@@ -1181,6 +1194,7 @@ def run_match(
     try:
         result, match_path = _run_match(engine, data, local_data, map_name, game, players, minutes, stop,
                                         archive_cache=cache, process_started=process_started, record_demo=record_demo,
+                                        record_telemetry=record_telemetry,
                                         extra_units=extra_units, capture_stats=capture_stats, progress=progress,
                                         start_options=start_options)
     except (MatchError, OSError, ValueError) as error:

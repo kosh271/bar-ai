@@ -67,3 +67,69 @@ test("findSnapshotAtFrame, filterDecisions, and generateRustTest", () => {
     assert.match(rustTest, /DefenseFeatures/);
     assert.match(rustTest, /regression_defense_decision_9_frame_600/);
 });
+
+test("availableTerrainLayers hides missing overlays and preserves order", () => {
+    assert.deepEqual(V.availableTerrainLayers(null), []);
+    assert.deepEqual(V.availableTerrainLayers({}), []);
+    assert.deepEqual(V.availableTerrainLayers({vehicle_rows: [], bot_rows: []}), []);
+
+    const legacy = V.availableTerrainLayers({
+        vehicle_rows: ["10", "01"],
+        bot_rows: ["11", "01"],
+    });
+    assert.deepEqual(legacy.map(l => l.id), ["vehicle", "bot"]);
+
+    const full = V.availableTerrainLayers({
+        vehicle_rows: ["1"],
+        bot_rows: ["1"],
+        hover_rows: ["1"],
+        climber_rows: ["1"],
+        amphibious_rows: ["1"],
+        sea_shallow_rows: ["1"],
+        sea_deep_rows: ["1"],
+    });
+    assert.deepEqual(full.map(l => l.id), [
+        "vehicle", "bot", "hover", "climber", "amphibious", "sea_shallow", "sea_deep",
+    ]);
+    assert.deepEqual(full.map(l => l.label), [
+        "Terrain: Vehicle",
+        "Terrain: Bot",
+        "Terrain: Hover",
+        "Terrain: Climber",
+        "Terrain: Amphibious",
+        "Terrain: Sea (shallow)",
+        "Terrain: Sea (deep)",
+    ]);
+});
+
+test("controlCellColor maps friendly green, hostile red, contested yellow, and neutral transparent", () => {
+    assert.equal(V.controlCellColor("F"), "rgba(74, 222, 128, 0.22)");
+    assert.equal(V.controlCellColor("1"), "rgba(74, 222, 128, 0.22)");
+    assert.equal(V.controlCellColor("H"), "rgba(240, 90, 90, 0.22)");
+    assert.equal(V.controlCellColor("2"), "rgba(240, 90, 90, 0.22)");
+    assert.equal(V.controlCellColor("C"), "rgba(250, 204, 21, 0.24)");
+    assert.equal(V.controlCellColor("3"), "rgba(250, 204, 21, 0.24)");
+    assert.equal(V.controlCellColor("."), null);
+    assert.equal(V.controlCellColor("0"), null);
+    assert.equal(V.controlCellColor(" "), null);
+});
+
+test("hasControlGridData returns true only when valid control_grid exists", () => {
+    assert.equal(V.hasControlGridData(null), false);
+    assert.equal(V.hasControlGridData({}), false);
+    assert.equal(V.hasControlGridData({snapshots: []}), false);
+    assert.equal(V.hasControlGridData({snapshots: [{frame: 30}]}), false);
+    assert.equal(V.hasControlGridData({snapshots: [{control_grid: {rows: [], cell_size: 64}}]}), false);
+    assert.equal(V.hasControlGridData({snapshots: [{control_grid: {rows: ["F."], cell_size: 0}}]}), false);
+    assert.equal(V.hasControlGridData({snapshots: [{control_grid: {rows: ["F."]}}]}), false);
+
+    assert.equal(V.hasControlGridData({
+        map_survey: {control_grid: {rows: ["F.", ".H"], cell_size: 128}},
+    }), true);
+    assert.equal(V.hasControlGridData({
+        snapshots: [
+            {frame: 30},
+            {frame: 60, control_grid: {rows: ["F.", ".H"], cell_size: 128}},
+        ],
+    }), true);
+});
