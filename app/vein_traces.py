@@ -435,6 +435,15 @@ def analyze_trace(parsed: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _short_result(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    first = next((line.strip() for line in value.splitlines() if line.strip()), "")
+    if not first:
+        return None
+    return f"{first[:47]}…" if len(first) > 48 else first
+
+
 def _quick_metadata(path: Path) -> dict[str, Any]:
     """Extract lightweight metadata for trace listing without full parsing."""
     init: dict[str, Any] = {}
@@ -484,7 +493,7 @@ def _quick_metadata(path: Path) -> dict[str, Any]:
             if isinstance(loaded, dict):
                 result_meta = {
                     "scenario": loaded.get("scenario"),
-                    "result": loaded.get("result"),
+                    "result": _short_result(loaded.get("result")),
                     "side": loaded.get("side"),
                     "map": loaded.get("map"),
                 }
@@ -815,7 +824,7 @@ def analyze_series(directory: Path) -> dict[str, Any]:
                 result_info = json.loads(result_file.read_text(encoding="utf-8", errors="replace"))
             except (OSError, json.JSONDecodeError):
                 pass
-        outcome = str(result_info.get("result") or "unknown")
+        outcome = _short_result(result_info.get("result")) or "unknown"
         outcomes[outcome] += 1
 
         total_builder_s += builder["builder_seconds"]

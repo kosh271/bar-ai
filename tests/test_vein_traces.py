@@ -201,6 +201,13 @@ class VeinTraceTests(unittest.TestCase):
             other_file = studio_run / "otherbot-ai1.jsonl"
             other_file.write_text(json.dumps({**custom_events[0], "ai_name": "OtherBot"}) + "\n", encoding="utf-8")
             (studio_run / "other.jsonl").write_text("{}\n", encoding="utf-8")
+            (studio_run / "result.json").write_text(
+                json.dumps({
+                    "map": "Tangerine_Remake 1.0",
+                    "result": "Winner: side 2.\nMatch reported 313 diagnostics:\n[t=00:00:03] Error: example",
+                }),
+                encoding="utf-8",
+            )
 
             with patch("app.vein_traces.default_local_traces_dir", return_value=root / "local-traces"):
                 catalog = TraceCatalog(root)
@@ -211,6 +218,8 @@ class VeinTraceTests(unittest.TestCase):
             self.assertEqual(len(scoped), 1)
             self.assertEqual(scoped[0]["id"], "studio-matches/match-abc123/custombot-ai0.jsonl")
             self.assertEqual(scoped[0]["ai_name"], "CustomBot")
+            self.assertEqual(scoped[0]["match"]["map"], "Tangerine_Remake 1.0")
+            self.assertEqual(scoped[0]["match"]["result"], "Winner: side 2.")
             parsed = load_trace(catalog.resolve(scoped[0]["id"]))
             self.assertEqual(parsed["init"]["ai_name"], "CustomBot")
             self.assertEqual(parsed["diagnostics"]["builder"]["uptime_pct"], 100.0)

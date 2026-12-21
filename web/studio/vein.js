@@ -1321,9 +1321,11 @@
                         const opt = document.createElement("option");
                         opt.value = item.id;
                         const aiTag = item.ai_name ? `${item.ai_name} · ` : "";
+                        const rawRes = String(item.match?.result || "").split(/\r?\n/)[0].trim();
+                        const resLabel = rawRes.length > 48 ? `${rawRes.slice(0, 47)}…` : (rawRes || "?");
                         const tag = item.match?.scenario
-                            ? `${item.match.scenario} (${item.match.result || "?"})`
-                            : (item.match?.map ? `${item.match.map} (${item.match.result || "?"})` : item.group);
+                            ? `${item.match.scenario} (${resLabel})`
+                            : (item.match?.map ? `${item.match.map} (${resLabel})` : item.group);
                         opt.textContent = `${aiTag}${tag} · ${item.filename} · ${item.faction || "?"}/${item.selected_factory || "?"} · f=${item.last_frame}`;
                         opt.selected = item.id === veinState.selectedTraceId;
                         select.append(opt);

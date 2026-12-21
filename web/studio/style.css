@@ -1127,6 +1127,7 @@ dialog:has(.played-game-details) { max-width: 1120px; }
 }
 
 .vein-shell { display: grid; gap: 14px; }
+.vein-source-bar select { min-width: 0; max-width: 100%; }
 .vein-kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-bottom: 10px; }
 .vein-kpi-card { background: #121a24; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; display: grid; gap: 4px; }
 .vein-anomaly-chips { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 8px; }
