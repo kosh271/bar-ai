@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import secrets
 import socket
 import sys
@@ -35,6 +36,43 @@ def default_live_dir() -> Path:
     if local:
         return Path(local) / "Vein" / "live"
     return Path(tempfile.gettempdir()) / "vein-live"
+
+
+def default_local_traces_dir() -> Path:
+    override = os.environ.get("VEIN_TRACE_LOCAL_DIR", "").strip()
+    if override:
+        return Path(override)
+    local = os.environ.get("LOCALAPPDATA", "").strip()
+    if local:
+        return Path(local) / "Vein" / "traces"
+    return Path(tempfile.gettempdir()) / "vein-traces"
+
+
+_GENERIC_TRACE_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]*-ai.*\.jsonl$", re.IGNORECASE)
+_SLUG_INVALID_RE = re.compile(r"[^a-z0-9._-]+")
+
+
+def normalize_ai_slug(value: str) -> str:
+    """Normalize an AI project key, short name, or display name into a trace filename prefix."""
+    cleaned = _SLUG_INVALID_RE.sub("-", (value or "").strip().lower()).strip("-")
+    return cleaned
+
+
+def _normalize_prefixes(values: set[str] | None) -> set[str] | None:
+    if values is None:
+        return None
+    normalized = {slug for item in values if (slug := normalize_ai_slug(item))}
+    return normalized or None
+
+
+def _is_trace_file(path: Path, prefixes: set[str] | None = None) -> bool:
+    name = path.name
+    if not _GENERIC_TRACE_NAME.fullmatch(name):
+        return False
+    if prefixes is None:
+        return True
+    lower = name.lower()
+    return any(lower.startswith(f"{prefix}-ai") for prefix in prefixes)
 
 
 def parse_ndjson_lines(lines: list[str] | Any) -> dict[str, Any]:
@@ -457,6 +495,7 @@ def _quick_metadata(path: Path) -> dict[str, Any]:
         "size_bytes": size,
         "mtime": path.stat().st_mtime if path.exists() else 0.0,
         "ai": init.get("ai"),
+        "ai_name": init.get("ai_name"),
         "faction": init.get("faction"),
         "profile": init.get("profile"),
         "map_size": init.get("map_size"),
@@ -467,25 +506,30 @@ def _quick_metadata(path: Path) -> dict[str, Any]:
 
 
 class TraceCatalog:
-    """Discover and safely resolve recorded Vein NDJSON traces under allowed roots."""
+    """Discover and safely resolve recorded Vein-compatible NDJSON traces under allowed roots."""
 
     def __init__(self, app_root: Path, roots: dict[str, Path] | None = None) -> None:
         self.app_root = app_root.resolve()
         default_roots = {
             "vein-target": self.app_root / "ai" / "Vein" / "target",
+            "studio-matches": self.app_root / "data" / "studio-matches" / "matches",
             "matches": self.app_root / "data" / "matches",
             "vein-traces": self.app_root / "data" / "vein-traces",
+            "local-traces": default_local_traces_dir(),
         }
         self.roots: dict[str, Path] = {
             key: path.resolve() for key, path in (roots or default_roots).items()
         }
 
-    def list_traces(self) -> list[dict[str, Any]]:
+    def list_traces(self, *, prefixes: set[str] | None = None) -> list[dict[str, Any]]:
+        allowed_prefixes = _normalize_prefixes(prefixes)
         entries: list[dict[str, Any]] = []
         for root_key, root_path in self.roots.items():
             if not root_path.is_dir():
                 continue
-            for path in root_path.rglob("vein-ai*.jsonl"):
+            for path in root_path.rglob("*.jsonl"):
+                if not _is_trace_file(path, prefixes=allowed_prefixes):
+                    continue
                 if any(part in SKIP_DIR_PARTS for part in path.parts):
                     continue
                 if not path.is_file():
@@ -638,7 +682,8 @@ class LiveTraceManager:
     def live_dir(self) -> Path:
         return self._live_dir or default_live_dir()
 
-    def list_instances(self) -> list[dict[str, Any]]:
+    def list_instances(self, *, ai_names: set[str] | None = None) -> list[dict[str, Any]]:
+        allowed_ais = _normalize_prefixes(ai_names)
         directory = self.live_dir()
         if not directory.is_dir():
             return []
@@ -651,13 +696,24 @@ class LiveTraceManager:
                 continue
             if not 1 <= port <= 65535:
                 continue
+            raw_ai = str(data.get("ai") or "").strip()
+            profile = str(data.get("profile") or "survey")
+            if raw_ai:
+                descriptor_ai = normalize_ai_slug(raw_ai)
+            elif "/" in profile:
+                descriptor_ai = normalize_ai_slug(profile.split("/", 1)[0])
+            else:
+                descriptor_ai = "vein"
+            if allowed_ais is not None and descriptor_ai not in allowed_ais:
+                continue
             reachable = _probe_loopback(port)
             instances.append({
                 "file": path.name,
                 "pid": data.get("pid"),
                 "ai_id": data.get("ai_id"),
+                "ai": data.get("ai"),
                 "port": port,
-                "profile": data.get("profile", "survey"),
+                "profile": profile,
                 "started_unix_ms": data.get("started_unix_ms", 0),
                 "reachable": reachable,
             })
@@ -695,7 +751,18 @@ class LiveTraceManager:
             raise LiveSessionError("No trace events buffered yet to save.")
         target_dir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        filename = f"vein-ai-live-{stamp}-p{session.port}.jsonl"
+        ai_prefix = "vein"
+        for raw in lines:
+            try:
+                obj = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict) and obj.get("kind") == "init":
+                slug = normalize_ai_slug(str(obj.get("ai_name") or ""))
+                if slug:
+                    ai_prefix = slug
+                break
+        filename = f"{ai_prefix}-ai-live-{stamp}-p{session.port}.jsonl"
         dest = (target_dir / filename).resolve()
         if not dest.is_relative_to(target_dir.resolve()):
             raise TracePathError("Invalid save destination.")
@@ -718,10 +785,10 @@ def _probe_loopback(port: int) -> bool:
 
 
 def analyze_series(directory: Path) -> dict[str, Any]:
-    """Aggregate Vein trace diagnostics across all trace files in a duel/series directory."""
+    """Aggregate Vein-compatible trace diagnostics across all trace files in a duel/series directory."""
     traces = sorted(
-        p for p in directory.rglob("vein-ai*.jsonl")
-        if p.is_file() and not any(part in SKIP_DIR_PARTS for part in p.parts)
+        p for p in directory.rglob("*.jsonl")
+        if _is_trace_file(p) and p.is_file() and not any(part in SKIP_DIR_PARTS for part in p.parts)
     )
     games: list[dict[str, Any]] = []
     outcomes: Counter[str] = Counter()

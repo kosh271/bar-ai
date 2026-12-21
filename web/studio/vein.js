@@ -243,6 +243,8 @@
 
     const veinState = {
         mode: "recorded", // "recorded" | "live"
+        showAllAis: false,
+        lastProjectKey: "",
         traces: [],
         selectedTraceId: "",
         instances: [],
@@ -1139,11 +1141,28 @@
         body.append(logPanel);
     }
 
+    function activeProjectKey() {
+        return typeof state !== "undefined" && state.project ? String(state.project) : "";
+    }
+
+    function activeProjectLabel() {
+        if (typeof selectedProject === "function") {
+            const p = selectedProject();
+            if (p && p.name) return p.name;
+        }
+        return activeProjectKey() || "Active AI";
+    }
+
+    function projectQuery() {
+        const key = activeProjectKey();
+        return !veinState.showAllAis && key ? `?project=${encodeURIComponent(key)}` : "";
+    }
+
     async function loadTraceList() {
-        const res = await api("/api/vein/traces");
+        const res = await api(`/api/vein/traces${projectQuery()}`);
         veinState.traces = res.traces || [];
-        if (!veinState.selectedTraceId && veinState.traces.length) {
-            veinState.selectedTraceId = veinState.traces[0].id;
+        if (!veinState.traces.some(t => t.id === veinState.selectedTraceId)) {
+            veinState.selectedTraceId = veinState.traces.length ? veinState.traces[0].id : "";
         }
     }
 
@@ -1179,6 +1198,18 @@
 
     window.veinInspectorView = async function veinInspectorView(target) {
         stopTimers();
+        const curKey = activeProjectKey();
+        if (curKey !== veinState.lastProjectKey) {
+            veinState.lastProjectKey = curKey;
+            if (veinState.mode === "recorded") {
+                veinState.selectedTraceId = "";
+                veinState.trace = null;
+            }
+            if (!veinState.liveSessionId) {
+                veinState.instances = [];
+                veinState.livePort = "";
+            }
+        }
         const shell = element("div", "vein-shell");
         target.append(shell);
 
@@ -1242,12 +1273,38 @@
                 button("Live AI tap", async () => {
                     veinState.mode = "live";
                     try {
-                        const res = await api("/api/vein/live/instances");
+                        const res = await api(`/api/vein/live/instances${projectQuery()}`);
                         veinState.instances = res.instances || [];
                     } catch (_) {}
                     renderSourceBar();
                 }, veinState.mode === "live" ? "button primary" : "button subtle"),
             );
+            if (activeProjectKey()) {
+                row.append(button(
+                    veinState.showAllAis ? "Scope: All AIs" : `Scope: ${activeProjectLabel()}`,
+                    async () => {
+                        veinState.showAllAis = !veinState.showAllAis;
+                        try {
+                            if (veinState.mode === "recorded") {
+                                await loadTraceList();
+                                if (veinState.selectedTraceId) {
+                                    await loadSelectedTrace();
+                                } else {
+                                    veinState.trace = null;
+                                }
+                            } else {
+                                const res = await api(`/api/vein/live/instances${projectQuery()}`);
+                                veinState.instances = res.instances || [];
+                            }
+                        } catch (err) {
+                            sourcePanel.append(notice(errorText(err), true));
+                        }
+                        renderSourceBar();
+                        refreshAll();
+                    },
+                    "button subtle",
+                ));
+            }
 
             if (veinState.mode === "recorded") {
                 const select = document.createElement("select");
@@ -1255,14 +1312,19 @@
                 if (!veinState.traces.length) {
                     const opt = document.createElement("option");
                     opt.value = "";
-                    opt.textContent = "No recorded vein-ai*.jsonl traces found yet";
+                    opt.textContent = (!veinState.showAllAis && activeProjectKey())
+                        ? `No recorded traces found for ${activeProjectLabel()}`
+                        : "No recorded traces found yet";
                     select.append(opt);
                 } else {
                     for (const item of veinState.traces) {
                         const opt = document.createElement("option");
                         opt.value = item.id;
-                        const tag = item.match?.scenario ? `${item.match.scenario} (${item.match.result || "?"})` : item.group;
-                        opt.textContent = `${tag} · ${item.filename} · ${item.faction || "?"}/${item.selected_factory || "?"} · f=${item.last_frame}`;
+                        const aiTag = item.ai_name ? `${item.ai_name} · ` : "";
+                        const tag = item.match?.scenario
+                            ? `${item.match.scenario} (${item.match.result || "?"})`
+                            : (item.match?.map ? `${item.match.map} (${item.match.result || "?"})` : item.group);
+                        opt.textContent = `${aiTag}${tag} · ${item.filename} · ${item.faction || "?"}/${item.selected_factory || "?"} · f=${item.last_frame}`;
                         opt.selected = item.id === veinState.selectedTraceId;
                         select.append(opt);
                     }
@@ -1365,7 +1427,7 @@
                 }
                 row.append(button("Discover", async () => {
                     try {
-                        const res = await api("/api/vein/live/instances");
+                        const res = await api(`/api/vein/live/instances${projectQuery()}`);
                         veinState.instances = res.instances || [];
                         renderSourceBar();
                     } catch (err) {

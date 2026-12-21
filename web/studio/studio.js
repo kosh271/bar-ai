@@ -3929,7 +3929,6 @@ function startingConditions(options, changed) {
             if (!preset) return;
             const modFields = getPresetModOptionFields(preset);
             applyValues({...options, ...modFields});
-            customDetails.open = true;
             emitOptions();
         },
         modOptionHelp
@@ -3939,9 +3938,6 @@ function startingConditions(options, changed) {
 
     // Custom tweaks & modoptions disclosure
     const customDetails = element("details", "custom-modoptions");
-    if (hasCustomModOptions(options)) {
-        customDetails.open = true;
-    }
     customDetails.append(element("summary", "", "Custom tweaks & modoptions"));
     const customRow = element("div", "row");
     const deathModeField = dropdown(
@@ -4048,7 +4044,6 @@ function startingConditions(options, changed) {
         const label = preset.default_button_label || `${preset.label} default`;
         const presetBtn = button(label, () => {
             applyValues({...(preset.start_options || {}), start_box: options.start_box || "default"});
-            customDetails.open = true;
             emitOptions();
         });
         if (preset.description) describeControl(presetBtn, preset.description);

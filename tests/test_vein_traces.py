@@ -150,6 +150,72 @@ class VeinTraceTests(unittest.TestCase):
                 with self.assertRaises(TracePathError):
                     catalog.resolve(bad)
 
+    def test_catalog_discovers_generic_ai_traces_and_project_scoping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            studio_run = root / "data" / "studio-matches" / "matches" / "match-abc123"
+            studio_run.mkdir(parents=True)
+            vein_file = studio_run / "vein-ai0.jsonl"
+            vein_file.write_text(json.dumps(_sample_events()[0]) + "\n", encoding="utf-8")
+            custom_file = studio_run / "custombot-ai0.jsonl"
+            custom_events = [
+                {
+                    "v": 1, "seq": 1, "frame": 1, "ai": 0, "kind": "init",
+                    "ai_name": "CustomBot", "profile": "default", "faction": "arm",
+                    "map_size": [4096, 4096], "base": [500, 500],
+                    "expected_hostiles": [[3500, 3500]],
+                    "enemy_start_boxes": [[3000, 3000, 4096, 4096]],
+                    "models": {},
+                },
+                {
+                    "v": 1, "seq": 2, "frame": 1, "ai": 0, "kind": "map_survey",
+                    "source": "CustomBot terrain", "deposits": [{"id": 0, "x": 600, "z": 600, "income": 2.0}],
+                    "clusters": [], "passages": [],
+                    "access": {"selected": "Bot", "preferred": "Bot", "wet_start": False},
+                },
+                {
+                    "v": 1, "seq": 3, "frame": 30, "ai": 0, "kind": "decision",
+                    "decision_id": 1, "category": "opening", "actor_id": 1, "actor_key": "1@0",
+                    "pos": [500, 500], "outcome": "accepted", "summary": "Opening initialized",
+                    "cascade": [{"name": "factory_choice", "status": "accepted", "reason": "Bot"}],
+                    "perceptrons": [], "vetoes": [], "test_fixture": None,
+                },
+                {
+                    "v": 1, "seq": 4, "frame": 30, "ai": 0, "kind": "snapshot",
+                    "economy": {
+                        "metal": 1000.0, "energy": 1000.0, "metal_income": 6.0, "energy_income": 25.0,
+                        "energy_usage": 10.0, "energy_capacity": 1000.0, "metal_capacity": 1000.0,
+                        "low_power": False, "needs_power": False, "workers_target": 2,
+                        "tower_limit": 0, "converter_limit": 0, "force_limit": 4,
+                    },
+                    "strategy": {"opening": "Opening", "air_started": False},
+                    "units": [{"id": 2, "key": "2@15", "def": "armck", "x": 520, "z": 520, "ready": True, "role": "constructor"}],
+                    "work": [{"builder_id": 2, "task": "Mex", "queued": False}],
+                    "defense_pending": [], "defense_sites": [], "factory_exits": [],
+                    "cooldowns": {"retry_sites": [], "retry_spots": [], "resting": []},
+                    "threats": [], "sightings": [], "enemy_economy": [],
+                    "squads": [{"id": 1, "def": "armpw", "members": [], "mode": "march"}],
+                },
+            ]
+            custom_file.write_text("\n".join(json.dumps(e) for e in custom_events) + "\n", encoding="utf-8")
+            other_file = studio_run / "otherbot-ai1.jsonl"
+            other_file.write_text(json.dumps({**custom_events[0], "ai_name": "OtherBot"}) + "\n", encoding="utf-8")
+            (studio_run / "other.jsonl").write_text("{}\n", encoding="utf-8")
+
+            with patch("app.vein_traces.default_local_traces_dir", return_value=root / "local-traces"):
+                catalog = TraceCatalog(root)
+                all_listed = catalog.list_traces()
+                scoped = catalog.list_traces(prefixes={"custombot"})
+
+            self.assertEqual(len(all_listed), 3)
+            self.assertEqual(len(scoped), 1)
+            self.assertEqual(scoped[0]["id"], "studio-matches/match-abc123/custombot-ai0.jsonl")
+            self.assertEqual(scoped[0]["ai_name"], "CustomBot")
+            parsed = load_trace(catalog.resolve(scoped[0]["id"]))
+            self.assertEqual(parsed["init"]["ai_name"], "CustomBot")
+            self.assertEqual(parsed["diagnostics"]["builder"]["uptime_pct"], 100.0)
+            self.assertEqual(parsed["diagnostics"]["squads"]["mode_counts"], {"march": 1})
+
     def test_live_trace_manager_connect_poll_save_and_server_endpoints(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -159,6 +225,14 @@ class VeinTraceTests(unittest.TestCase):
             live_dir.mkdir()
             (trace_root / "vein-ai0.jsonl").write_text(
                 "\n".join(json.dumps(e) for e in _sample_events()) + "\n",
+                encoding="utf-8",
+            )
+            (trace_root / "zathras-ai0.jsonl").write_text(
+                json.dumps({**_sample_events()[0], "ai_name": "Zathras"}) + "\n",
+                encoding="utf-8",
+            )
+            (trace_root / "otherai-ai0.jsonl").write_text(
+                json.dumps({**_sample_events()[0], "ai_name": "OtherAI"}) + "\n",
                 encoding="utf-8",
             )
 
@@ -184,8 +258,16 @@ class VeinTraceTests(unittest.TestCase):
                             pass
 
             threading.Thread(target=serve_mock, daemon=True).start()
-            (live_dir / f"ai-1234-0.json").write_text(
+            (live_dir / "ai-1234-0.json").write_text(
                 json.dumps({"pid": 1234, "ai_id": 0, "port": port, "profile": "survey", "started_unix_ms": 1}),
+                encoding="utf-8",
+            )
+            (live_dir / "ai-5678-1.json").write_text(
+                json.dumps({"pid": 5678, "ai_id": 1, "ai": "Zathras", "port": port, "profile": "Zathras/zathras", "started_unix_ms": 2}),
+                encoding="utf-8",
+            )
+            (live_dir / "ai-9012-2.json").write_text(
+                json.dumps({"pid": 9012, "ai_id": 2, "ai": "OtherAI", "port": port, "profile": "OtherAI/default", "started_unix_ms": 3}),
                 encoding="utf-8",
             )
 
@@ -199,6 +281,13 @@ class VeinTraceTests(unittest.TestCase):
             # Server HTTP checks
             projects = root / "projects"
             projects.mkdir()
+            for pname, pshort in (("Zathras", "Zathras"), ("OtherAI", "OtherAI")):
+                pdir = projects / pname
+                pdir.mkdir()
+                (pdir / "project.json").write_text(
+                    json.dumps({"name": pname, "short_name": pshort, "default_profile": "default"}),
+                    encoding="utf-8",
+                )
             studio = root / "studio"
             studio.mkdir()
             (studio / "index.html").write_text("ok", encoding="utf-8")
@@ -232,16 +321,28 @@ class VeinTraceTests(unittest.TestCase):
             self.assertEqual(req("/api/vein/traces", token=False)[0], 401)
             status, listed = req("/api/vein/traces")
             self.assertEqual(status, 200)
-            self.assertEqual(len(listed["traces"]), 1)
+            self.assertEqual(len(listed["traces"]), 3)
+
+            status, scoped_traces = req("/api/vein/traces?project=Zathras")
+            self.assertEqual(status, 200)
+            self.assertEqual([t["filename"] for t in scoped_traces["traces"]], ["zathras-ai0.jsonl"])
+            self.assertEqual(req("/api/vein/traces?project=../escape")[0], 400)
 
             self.assertEqual(req("/api/vein/trace/load?id=vein-traces/../secret.jsonl")[0], 400)
-            status, loaded = req("/api/vein/trace/load?id=" + urllib.parse.quote(listed["traces"][0]["id"]))
+            status, loaded = req("/api/vein/trace/load?id=" + urllib.parse.quote("vein-traces/vein-ai0.jsonl"))
             self.assertEqual(status, 200)
             self.assertEqual(loaded["trace"]["init"]["faction"], "arm")
 
             status, inst = req("/api/vein/live/instances")
             self.assertEqual(status, 200)
+            self.assertEqual(len(inst["instances"]), 3)
             self.assertEqual(inst["instances"][0]["port"], port)
+
+            status, scoped_inst = req("/api/vein/live/instances?project=Zathras")
+            self.assertEqual(status, 200)
+            self.assertEqual(len(scoped_inst["instances"]), 1)
+            self.assertEqual(scoped_inst["instances"][0]["ai"], "Zathras")
+            self.assertEqual(req("/api/vein/live/instances?project=../escape")[0], 400)
 
             self.assertEqual(req("/api/vein/live/connect", method="POST", body={"port": 99999})[0], 400)
             status, conn_res = req("/api/vein/live/connect", method="POST", body={"port": port})

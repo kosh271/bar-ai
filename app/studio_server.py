@@ -33,7 +33,7 @@ from .settings import (Settings, SettingsError, load_settings, load_studio_prefe
 from .studio_matches import MatchService
 from .studio_replays import ReplayHistory
 from .studio_runtime import RuntimeBuilds, describe
-from .vein_traces import LiveTraceManager, TraceCatalog, load_trace
+from .vein_traces import LiveTraceManager, TraceCatalog, load_trace, normalize_ai_slug
 
 APP_ROOT = Path(__file__).resolve().parent.parent
 PROJECTS_ROOT = APP_ROOT / "projects"
@@ -290,9 +290,10 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     return self._json(200, {"experiments": self.server.match_service.experiment_history()})
                 except Exception as error:
                     return self._handle_error(error)
-            if parsed.path == "/api/vein/traces" and not parsed.query:
+            if parsed.path == "/api/vein/traces":
                 try:
-                    return self._json(200, {"traces": self.server.vein_traces.list_traces()})
+                    slugs = self._vein_project_slugs(parsed.query)
+                    return self._json(200, {"traces": self.server.vein_traces.list_traces(prefixes=slugs)})
                 except Exception as error:
                     return self._handle_error(error)
             if parsed.path == "/api/vein/trace/load":
@@ -304,9 +305,10 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     return self._error(404, str(error))
                 except Exception as error:
                     return self._handle_error(error)
-            if parsed.path == "/api/vein/live/instances" and not parsed.query:
+            if parsed.path == "/api/vein/live/instances":
                 try:
-                    return self._json(200, {"instances": self.server.vein_live.list_instances()})
+                    slugs = self._vein_project_slugs(parsed.query)
+                    return self._json(200, {"instances": self.server.vein_live.list_instances(ai_names=slugs)})
                 except Exception as error:
                     return self._handle_error(error)
             if parsed.path == "/api/vein/live/poll":
@@ -1580,6 +1582,24 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         if _is_link(self.server.projects_root):
             raise ValueError("Projects directory cannot be a link.")
         return projects.project_path(self.server.projects_root.resolve(), key)
+
+    def _vein_project_slugs(self, query: str) -> set[str] | None:
+        if not query:
+            return None
+        parsed = urllib.parse.parse_qs(query, keep_blank_values=True, strict_parsing=True)
+        if set(parsed) - {"project"} or any(len(v) != 1 for v in parsed.values()):
+            raise ValueError("Supply optional project key only.")
+        project_key = parsed.get("project", [""])[0].strip()
+        if not project_key:
+            return None
+        project_dir = self._project(project_key)
+        metadata = projects._project_entry(project_dir)
+        slugs = {
+            slug
+            for value in (project_key, metadata.get("short_name", ""), metadata.get("name", ""))
+            if (slug := normalize_ai_slug(value))
+        }
+        return slugs or None
 
     def _profile(self, payload: dict[str, Any], *, file_path: str | None = None,
                  metadata_only: bool = False) -> list[dict[str, str]]:
