@@ -30,7 +30,7 @@ Then ask the user (using `ask_question` or concise structured prompts) for any u
 Also confirm or default:
 - **Game-time limit**: default `120` minutes simulated game time.
 - **Timeout / draw handling**: treat as a non-win (reset win streak to `0`, run `postmortem`, and fix) unless the user asks otherwise.
-- **Start options**: reuse saved `data/studio-preferences.json` `match.start_options` or standard BAR defaults (`starting_metal`, `starting_energy`, `starter_base`, `build_turret`, `start_box`).
+- **Start options**: reuse saved `data/studio-preferences.json` `match.start_options` or standard BAR defaults (`starting_metal`, `starting_energy`, `starter_base`, `build_turret`, `start_box`). **Always require explicit startboxes (`StartPosType=2` with `StartRect*`) unless the user explicitly says to test without startboxes** — `start_box="default"` in `app/headless.py` emits `StartPosType=0` (fixed spots, no startboxes), so always pass an explicit `--start-box <mode>` matching the map's default startboxes (e.g., `--start-box east_west` for `Special Creek 1.0`). If a map has no default startboxes, ask the user before starting.
 - **Demo recording**: always enable `record_demo: true` so the `postmortem` skill can decode `demos/*.sdfz`.
 - **Git policy**: confirm whether fixes inside `projects/<AI>` should be committed or left uncommitted.
 - **Runner target**: prefer a running BAR AI Studio server on its active port (via `app.studio_mcp.StudioClient(<port>)`); otherwise use direct Python `app.studio_matches.MatchService`, `app.installation`, and `app.rust_build`.
@@ -41,7 +41,7 @@ Prefer these repository CLI scripts over ad-hoc inline Python so commands stay r
 
 - **Rust AI build, install & cache sync:** `python tools_for_ai_support/build_and_install_rust_ai.py <Project>`.
 - **C++ AI build & install:** `python tools_for_ai_support/install_ai_dll.py <Project>`.
-- **Headless test match runner:** `python tools_for_ai_support/run_test_match.py --project <AI> --profile <profile> --opponent <Opponent> --opponent-version <ver> --opponent-profile <opp_profile> --map "<Map>" --factions "Armada,Cortex" --minutes 120`.
+- **Headless test match runner:** `python tools_for_ai_support/run_test_match.py --project <AI> --profile <profile> --opponent <Opponent> --opponent-version <ver> --opponent-profile <opp_profile> --map "<Map>" --factions "Armada,Cortex" --start-box <mode> --minutes 120`.
 
 ## Procedure
 
@@ -60,7 +60,7 @@ Prefer these repository CLI scripts over ad-hoc inline Python so commands stay r
 Maintain a concise match log tracking match number, `run_id`, target AI version, outcome, simulated duration, win streak, and fixes applied.
 
 #### A. Start a Headless Test Match
-- Submit one match with `record_demo=True`, `minutes=<limit>`, `skip_smoke=False`, the chosen map, game, players (`ally=0` for the target AI, `ally=1` for the opponent), factions, and `start_options`.
+- Submit one match with `record_demo=True`, `minutes=<limit>`, `skip_smoke=False`, the chosen map, game, players (`ally=0` for the target AI, `ally=1` for the opponent), factions, and `start_options` including an explicit `start_box` mode (`east_west`, `north_south`, `nw_se`, `ne_sw`) matching the map's default startboxes (never leave `start_box="default"` unless the user explicitly requested no startboxes; ask if the map has no default startboxes).
 - If a Studio server is running on its active port, submit via `StudioClient(<port>).request("/api/match/start", ...)` and wait cleanly in a single process polling `/api/match/status` until complete.
 - Otherwise run via `app.studio_matches.MatchService(Path("."))` in a single backgrounded command, polling until `state not in ("running", "cancelling")`.
 - Print the final status, `run_id`, outcome, and `result.json` summary when finished.

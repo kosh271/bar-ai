@@ -35,6 +35,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--extra-units", action="store_true", default=None)
     parser.add_argument("--skip-smoke", action="store_true")
     parser.add_argument("--no-demo", action="store_true")
+    parser.add_argument(
+        "--swap-sides",
+        action="store_true",
+        help="Put target AI project on ally 1 (West/South) and opponent on ally 0 (East/North).",
+    )
     args = parser.parse_args(argv)
 
     settings_path = REPO_ROOT / "data" / "settings.json"
@@ -66,19 +71,23 @@ def main(argv: list[str] | None = None) -> int:
         ai_version = "1"
 
     factions = [f.strip() for f in args.factions.split(",") if f.strip()]
-    players = [
-        {"short_name": args.project, "version": ai_version, "profile": args.profile, "faction": f, "ally": 0}
+    project_ally = 1 if args.swap_sides else 0
+    opponent_ally = 0 if args.swap_sides else 1
+    project_players = [
+        {"short_name": args.project, "version": ai_version, "profile": args.profile, "faction": f, "ally": project_ally}
         for f in factions
-    ] + [
+    ]
+    opponent_players = [
         {
             "short_name": args.opponent,
             "version": args.opponent_version,
             "profile": args.opponent_profile,
             "faction": f,
-            "ally": 1,
+            "ally": opponent_ally,
         }
         for f in factions
     ]
+    players = (opponent_players + project_players) if args.swap_sides else (project_players + opponent_players)
     if args.preset:
         start_options = match_presets.get_match_preset(args.preset)["start_options"]
     else:
@@ -141,6 +150,8 @@ def main(argv: list[str] | None = None) -> int:
                         print("RESULT_JSON:", json.dumps({
                             "run_id": run_id,
                             "winning_sides": res.get("winning_sides"),
+                            "project_ally": project_ally,
+                            "project_won": (res.get("winning_sides") == [project_ally]),
                             "finish_cause": res.get("finish_cause"),
                             "elapsed_seconds": res.get("elapsed_seconds"),
                             "duration": (res.get("telemetry") or {}).get("duration"),

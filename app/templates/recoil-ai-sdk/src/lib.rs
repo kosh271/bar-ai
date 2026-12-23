@@ -1533,6 +1533,16 @@ impl Callback {
         self.send_engine_cmd(sys::COMMAND_UNIT_STOP, &mut cmd)
     }
 
+    pub fn unit_wait(&self, unit_id: c_int, options: c_short, timeout: c_int) -> c_int {
+        let mut cmd = sys::SWaitUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_WAIT, &mut cmd)
+    }
+
     pub fn unit_move(&self, unit_id: c_int, mut pos: [f32; 3], options: c_short, timeout: c_int) -> c_int {
         let mut cmd = sys::SMoveUnitCommand {
             unitId: unit_id,
