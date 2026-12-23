@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from app.studio_server import StudioServer
-from app.vein_traces import (
+from app.telemetry_traces import (
     LiveSessionError,
     LiveTraceManager,
     TraceCatalog,
@@ -94,7 +94,7 @@ def _sample_events() -> list[dict]:
     return events
 
 
-class VeinTraceTests(unittest.TestCase):
+class TelemetryTraceTests(unittest.TestCase):
     def test_parse_diagnostics_anomalies_and_series_cli(self):
         lines = [json.dumps(ev) for ev in _sample_events()]
         lines.append('{"v":1,"broken_partial_line":')  # truncated tail should be ignored
@@ -117,7 +117,7 @@ class VeinTraceTests(unittest.TestCase):
             root = Path(tmp)
             game_dir = root / "titan-0"
             game_dir.mkdir()
-            (game_dir / "vein-ai0.jsonl").write_text("\n".join(json.dumps(e) for e in _sample_events()), encoding="utf-8")
+            (game_dir / "telemetry-ai0.jsonl").write_text("\n".join(json.dumps(e) for e in _sample_events()), encoding="utf-8")
             (game_dir / "result.json").write_text(json.dumps({"scenario": "titan", "side": 0, "result": "win"}), encoding="utf-8")
             series = analyze_series(root)
             self.assertEqual(series["games_count"], 1)
@@ -136,17 +136,17 @@ class VeinTraceTests(unittest.TestCase):
             traces.mkdir()
             outside = root / "secret.jsonl"
             outside.write_text("{}\n", encoding="utf-8")
-            good = traces / "sub" / "vein-ai0.jsonl"
+            good = traces / "sub" / "telemetry-ai0.jsonl"
             good.parent.mkdir()
             good.write_text(json.dumps(_sample_events()[0]) + "\n", encoding="utf-8")
 
-            catalog = TraceCatalog(root, roots={"vein-traces": traces})
+            catalog = TraceCatalog(root, roots={"telemetry-traces": traces})
             listed = catalog.list_traces()
             self.assertEqual(len(listed), 1)
-            self.assertEqual(listed[0]["id"], "vein-traces/sub/vein-ai0.jsonl")
+            self.assertEqual(listed[0]["id"], "telemetry-traces/sub/telemetry-ai0.jsonl")
             self.assertEqual(catalog.resolve(listed[0]["id"]), good.resolve())
 
-            for bad in ("", "vein-traces/../secret.jsonl", "other/vein-ai0.jsonl", "vein-traces/sub/not_jsonl.txt"):
+            for bad in ("", "telemetry-traces/../secret.jsonl", "other/telemetry-ai0.jsonl", "telemetry-traces/sub/not_jsonl.txt"):
                 with self.assertRaises(TracePathError):
                     catalog.resolve(bad)
 
@@ -155,8 +155,8 @@ class VeinTraceTests(unittest.TestCase):
             root = Path(tmp)
             studio_run = root / "data" / "studio-matches" / "matches" / "match-abc123"
             studio_run.mkdir(parents=True)
-            vein_file = studio_run / "vein-ai0.jsonl"
-            vein_file.write_text(json.dumps(_sample_events()[0]) + "\n", encoding="utf-8")
+            telemetry_file = studio_run / "telemetry-ai0.jsonl"
+            telemetry_file.write_text(json.dumps(_sample_events()[0]) + "\n", encoding="utf-8")
             custom_file = studio_run / "custombot-ai0.jsonl"
             custom_events = [
                 {
@@ -209,7 +209,7 @@ class VeinTraceTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            with patch("app.vein_traces.default_local_traces_dir", return_value=root / "local-traces"):
+            with patch("app.telemetry_traces.default_local_traces_dir", return_value=root / "local-traces"):
                 catalog = TraceCatalog(root)
                 all_listed = catalog.list_traces()
                 scoped = catalog.list_traces(prefixes={"custombot"})
@@ -228,11 +228,11 @@ class VeinTraceTests(unittest.TestCase):
     def test_live_trace_manager_connect_poll_save_and_server_endpoints(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            trace_root = root / "vein-traces"
+            trace_root = root / "telemetry-traces"
             trace_root.mkdir()
             live_dir = root / "live"
             live_dir.mkdir()
-            (trace_root / "vein-ai0.jsonl").write_text(
+            (trace_root / "telemetry-ai0.jsonl").write_text(
                 "\n".join(json.dumps(e) for e in _sample_events()) + "\n",
                 encoding="utf-8",
             )
@@ -245,7 +245,7 @@ class VeinTraceTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Start a loopback mock Vein live server
+            # Start a loopback mock telemetry live server
             listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             listener.bind(("127.0.0.1", 0))
             listener.listen(2)
@@ -305,8 +305,8 @@ class VeinTraceTests(unittest.TestCase):
                 projects_root=projects,
                 settings_path=root / "settings.json",
                 studio_root=studio,
-                vein_trace_roots={"vein-traces": trace_root},
-                vein_live_dir=live_dir,
+                telemetry_trace_roots={"telemetry-traces": trace_root},
+                telemetry_live_dir=live_dir,
             )
             t = threading.Thread(target=server.serve_forever, daemon=True)
             t.start()
@@ -327,40 +327,44 @@ class VeinTraceTests(unittest.TestCase):
                 parsed = json.loads(body_text) if resp.headers.get_content_type() == "application/json" else body_text
                 return resp.status, parsed
 
-            self.assertEqual(req("/api/vein/traces", token=False)[0], 401)
-            status, listed = req("/api/vein/traces")
+            self.assertEqual(req("/api/telemetry/traces", token=False)[0], 401)
+            status, listed = req("/api/telemetry/traces")
             self.assertEqual(status, 200)
             self.assertEqual(len(listed["traces"]), 3)
 
-            status, scoped_traces = req("/api/vein/traces?project=Zathras")
+            status, scoped_traces = req("/api/telemetry/traces?project=Zathras")
             self.assertEqual(status, 200)
             self.assertEqual([t["filename"] for t in scoped_traces["traces"]], ["zathras-ai0.jsonl"])
-            self.assertEqual(req("/api/vein/traces?project=../escape")[0], 400)
+            self.assertEqual(req("/api/telemetry/traces?project=../escape")[0], 400)
 
-            self.assertEqual(req("/api/vein/trace/load?id=vein-traces/../secret.jsonl")[0], 400)
-            status, loaded = req("/api/vein/trace/load?id=" + urllib.parse.quote("vein-traces/vein-ai0.jsonl"))
+            self.assertEqual(req("/api/telemetry/trace/load?id=telemetry-traces/../secret.jsonl")[0], 400)
+            status, loaded = req("/api/telemetry/trace/load?id=" + urllib.parse.quote("telemetry-traces/telemetry-ai0.jsonl"))
             self.assertEqual(status, 200)
             self.assertEqual(loaded["trace"]["init"]["faction"], "arm")
 
-            status, inst = req("/api/vein/live/instances")
+            status, inst = req("/api/telemetry/live/instances")
             self.assertEqual(status, 200)
             self.assertEqual(len(inst["instances"]), 3)
             self.assertEqual(inst["instances"][0]["port"], port)
+            self.assertTrue(isinstance(inst.get("live_dir"), str) and inst["live_dir"])
+            self.assertEqual(inst.get("all_online_count"), 3)
 
-            status, scoped_inst = req("/api/vein/live/instances?project=Zathras")
+            status, scoped_inst = req("/api/telemetry/live/instances?project=Zathras")
             self.assertEqual(status, 200)
             self.assertEqual(len(scoped_inst["instances"]), 1)
             self.assertEqual(scoped_inst["instances"][0]["ai"], "Zathras")
-            self.assertEqual(req("/api/vein/live/instances?project=../escape")[0], 400)
+            self.assertTrue(isinstance(scoped_inst.get("live_dir"), str) and scoped_inst["live_dir"])
+            self.assertEqual(scoped_inst.get("all_online_count"), 3)
+            self.assertEqual(req("/api/telemetry/live/instances?project=../escape")[0], 400)
 
-            self.assertEqual(req("/api/vein/live/connect", method="POST", body={"port": 99999})[0], 400)
-            status, conn_res = req("/api/vein/live/connect", method="POST", body={"port": port})
+            self.assertEqual(req("/api/telemetry/live/connect", method="POST", body={"port": 99999})[0], 400)
+            status, conn_res = req("/api/telemetry/live/connect", method="POST", body={"port": port})
             self.assertEqual(status, 200)
             sid = conn_res["session_id"]
 
             events = []
             for _ in range(15):
-                status, polled = req(f"/api/vein/live/poll?session={urllib.parse.quote(sid)}&since={len(events)}")
+                status, polled = req(f"/api/telemetry/live/poll?session={urllib.parse.quote(sid)}&since={len(events)}")
                 self.assertEqual(status, 200)
                 events.extend(polled["events"])
                 if len(events) >= 3:
@@ -368,10 +372,10 @@ class VeinTraceTests(unittest.TestCase):
                 time.sleep(0.05)
             self.assertGreaterEqual(len(events), 3)
 
-            status, saved = req("/api/vein/live/save", method="POST", body={"session_id": sid})
+            status, saved = req("/api/telemetry/live/save", method="POST", body={"session_id": sid})
             self.assertEqual(status, 200)
             self.assertTrue((trace_root / saved["filename"]).is_file())
 
-            status, disc = req("/api/vein/live/disconnect", method="POST", body={"session_id": sid})
+            status, disc = req("/api/telemetry/live/disconnect", method="POST", body={"session_id": sid})
             self.assertEqual(status, 200)
             self.assertTrue(disc["ok"])

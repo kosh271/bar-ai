@@ -232,11 +232,22 @@
         return null;
     }
 
+    function pickLiveInstancePort(instances, currentPort = "") {
+        const list = Array.isArray(instances) ? instances : [];
+        const reachable = list.filter(inst => inst && inst.reachable && Number(inst.port) >= 1 && Number(inst.port) <= 65535);
+        const cur = String(currentPort || "").trim();
+        if (cur && reachable.some(inst => String(inst.port) === cur)) {
+            return cur;
+        }
+        return reachable.length ? String(reachable[0].port) : "";
+    }
+
     const core = {
         TERRAIN_LAYERS,
         availableTerrainLayers,
         hasControlGridData,
         controlCellColor,
+        pickLiveInstancePort,
         formatClock,
         evaluatePerceptronJs,
         cloneWeights,
@@ -252,7 +263,7 @@
     if (typeof window === "undefined") {
         return;
     }
-    window.VeinInspectorCore = core;
+    window.TelemetryInspectorCore = core;
 
     const ROLE_COLORS = {
         commander: "#ffd166",
@@ -278,13 +289,17 @@
         idle: "#94a3b8",
     };
 
-    const veinState = {
+    const telemetryState = {
         mode: "recorded", // "recorded" | "live"
         showAllAis: false,
         lastProjectKey: "",
         traces: [],
         selectedTraceId: "",
         instances: [],
+        liveDir: "",
+        allOnlineInstances: 0,
+        showManualPort: false,
+        discoverTimer: null,
         livePort: "",
         liveSessionId: "",
         liveSeq: 0,
@@ -322,18 +337,22 @@
     };
 
     function stopTimers() {
-        if (veinState.playTimer) {
-            clearInterval(veinState.playTimer);
-            veinState.playTimer = null;
+        if (telemetryState.playTimer) {
+            clearInterval(telemetryState.playTimer);
+            telemetryState.playTimer = null;
         }
-        veinState.playing = false;
-        if (veinState.liveTimer) {
-            clearTimeout(veinState.liveTimer);
-            veinState.liveTimer = null;
+        telemetryState.playing = false;
+        if (telemetryState.liveTimer) {
+            clearTimeout(telemetryState.liveTimer);
+            telemetryState.liveTimer = null;
+        }
+        if (telemetryState.discoverTimer) {
+            clearTimeout(telemetryState.discoverTimer);
+            telemetryState.discoverTimer = null;
         }
     }
 
-    window.stopVeinLivePolling = stopTimers;
+    window.stopTelemetryLivePolling = stopTimers;
 
     function emptyTrace() {
         return {
@@ -357,33 +376,33 @@
     }
 
     function maxFrame() {
-        const d = veinState.trace?.diagnostics?.last_frame || 0;
-        const snaps = veinState.trace?.snapshots || [];
+        const d = telemetryState.trace?.diagnostics?.last_frame || 0;
+        const snaps = telemetryState.trace?.snapshots || [];
         const lastSnap = snaps.length ? Number(snaps[snaps.length - 1].frame || 0) : 0;
         return Math.max(d, lastSnap, 30);
     }
 
     function selectDecision(decisionId, jumpFrame = false) {
-        veinState.selectedDecisionId = decisionId;
-        veinState.whatIfEdits = {};
-        veinState.whatIfThreshold = null;
-        const dec = (veinState.trace?.decisions || []).find(d => d.decision_id === decisionId);
+        telemetryState.selectedDecisionId = decisionId;
+        telemetryState.whatIfEdits = {};
+        telemetryState.whatIfThreshold = null;
+        const dec = (telemetryState.trace?.decisions || []).find(d => d.decision_id === decisionId);
         if (dec && jumpFrame) {
-            veinState.currentFrame = Number(dec.frame || 0);
+            telemetryState.currentFrame = Number(dec.frame || 0);
         }
     }
 
     function mapDimensions() {
-        const size = veinState.trace?.init?.map_size || [4096, 4096];
+        const size = telemetryState.trace?.init?.map_size || [4096, 4096];
         return [Math.max(1, Number(size[0]) || 4096), Math.max(1, Number(size[1]) || 4096)];
     }
 
     function resetCamera() {
-        veinState.camera = {zoom: 1, panX: 0, panY: 0, initialized: true};
+        telemetryState.camera = {zoom: 1, panX: 0, panY: 0, initialized: true};
     }
 
     function drawMapCanvas(canvas, statusEl) {
-        if (!canvas || !veinState.trace) return;
+        if (!canvas || !telemetryState.trace) return;
         const rect = canvas.getBoundingClientRect();
         const cssW = Math.max(320, Math.round(rect.width || 620));
         const cssH = Math.max(320, Math.round(rect.height || 460));
@@ -401,9 +420,9 @@
         const [mw, mh] = mapDimensions();
         const pad = 16;
         const baseScale = Math.min((cssW - pad * 2) / mw, (cssH - pad * 2) / mh);
-        const scale = baseScale * veinState.camera.zoom;
-        const ox = (cssW - mw * scale) * 0.5 + veinState.camera.panX;
-        const oy = (cssH - mh * scale) * 0.5 + veinState.camera.panY;
+        const scale = baseScale * telemetryState.camera.zoom;
+        const ox = (cssW - mw * scale) * 0.5 + telemetryState.camera.panX;
+        const oy = (cssH - mh * scale) * 0.5 + telemetryState.camera.panY;
         const toX = x => ox + x * scale;
         const toY = z => oy + z * scale;
 
@@ -414,12 +433,12 @@
         ctx.lineWidth = 1;
         ctx.strokeRect(ox, oy, mw * scale, mh * scale);
 
-        const survey = veinState.trace.map_survey || {};
-        const init = veinState.trace.init || {};
-        const snap = findSnapshotAtFrame(veinState.trace.snapshots, veinState.currentFrame);
+        const survey = telemetryState.trace.map_survey || {};
+        const init = telemetryState.trace.init || {};
+        const snap = findSnapshotAtFrame(telemetryState.trace.snapshots, telemetryState.currentFrame);
 
         // 1. Terrain passability / Map control grid
-        if (veinState.terrainLayer === "map_control") {
+        if (telemetryState.terrainLayer === "map_control") {
             const cg = snap?.control_grid || survey.control_grid || null;
             if (cg && Array.isArray(cg.rows) && cg.rows.length && cg.cell_size) {
                 const cs = cg.cell_size * scale;
@@ -433,9 +452,9 @@
                     }
                 }
             }
-        } else if (veinState.terrainLayer !== "off" && survey.terrain_grid) {
+        } else if (telemetryState.terrainLayer !== "off" && survey.terrain_grid) {
             const tg = survey.terrain_grid;
-            const layerDef = TERRAIN_LAYERS.find(l => l.id === veinState.terrainLayer);
+            const layerDef = TERRAIN_LAYERS.find(l => l.id === telemetryState.terrainLayer);
             const rows = layerDef ? tg[layerDef.key] : null;
             if (Array.isArray(rows) && rows.length && tg.cell_size) {
                 const cs = tg.cell_size * scale;
@@ -461,7 +480,7 @@
         }
 
         // 2. Metal deposits & clusters
-        if (veinState.layers.metal) {
+        if (telemetryState.layers.metal) {
             for (const c of (survey.clusters || [])) {
                 ctx.save();
                 ctx.beginPath();
@@ -481,7 +500,7 @@
         }
 
         // 3. Chokepoints
-        if (veinState.layers.chokepoints) {
+        if (telemetryState.layers.chokepoints) {
             for (const p of (survey.passages || [])) {
                 const px = toX(p.x);
                 const py = toY(p.z);
@@ -528,7 +547,7 @@
 
         if (snap) {
             // 4. Factory exits
-            if (veinState.layers.exits) {
+            if (telemetryState.layers.exits) {
                 for (const ex of (snap.factory_exits || [])) {
                     const x0 = toX(ex.min[0]);
                     const y0 = toY(ex.min[1]);
@@ -551,7 +570,7 @@
             }
 
             // 5. Defense sites & pending slots
-            if (veinState.layers.defense) {
+            if (telemetryState.layers.defense) {
                 for (const site of (snap.defense_sites || [])) {
                     const sx = toX(site.x);
                     const sy = toY(site.z);
@@ -577,7 +596,7 @@
             }
 
             // 6. Cooldowns
-            if (veinState.layers.cooldowns) {
+            if (telemetryState.layers.cooldowns) {
                 for (const site of (snap.cooldowns?.retry_sites || [])) {
                     const sx = toX(site.x);
                     const sy = toY(site.z);
@@ -592,7 +611,7 @@
             }
 
             // 7. Threats, enemy economy, and radar sightings
-            if (veinState.layers.threats) {
+            if (telemetryState.layers.threats) {
                 for (const pt of (snap.sightings || [])) {
                     ctx.beginPath();
                     ctx.arc(toX(pt[0]), toY(pt[1]), 3, 0, Math.PI * 2);
@@ -629,7 +648,7 @@
             }
 
             // 8. Squads & routes
-            if (veinState.layers.squads) {
+            if (telemetryState.layers.squads) {
                 for (const sq of (snap.squads || [])) {
                     const color = MODE_COLORS[sq.mode] || MODE_COLORS.idle;
                     const members = sq.members || [];
@@ -642,7 +661,7 @@
                     }
                     cx /= members.length;
                     cy /= members.length;
-                    const selectedSq = veinState.selectedSquadId === sq.id;
+                    const selectedSq = telemetryState.selectedSquadId === sq.id;
                     if (sq.mission) {
                         const mx = toX(sq.mission.x);
                         const my = toY(sq.mission.z);
@@ -669,7 +688,7 @@
             }
 
             // 9. Friendly units & work vectors
-            if (veinState.layers.units) {
+            if (telemetryState.layers.units) {
                 const unitById = new Map();
                 for (const u of (snap.units || [])) {
                     unitById.set(u.id, u);
@@ -692,7 +711,7 @@
                     const ux = toX(u.x);
                     const uy = toY(u.z);
                     const color = ROLE_COLORS[u.role] || ROLE_COLORS.other;
-                    const isSelected = veinState.selectedUnitId === u.id;
+                    const isSelected = telemetryState.selectedUnitId === u.id;
                     const r = u.role === "commander" ? 6 : (u.role.includes("factory") ? 5.5 : 3.8);
                     ctx.beginPath();
                     ctx.arc(ux, uy, r, 0, Math.PI * 2);
@@ -706,7 +725,7 @@
         }
 
         // Selected decision highlight
-        const selectedDec = (veinState.trace.decisions || []).find(d => d.decision_id === veinState.selectedDecisionId);
+        const selectedDec = (telemetryState.trace.decisions || []).find(d => d.decision_id === telemetryState.selectedDecisionId);
         if (selectedDec && Array.isArray(selectedDec.pos)) {
             const dx = toX(selectedDec.pos[0]);
             const dy = toY(selectedDec.pos[1]);
@@ -725,7 +744,7 @@
 
         ctx.restore();
         if (statusEl) {
-            statusEl.textContent = veinState.hoverInfo || `Map ${mw}×${mh} · Zoom ${veinState.camera.zoom.toFixed(1)}× · Frame ${snap ? snap.frame : veinState.currentFrame}`;
+            statusEl.textContent = telemetryState.hoverInfo || `Map ${mw}×${mh} · Zoom ${telemetryState.camera.zoom.toFixed(1)}× · Frame ${snap ? snap.frame : telemetryState.currentFrame}`;
         }
     }
 
@@ -736,12 +755,12 @@
         const [mw, mh] = mapDimensions();
         const pad = 16;
         const baseScale = Math.min((cssW - pad * 2) / mw, (cssH - pad * 2) / mh);
-        const scale = baseScale * veinState.camera.zoom;
-        const ox = (cssW - mw * scale) * 0.5 + veinState.camera.panX;
-        const oy = (cssH - mh * scale) * 0.5 + veinState.camera.panY;
+        const scale = baseScale * telemetryState.camera.zoom;
+        const ox = (cssW - mw * scale) * 0.5 + telemetryState.camera.panX;
+        const oy = (cssH - mh * scale) * 0.5 + telemetryState.camera.panY;
         const wx = (clientX - rect.left - ox) / scale;
         const wz = (clientY - rect.top - oy) / scale;
-        const snap = findSnapshotAtFrame(veinState.trace?.snapshots, veinState.currentFrame);
+        const snap = findSnapshotAtFrame(telemetryState.trace?.snapshots, telemetryState.currentFrame);
         if (!snap) return {wx, wz, unit: null, squad: null};
         const hitDist = 14 / scale;
         let bestUnit = null;
@@ -757,17 +776,17 @@
     }
 
     function renderCascade(decision) {
-        const box = element("div", "vein-cascade");
+        const box = element("div", "telemetry-cascade");
         box.append(element("h3", "", "Priority Cascade (\"Why NOT?\")"));
         const steps = decision.cascade || [];
         if (!steps.length) {
             box.append(element("p", "muted", "No cascade steps recorded for this decision."));
             return box;
         }
-        const list = element("div", "vein-cascade-list");
+        const list = element("div", "telemetry-cascade-list");
         for (const step of steps) {
-            const row = element("div", `vein-step vein-step-${step.status}`);
-            const badge = element("span", `vein-badge vein-badge-${step.status}`, step.status.toUpperCase());
+            const row = element("div", `telemetry-step telemetry-step-${step.status}`);
+            const badge = element("span", `telemetry-badge telemetry-badge-${step.status}`, step.status.toUpperCase());
             const name = element("strong", "", step.name);
             const reason = element("span", "muted", step.reason || "");
             row.append(badge, name, reason);
@@ -778,7 +797,7 @@
     }
 
     function resolveInitialWeights(modelName) {
-        const models = veinState.trace?.init?.models || {};
+        const models = telemetryState.trace?.init?.models || {};
         if (modelName === "factory") return models.factory || null;
         if (modelName === "air") return models.air || null;
         if (modelName === "defense.worth") return models.defense?.worth || null;
@@ -788,25 +807,25 @@
     }
 
     function renderPerceptronSection(decision) {
-        const container = element("div", "vein-perceptrons");
+        const container = element("div", "telemetry-perceptrons");
         const evals = decision.perceptrons || [];
         if (!evals.length) return container;
 
         for (const ev of evals) {
-            const panel = element("div", "vein-perceptron-card");
+            const panel = element("div", "telemetry-perceptron-card");
             const head = element("div", "panel-head");
             head.append(element("h3", "", `Perceptron · ${ev.model}`));
             container.append(panel);
             panel.append(head);
 
             const baseWeights = resolveInitialWeights(ev.model);
-            if (!veinState.whatIfEdits[ev.model] && baseWeights) {
-                veinState.whatIfEdits[ev.model] = cloneWeights(baseWeights);
+            if (!telemetryState.whatIfEdits[ev.model] && baseWeights) {
+                telemetryState.whatIfEdits[ev.model] = cloneWeights(baseWeights);
             }
-            const edited = veinState.whatIfEdits[ev.model];
+            const edited = telemetryState.whatIfEdits[ev.model];
             const firstThresh = ev.candidates?.[0]?.threshold ?? null;
-            const thresholdVal = ev.model === "defense.worth" && veinState.whatIfThreshold !== null
-                ? veinState.whatIfThreshold
+            const thresholdVal = ev.model === "defense.worth" && telemetryState.whatIfThreshold !== null
+                ? telemetryState.whatIfThreshold
                 : firstThresh;
 
             const tableMount = element("div");
@@ -837,7 +856,7 @@
                 const tbody = table.createTBody();
                 for (const row of rows) {
                     const tr = element("tr");
-                    if (row.rankFlipped || row.thresholdFlipped) tr.className = "vein-flip-row";
+                    if (row.rankFlipped || row.thresholdFlipped) tr.className = "telemetry-flip-row";
                     const featText = (ev.feature_names || [])
                         .map((name, i) => `${name}=${(row.inputs[i] ?? 0).toFixed(2)}`)
                         .join(" ");
@@ -866,15 +885,15 @@
             // Interactive What-If weight sliders for single-layer linear models
             const firstLayer = edited?.layers?.[0];
             if (edited && edited.layers.length === 1 && firstLayer?.weights?.[0]) {
-                const controls = element("details", "vein-whatif");
+                const controls = element("details", "telemetry-whatif");
                 const summary = element("summary", "", "Interactive What-If Weight Sliders");
                 controls.append(summary);
-                const body = element("div", "vein-whatif-body");
+                const body = element("div", "telemetry-whatif-body");
                 const names = ev.feature_names || [];
                 const wRow = firstLayer.weights[0];
                 wRow.forEach((weight, idx) => {
                     const label = names[idx] || `w${idx}`;
-                    const line = element("label", "vein-slider-row");
+                    const line = element("label", "telemetry-slider-row");
                     const valSpan = element("span", "muted", Number(weight).toFixed(2));
                     const slider = document.createElement("input");
                     slider.type = "range";
@@ -890,7 +909,7 @@
                     line.append(element("span", "", label), slider, valSpan);
                     body.append(line);
                 });
-                const biasLine = element("label", "vein-slider-row");
+                const biasLine = element("label", "telemetry-slider-row");
                 const biasVal = element("span", "muted", Number(firstLayer.bias[0]).toFixed(2));
                 const biasSlider = document.createElement("input");
                 biasSlider.type = "range";
@@ -909,9 +928,9 @@
                 const actions = element("div", "row");
                 actions.append(
                     button("Reset weights", () => {
-                        veinState.whatIfEdits[ev.model] = cloneWeights(baseWeights);
-                        veinState.whatIfThreshold = null;
-                        window.veinInspectorView(document.getElementById("content"));
+                        telemetryState.whatIfEdits[ev.model] = cloneWeights(baseWeights);
+                        telemetryState.whatIfThreshold = null;
+                        window.telemetryInspectorView(document.getElementById("content"));
                     }, "button subtle"),
                     button("Copy weights JSON", async () => {
                         const json = JSON.stringify(edited, null, 2);
@@ -928,8 +947,8 @@
     }
 
     function renderDecisionDetail(refreshAll) {
-        const box = element("div", "panel vein-detail-panel");
-        const dec = (veinState.trace?.decisions || []).find(d => d.decision_id === veinState.selectedDecisionId);
+        const box = element("div", "panel telemetry-detail-panel");
+        const dec = (telemetryState.trace?.decisions || []).find(d => d.decision_id === telemetryState.selectedDecisionId);
         if (!dec) {
             box.append(element("p", "muted", "Select any order or decision on the left (or click a unit/anomaly) to inspect its priority cascade, perceptron math, and vetoes."));
             return box;
@@ -943,11 +962,11 @@
         const actions = element("div", "row");
         actions.append(
             button("Jump to frame", () => {
-                veinState.currentFrame = Number(dec.frame || 0);
+                telemetryState.currentFrame = Number(dec.frame || 0);
                 refreshAll();
             }, "button subtle"),
             button("Export Rust test", () => {
-                const code = generateRustTest(dec, veinState.trace?.init?.models);
+                const code = generateRustTest(dec, telemetryState.trace?.init?.models);
                 showDialog("Rust Unit Test Case", element("pre", "", code));
             }, "button subtle"),
         );
@@ -955,7 +974,7 @@
         box.append(head, element("p", "", dec.summary || ""));
         box.append(renderCascade(dec));
         if ((dec.vetoes || []).length) {
-            const vBox = element("div", "vein-vetoes");
+            const vBox = element("div", "telemetry-vetoes");
             vBox.append(element("h3", "", "Geometric & Prerequisite Vetoes"));
             const ul = element("ul");
             for (const v of dec.vetoes) ul.append(element("li", "", v));
@@ -967,7 +986,7 @@
     }
 
     function renderDetailTab(container, refreshAll) {
-        const tabBar = element("div", "vein-tabs");
+        const tabBar = element("div", "telemetry-tabs");
         for (const [id, label] of [
             ["decisions", "Orders & Decision Trace"],
             ["economy", "Economy & Work"],
@@ -975,23 +994,23 @@
             ["logs", "Logs"],
         ]) {
             const btn = button(label, () => {
-                veinState.detailTab = id;
+                telemetryState.detailTab = id;
                 renderDetailTab(container, refreshAll);
-            }, veinState.detailTab === id ? "button primary" : "button subtle");
+            }, telemetryState.detailTab === id ? "button primary" : "button subtle");
             tabBar.append(btn);
         }
-        const body = element("div", "vein-tab-body");
+        const body = element("div", "telemetry-tab-body");
         container.replaceChildren(tabBar, body);
 
-        const trace = veinState.trace || emptyTrace();
-        const snap = findSnapshotAtFrame(trace.snapshots, veinState.currentFrame);
+        const trace = telemetryState.trace || emptyTrace();
+        const snap = findSnapshotAtFrame(trace.snapshots, telemetryState.currentFrame);
 
-        if (veinState.detailTab === "decisions") {
-            const filterRow = element("div", "row vein-filters");
+        if (telemetryState.detailTab === "decisions") {
+            const filterRow = element("div", "row telemetry-filters");
             const modeBtn = button(
-                veinState.subFeedMode === "decisions" ? "Showing: Decisions" : "Showing: Orders",
+                telemetryState.subFeedMode === "decisions" ? "Showing: Decisions" : "Showing: Orders",
                 () => {
-                    veinState.subFeedMode = veinState.subFeedMode === "decisions" ? "orders" : "decisions";
+                    telemetryState.subFeedMode = telemetryState.subFeedMode === "decisions" ? "orders" : "decisions";
                     renderDetailTab(container, refreshAll);
                 },
                 "button subtle",
@@ -1001,11 +1020,11 @@
                 const opt = document.createElement("option");
                 opt.value = cat;
                 opt.textContent = `Category: ${cat}`;
-                opt.selected = veinState.filters.category === cat;
+                opt.selected = telemetryState.filters.category === cat;
                 catSel.append(opt);
             }
             catSel.addEventListener("change", () => {
-                veinState.filters.category = catSel.value;
+                telemetryState.filters.category = catSel.value;
                 renderDetailTab(container, refreshAll);
             });
             const outSel = document.createElement("select");
@@ -1013,57 +1032,57 @@
                 const opt = document.createElement("option");
                 opt.value = out;
                 opt.textContent = `Outcome: ${out}`;
-                opt.selected = veinState.filters.outcome === out;
+                opt.selected = telemetryState.filters.outcome === out;
                 outSel.append(opt);
             }
             outSel.addEventListener("change", () => {
-                veinState.filters.outcome = outSel.value;
+                telemetryState.filters.outcome = outSel.value;
                 renderDetailTab(container, refreshAll);
             });
             const searchIn = document.createElement("input");
             searchIn.type = "search";
             searchIn.placeholder = "Filter summary, actor, veto…";
-            searchIn.value = veinState.filters.search;
+            searchIn.value = telemetryState.filters.search;
             searchIn.addEventListener("input", () => {
-                veinState.filters.search = searchIn.value;
+                telemetryState.filters.search = searchIn.value;
                 renderDetailTab(container, refreshAll);
             });
             filterRow.append(modeBtn, catSel, outSel, searchIn);
             body.append(filterRow);
 
-            const split = element("div", "vein-split");
-            const feed = element("div", "panel vein-feed");
-            if (veinState.subFeedMode === "orders") {
+            const split = element("div", "telemetry-split");
+            const feed = element("div", "panel telemetry-feed");
+            if (telemetryState.subFeedMode === "orders") {
                 const orders = (trace.orders || [])
-                    .filter(o => Number(o.frame || 0) <= veinState.currentFrame)
+                    .filter(o => Number(o.frame || 0) <= telemetryState.currentFrame)
                     .slice(-80)
                     .reverse();
                 if (!orders.length) feed.append(element("p", "muted", "No orders emitted up to this frame."));
                 for (const o of orders) {
                     const item = button("", () => {
                         if (o.decision_id) selectDecision(o.decision_id, false);
-                        veinState.selectedUnitId = o.unit_id;
+                        telemetryState.selectedUnitId = o.unit_id;
                         refreshAll();
-                    }, `vein-feed-item${o.decision_id === veinState.selectedDecisionId ? " active" : ""}`);
+                    }, `telemetry-feed-item${o.decision_id === telemetryState.selectedDecisionId ? " active" : ""}`);
                     item.append(
-                        element("div", "vein-feed-top", `f=${o.frame} · ${o.order_type} ${o.target_def || o.task}`),
+                        element("div", "telemetry-feed-top", `f=${o.frame} · ${o.order_type} ${o.target_def || o.task}`),
                         element("div", "muted", `${o.def_name} (${o.unit_key})${o.decision_id ? ` · dec #${o.decision_id}` : ""}`),
                     );
                     feed.append(item);
                 }
             } else {
                 const items = filterDecisions(trace.decisions, {
-                    ...veinState.filters,
-                    maxFrame: veinState.currentFrame,
+                    ...telemetryState.filters,
+                    maxFrame: telemetryState.currentFrame,
                 }).slice(-80).reverse();
                 if (!items.length) feed.append(element("p", "muted", "No matching decisions up to this frame."));
                 for (const d of items) {
                     const item = button("", () => {
                         selectDecision(d.decision_id, false);
                         refreshAll();
-                    }, `vein-feed-item${d.decision_id === veinState.selectedDecisionId ? " active" : ""}`);
+                    }, `telemetry-feed-item${d.decision_id === telemetryState.selectedDecisionId ? " active" : ""}`);
                     item.append(
-                        element("div", "vein-feed-top", `#${d.decision_id} · f=${d.frame} · ${d.category} [${d.outcome}]`),
+                        element("div", "telemetry-feed-top", `#${d.decision_id} · f=${d.frame} · ${d.category} [${d.outcome}]`),
                         element("div", "muted", d.summary || ""),
                     );
                     feed.append(item);
@@ -1074,7 +1093,7 @@
             return;
         }
 
-        if (veinState.detailTab === "economy") {
+        if (telemetryState.detailTab === "economy") {
             const panel = element("div", "panel");
             if (!snap) {
                 panel.append(element("p", "muted", "No 1 Hz snapshot recorded at or before this frame."));
@@ -1083,7 +1102,7 @@
             }
             const e = snap.economy || {};
             const s = snap.strategy || {};
-            const kpis = element("div", "vein-kpi-grid");
+            const kpis = element("div", "telemetry-kpi-grid");
             for (const [k, v] of [
                 ["Metal", `${(e.metal || 0).toFixed(0)} / ${(e.metal_capacity || 0).toFixed(0)} (+${(e.metal_income || 0).toFixed(1)}/s)`],
                 ["Energy", `${(e.energy || 0).toFixed(0)} / ${(e.energy_capacity || 0).toFixed(0)} (+${(e.energy_income || 0).toFixed(1)} / -${(e.energy_usage || 0).toFixed(1)})`],
@@ -1092,7 +1111,7 @@
                 ["Strategy", `opening=${s.opening} · hostile_dist=${Math.round(s.hostile_distance || 0)} · tech_slope=${(s.tech_slope || 0).toFixed(2)} · pressure=${(s.military_pressure || 0).toFixed(2)} · tech=${s.tech_approved ? "go" : (s.tech_score || 0).toFixed(2)}`],
                 ["Air Gate", s.air_eval ? `score=${Number(s.air_eval.score).toFixed(2)} · t2_ready=${s.air_eval.starting_t2_ready} · mex=${s.air_eval.completed_t2_mexes}/${s.air_eval.initial_deposit_count}` : `air_started=${Boolean(s.air_started)}`],
             ]) {
-                const card = element("div", "vein-kpi-card");
+                const card = element("div", "telemetry-kpi-card");
                 card.append(element("div", "muted", k), element("strong", "", v));
                 kpis.append(card);
             }
@@ -1116,7 +1135,7 @@
                     if (w.decision_id) {
                         decCell.append(button(`#${w.decision_id}`, () => {
                             selectDecision(w.decision_id, false);
-                            veinState.detailTab = "decisions";
+                            telemetryState.detailTab = "decisions";
                             renderDetailTab(container, refreshAll);
                         }, "button subtle"));
                     } else {
@@ -1139,10 +1158,10 @@
             return;
         }
 
-        if (veinState.detailTab === "squads") {
+        if (telemetryState.detailTab === "squads") {
             const panel = element("div", "panel");
             const squads = snap?.squads || [];
-            panel.append(element("h3", "", `Assault Squads (${squads.length}) @ Frame ${snap ? snap.frame : veinState.currentFrame}`));
+            panel.append(element("h3", "", `Assault Squads (${squads.length}) @ Frame ${snap ? snap.frame : telemetryState.currentFrame}`));
             if (!squads.length) {
                 panel.append(element("p", "muted", "No active combat squads at this frame."));
             } else {
@@ -1160,7 +1179,7 @@
                         : "none";
                     const act = element("td");
                     act.append(button("Focus", () => {
-                        veinState.selectedSquadId = sq.id;
+                        telemetryState.selectedSquadId = sq.id;
                         if (sq.decision_id) selectDecision(sq.decision_id, false);
                         refreshAll();
                     }, "button subtle"));
@@ -1186,25 +1205,25 @@
         const logPanel = element("div", "panel");
         const search = document.createElement("input");
         search.type = "search";
-        search.placeholder = "Search Vein | logs…";
-        search.value = veinState.logSearch;
+        search.placeholder = "Search AI | logs…";
+        search.value = telemetryState.logSearch;
         search.addEventListener("input", () => {
-            veinState.logSearch = search.value;
+            telemetryState.logSearch = search.value;
             renderDetailTab(container, refreshAll);
         });
         logPanel.append(search);
-        const q = veinState.logSearch.trim().toLowerCase();
+        const q = telemetryState.logSearch.trim().toLowerCase();
         const logs = (trace.logs || [])
-            .filter(l => Number(l.frame || 0) <= veinState.currentFrame)
+            .filter(l => Number(l.frame || 0) <= telemetryState.currentFrame)
             .filter(l => !q || String(l.message || "").toLowerCase().includes(q))
             .slice(-150)
             .reverse();
-        const list = element("div", "vein-log-list");
+        const list = element("div", "telemetry-log-list");
         for (const l of logs) {
-            const row = element("div", "vein-log-row");
+            const row = element("div", "telemetry-log-row");
             row.append(
                 button(`f=${l.frame}`, () => {
-                    veinState.currentFrame = Number(l.frame || 0);
+                    telemetryState.currentFrame = Number(l.frame || 0);
                     refreshAll();
                 }, "button subtle"),
                 element("span", "", l.message || ""),
@@ -1230,31 +1249,31 @@
 
     function projectQuery() {
         const key = activeProjectKey();
-        return !veinState.showAllAis && key ? `?project=${encodeURIComponent(key)}` : "";
+        return !telemetryState.showAllAis && key ? `?project=${encodeURIComponent(key)}` : "";
     }
 
     async function loadTraceList() {
-        const res = await api(`/api/vein/traces${projectQuery()}`);
-        veinState.traces = res.traces || [];
-        if (!veinState.traces.some(t => t.id === veinState.selectedTraceId)) {
-            veinState.selectedTraceId = veinState.traces.length ? veinState.traces[0].id : "";
+        const res = await api(`/api/telemetry/traces${projectQuery()}`);
+        telemetryState.traces = res.traces || [];
+        if (!telemetryState.traces.some(t => t.id === telemetryState.selectedTraceId)) {
+            telemetryState.selectedTraceId = telemetryState.traces.length ? telemetryState.traces[0].id : "";
         }
     }
 
     async function loadSelectedTrace() {
-        if (!veinState.selectedTraceId) return;
-        const res = await api(`/api/vein/trace/load?id=${encodeURIComponent(veinState.selectedTraceId)}`);
-        veinState.trace = res.trace || emptyTrace();
-        veinState.currentFrame = maxFrame();
-        veinState.selectedDecisionId = veinState.trace.decisions?.[0]?.decision_id ?? null;
-        veinState.whatIfEdits = {};
-        veinState.whatIfThreshold = null;
+        if (!telemetryState.selectedTraceId) return;
+        const res = await api(`/api/telemetry/trace/load?id=${encodeURIComponent(telemetryState.selectedTraceId)}`);
+        telemetryState.trace = res.trace || emptyTrace();
+        telemetryState.currentFrame = maxFrame();
+        telemetryState.selectedDecisionId = telemetryState.trace.decisions?.[0]?.decision_id ?? null;
+        telemetryState.whatIfEdits = {};
+        telemetryState.whatIfThreshold = null;
         resetCamera();
     }
 
     function applyLiveEvents(events, diagnostics) {
-        if (!veinState.trace) veinState.trace = emptyTrace();
-        const t = veinState.trace;
+        if (!telemetryState.trace) telemetryState.trace = emptyTrace();
+        const t = telemetryState.trace;
         for (const ev of events) {
             const kind = ev.kind;
             if (kind === "init") t.init = ev;
@@ -1266,33 +1285,33 @@
             else if (kind === "log") t.logs.push(ev);
         }
         if (diagnostics) t.diagnostics = diagnostics;
-        if (veinState.liveFollow) {
-            veinState.currentFrame = maxFrame();
+        if (telemetryState.liveFollow) {
+            telemetryState.currentFrame = maxFrame();
         }
     }
 
-    window.veinInspectorView = async function veinInspectorView(target) {
+    window.telemetryInspectorView = async function telemetryInspectorView(target) {
         stopTimers();
         const curKey = activeProjectKey();
-        if (curKey !== veinState.lastProjectKey) {
-            veinState.lastProjectKey = curKey;
-            if (veinState.mode === "recorded") {
-                veinState.selectedTraceId = "";
-                veinState.trace = null;
+        if (curKey !== telemetryState.lastProjectKey) {
+            telemetryState.lastProjectKey = curKey;
+            if (telemetryState.mode === "recorded") {
+                telemetryState.selectedTraceId = "";
+                telemetryState.trace = null;
             }
-            if (!veinState.liveSessionId) {
-                veinState.instances = [];
-                veinState.livePort = "";
+            if (!telemetryState.liveSessionId) {
+                telemetryState.instances = [];
+                telemetryState.livePort = "";
             }
         }
-        const shell = element("div", "vein-shell");
+        const shell = element("div", "telemetry-shell");
         target.append(shell);
 
-        const sourcePanel = element("div", "panel vein-source-bar");
-        const diagStrip = element("div", "panel vein-diag-strip");
-        const scrubberPanel = element("div", "panel vein-scrubber");
-        const mapPanel = element("div", "panel vein-map-panel");
-        const detailHost = element("div", "vein-detail-host");
+        const sourcePanel = element("div", "panel telemetry-source-bar");
+        const diagStrip = element("div", "panel telemetry-diag-strip");
+        const scrubberPanel = element("div", "panel telemetry-scrubber");
+        const mapPanel = element("div", "panel telemetry-map-panel");
+        const detailHost = element("div", "telemetry-detail-host");
         shell.append(sourcePanel, diagStrip, scrubberPanel, mapPanel, detailHost);
 
         let canvasEl = null;
@@ -1301,14 +1320,14 @@
         let terrainOptionsSig = "";
 
         const syncTerrainSelector = () => {
-            const available = availableTerrainLayers(veinState.trace?.map_survey?.terrain_grid);
-            const hasControl = hasControlGridData(veinState.trace);
+            const available = availableTerrainLayers(telemetryState.trace?.map_survey?.terrain_grid);
+            const hasControl = hasControlGridData(telemetryState.trace);
             if (
-                veinState.terrainLayer !== "off"
-                && !(veinState.terrainLayer === "map_control" && hasControl)
-                && !available.some(l => l.id === veinState.terrainLayer)
+                telemetryState.terrainLayer !== "off"
+                && !(telemetryState.terrainLayer === "map_control" && hasControl)
+                && !available.some(l => l.id === telemetryState.terrainLayer)
             ) {
-                veinState.terrainLayer = "off";
+                telemetryState.terrainLayer = "off";
             }
             if (!terrainSelEl) return;
             const sig = [hasControl ? "map_control" : "", ...available.map(l => l.id)].join(",");
@@ -1333,7 +1352,7 @@
                 }
                 terrainSelEl.replaceChildren(...opts);
             }
-            terrainSelEl.value = veinState.terrainLayer;
+            terrainSelEl.value = telemetryState.terrainLayer;
         };
 
         const refreshAll = () => {
@@ -1345,70 +1364,115 @@
         };
 
         const scheduleLivePoll = () => {
-            if (veinState.liveTimer) clearTimeout(veinState.liveTimer);
-            if (veinState.mode !== "live" || !veinState.liveSessionId) return;
-            veinState.liveTimer = setTimeout(async () => {
-                if (typeof state !== "undefined" && state.page !== "vein") {
+            if (telemetryState.liveTimer) clearTimeout(telemetryState.liveTimer);
+            if (telemetryState.mode !== "live" || !telemetryState.liveSessionId) return;
+            telemetryState.liveTimer = setTimeout(async () => {
+                if (typeof state !== "undefined" && state.page !== "telemetry") {
                     stopTimers();
                     return;
                 }
                 try {
                     const res = await api(
-                        `/api/vein/live/poll?session=${encodeURIComponent(veinState.liveSessionId)}&since=${veinState.liveSeq}`,
+                        `/api/telemetry/live/poll?session=${encodeURIComponent(telemetryState.liveSessionId)}&since=${telemetryState.liveSeq}`,
                     );
-                    veinState.liveSeq = res.next_seq || veinState.liveSeq;
-                    veinState.liveConnected = Boolean(res.connected);
-                    veinState.liveError = res.error || "";
+                    telemetryState.liveSeq = res.next_seq || telemetryState.liveSeq;
+                    telemetryState.liveConnected = Boolean(res.connected);
+                    telemetryState.liveError = res.error || "";
                     if (res.events?.length) {
                         applyLiveEvents(res.events, res.diagnostics);
                         refreshAll();
                     }
-                    if (veinState.liveConnected) {
+                    if (telemetryState.liveConnected) {
                         scheduleLivePoll();
                     } else {
                         renderSourceBar();
                     }
                 } catch (err) {
-                    veinState.liveError = errorText(err);
-                    veinState.liveConnected = false;
+                    telemetryState.liveError = errorText(err);
+                    telemetryState.liveConnected = false;
                     renderSourceBar();
                 }
             }, 500);
         };
 
+        const discoverLiveInstances = async () => {
+            const res = await api(`/api/telemetry/live/instances${projectQuery()}`);
+            const nextInstances = res.instances || [];
+            const nextDir = String(res.live_dir || "");
+            const nextAllOnline = Number.isFinite(Number(res.all_online_count))
+                ? Number(res.all_online_count)
+                : nextInstances.filter(inst => inst && inst.reachable).length;
+            const prevSig = JSON.stringify([telemetryState.instances, telemetryState.liveDir, telemetryState.allOnlineInstances, telemetryState.livePort]);
+            telemetryState.instances = nextInstances;
+            telemetryState.liveDir = nextDir;
+            telemetryState.allOnlineInstances = nextAllOnline;
+            if (!telemetryState.showManualPort) {
+                telemetryState.livePort = pickLiveInstancePort(telemetryState.instances, telemetryState.livePort);
+            }
+            if (telemetryState.instances.some(inst => inst && inst.reachable)) {
+                telemetryState.liveError = "";
+            }
+            const nextSig = JSON.stringify([telemetryState.instances, telemetryState.liveDir, telemetryState.allOnlineInstances, telemetryState.livePort]);
+            return prevSig !== nextSig;
+        };
+
+        const scheduleLiveDiscover = () => {
+            if (telemetryState.discoverTimer) clearTimeout(telemetryState.discoverTimer);
+            if (telemetryState.mode !== "live" || telemetryState.liveSessionId) return;
+            telemetryState.discoverTimer = setTimeout(async () => {
+                if (typeof state !== "undefined" && state.page !== "telemetry") {
+                    stopTimers();
+                    return;
+                }
+                if (telemetryState.mode !== "live" || telemetryState.liveSessionId) return;
+                try {
+                    const changed = await discoverLiveInstances();
+                    if (changed) renderSourceBar();
+                } catch (_) {}
+                if (telemetryState.mode === "live" && !telemetryState.liveSessionId) {
+                    scheduleLiveDiscover();
+                }
+            }, 2000);
+        };
+
         function renderSourceBar() {
             const row = element("div", "row");
+            let liveHelpEl = null;
             row.append(
                 button("Recorded trace", () => {
-                    veinState.mode = "recorded";
+                    telemetryState.mode = "recorded";
+                    telemetryState.liveError = "";
                     stopTimers();
                     renderSourceBar();
-                }, veinState.mode === "recorded" ? "button primary" : "button subtle"),
+                }, telemetryState.mode === "recorded" ? "button primary" : "button subtle"),
                 button("Live AI tap", async () => {
-                    veinState.mode = "live";
+                    telemetryState.mode = "live";
+                    telemetryState.liveError = "";
                     try {
-                        const res = await api(`/api/vein/live/instances${projectQuery()}`);
-                        veinState.instances = res.instances || [];
-                    } catch (_) {}
+                        await discoverLiveInstances();
+                    } catch (err) {
+                        telemetryState.liveError = errorText(err);
+                    }
                     renderSourceBar();
-                }, veinState.mode === "live" ? "button primary" : "button subtle"),
+                    if (!telemetryState.liveSessionId) scheduleLiveDiscover();
+                }, telemetryState.mode === "live" ? "button primary" : "button subtle"),
             );
             if (activeProjectKey()) {
                 row.append(button(
-                    veinState.showAllAis ? "Scope: All AIs" : `Scope: ${activeProjectLabel()}`,
+                    telemetryState.showAllAis ? "Scope: All AIs" : `Scope: ${activeProjectLabel()}`,
                     async () => {
-                        veinState.showAllAis = !veinState.showAllAis;
+                        telemetryState.showAllAis = !telemetryState.showAllAis;
                         try {
-                            if (veinState.mode === "recorded") {
+                            if (telemetryState.mode === "recorded") {
                                 await loadTraceList();
-                                if (veinState.selectedTraceId) {
+                                if (telemetryState.selectedTraceId) {
                                     await loadSelectedTrace();
                                 } else {
-                                    veinState.trace = null;
+                                    telemetryState.trace = null;
                                 }
                             } else {
-                                const res = await api(`/api/vein/live/instances${projectQuery()}`);
-                                veinState.instances = res.instances || [];
+                                await discoverLiveInstances();
+                                if (!telemetryState.liveSessionId) scheduleLiveDiscover();
                             }
                         } catch (err) {
                             sourcePanel.append(notice(errorText(err), true));
@@ -1420,18 +1484,18 @@
                 ));
             }
 
-            if (veinState.mode === "recorded") {
+            if (telemetryState.mode === "recorded") {
                 const select = document.createElement("select");
                 select.className = "grow";
-                if (!veinState.traces.length) {
+                if (!telemetryState.traces.length) {
                     const opt = document.createElement("option");
                     opt.value = "";
-                    opt.textContent = (!veinState.showAllAis && activeProjectKey())
+                    opt.textContent = (!telemetryState.showAllAis && activeProjectKey())
                         ? `No recorded traces found for ${activeProjectLabel()}`
                         : "No recorded traces found yet";
                     select.append(opt);
                 } else {
-                    for (const item of veinState.traces) {
+                    for (const item of telemetryState.traces) {
                         const opt = document.createElement("option");
                         opt.value = item.id;
                         const aiTag = item.ai_name ? `${item.ai_name} · ` : "";
@@ -1441,11 +1505,11 @@
                             ? `${item.match.scenario} (${resLabel})`
                             : (item.match?.map ? `${item.match.map} (${resLabel})` : item.group);
                         opt.textContent = `${aiTag}${tag} · ${item.filename} · ${item.faction || "?"}/${item.selected_factory || "?"} · f=${item.last_frame}`;
-                        opt.selected = item.id === veinState.selectedTraceId;
+                        opt.selected = item.id === telemetryState.selectedTraceId;
                         select.append(opt);
                     }
                 }
-                select.addEventListener("change", () => { veinState.selectedTraceId = select.value; });
+                select.addEventListener("change", () => { telemetryState.selectedTraceId = select.value; });
                 row.append(
                     select,
                     button("Load trace", async () => {
@@ -1468,71 +1532,108 @@
             } else {
                 const instSel = document.createElement("select");
                 instSel.className = "grow";
-                if (!veinState.instances.length) {
+                const onlineCount = telemetryState.instances.filter(inst => inst && inst.reachable).length;
+                if (!telemetryState.instances.length) {
                     const opt = document.createElement("option");
                     opt.value = "";
-                    opt.textContent = "No live Vein descriptors found (start match with trace=live)";
+                    opt.textContent = "Searching for live AIs… (auto-refreshing every 2s)";
                     instSel.append(opt);
                 } else {
-                    for (const inst of veinState.instances) {
+                    for (const inst of telemetryState.instances) {
                         const opt = document.createElement("option");
                         opt.value = String(inst.port);
-                        opt.textContent = `127.0.0.1:${inst.port} · AI ${inst.ai_id} (pid ${inst.pid}) · ${inst.reachable ? "online" : "stale"}`;
-                        opt.selected = String(inst.port) === String(veinState.livePort);
+                        const aiLabel = inst.ai || "AI";
+                        const profileLabel = inst.profile || "default";
+                        opt.textContent = `${aiLabel} #${inst.ai_id} (${profileLabel}) · pid ${inst.pid} · :${inst.port} · ${inst.reachable ? "online" : "stale"}`;
+                        opt.selected = String(inst.port) === String(telemetryState.livePort);
                         instSel.append(opt);
                     }
                 }
+                const isValidPort = value => {
+                    const trimmed = String(value || "").trim();
+                    if (!trimmed) return false;
+                    const n = Number(trimmed);
+                    return Number.isInteger(n) && n >= 1 && n <= 65535;
+                };
+                let portInput = null;
+                let connectBtn = null;
+                const syncConnectDisabled = () => {
+                    if (connectBtn) {
+                        connectBtn.disabled = !isValidPort(telemetryState.livePort);
+                    }
+                };
                 instSel.addEventListener("change", () => {
-                    veinState.livePort = instSel.value;
-                    portInput.value = instSel.value;
+                    telemetryState.livePort = instSel.value;
+                    if (portInput) portInput.value = instSel.value;
+                    syncConnectDisabled();
                 });
-                const portInput = document.createElement("input");
-                portInput.type = "number";
-                portInput.min = "1";
-                portInput.max = "65535";
-                portInput.placeholder = "Port";
-                portInput.value = veinState.livePort || (veinState.instances[0]?.port ? String(veinState.instances[0].port) : "");
-                portInput.addEventListener("input", () => { veinState.livePort = portInput.value; });
-
-                row.append(instSel, portInput);
-                if (!veinState.liveSessionId) {
-                    row.append(button("Connect", async () => {
+                row.append(instSel);
+                if (telemetryState.showManualPort) {
+                    portInput = document.createElement("input");
+                    portInput.type = "number";
+                    portInput.min = "1";
+                    portInput.max = "65535";
+                    portInput.placeholder = "Port";
+                    portInput.value = telemetryState.livePort || "";
+                    portInput.addEventListener("input", () => {
+                        telemetryState.livePort = portInput.value;
+                        syncConnectDisabled();
+                    });
+                    row.append(portInput);
+                }
+                if (!telemetryState.liveSessionId) {
+                    connectBtn = button("Connect", async () => {
                         try {
-                            const port = Number(portInput.value);
-                            const res = await api("/api/vein/live/connect", {port});
-                            veinState.liveSessionId = res.session_id;
-                            veinState.livePort = String(res.port);
-                            veinState.liveSeq = 0;
-                            veinState.liveConnected = true;
-                            veinState.liveError = "";
-                            veinState.trace = emptyTrace();
+                            const port = Number(telemetryState.livePort);
+                            if (!isValidPort(telemetryState.livePort)) {
+                                telemetryState.liveError = "No reachable live AI selected yet.";
+                                renderSourceBar();
+                                return;
+                            }
+                            const res = await api("/api/telemetry/live/connect", {port});
+                            telemetryState.liveSessionId = res.session_id;
+                            telemetryState.livePort = String(res.port);
+                            telemetryState.liveSeq = 0;
+                            telemetryState.liveConnected = true;
+                            telemetryState.liveError = "";
+                            telemetryState.trace = emptyTrace();
+                            if (telemetryState.discoverTimer) {
+                                clearTimeout(telemetryState.discoverTimer);
+                                telemetryState.discoverTimer = null;
+                            }
                             resetCamera();
                             renderSourceBar();
                             refreshAll();
                             scheduleLivePoll();
                         } catch (err) {
-                            veinState.liveError = errorText(err);
+                            telemetryState.liveError = errorText(err);
                             renderSourceBar();
                         }
-                    }, "button primary"));
+                    }, "button primary");
+                    syncConnectDisabled();
+                    row.append(connectBtn);
                 } else {
                     row.append(
                         button("Disconnect", async () => {
                             try {
-                                await api("/api/vein/live/disconnect", {session_id: veinState.liveSessionId});
+                                await api("/api/telemetry/live/disconnect", {session_id: telemetryState.liveSessionId});
                             } catch (_) {}
-                            veinState.liveSessionId = "";
-                            veinState.liveConnected = false;
+                            telemetryState.liveSessionId = "";
+                            telemetryState.liveConnected = false;
                             stopTimers();
+                            try {
+                                await discoverLiveInstances();
+                            } catch (_) {}
                             renderSourceBar();
+                            scheduleLiveDiscover();
                         }, "button subtle"),
-                        button(veinState.liveFollow ? "Follow: ON" : "Follow: OFF", () => {
-                            veinState.liveFollow = !veinState.liveFollow;
+                        button(telemetryState.liveFollow ? "Follow: ON" : "Follow: OFF", () => {
+                            telemetryState.liveFollow = !telemetryState.liveFollow;
                             renderSourceBar();
                         }, "button subtle"),
                         button("Save buffer", async () => {
                             try {
-                                const saved = await api("/api/vein/live/save", {session_id: veinState.liveSessionId});
+                                const saved = await api("/api/telemetry/live/save", {session_id: telemetryState.liveSessionId});
                                 await loadTraceList();
                                 sourcePanel.append(notice(`Saved ${saved.lines} events to ${saved.filename}`));
                             } catch (err) {
@@ -1541,56 +1642,94 @@
                         }, "button subtle"),
                     );
                 }
-                row.append(button("Discover", async () => {
-                    try {
-                        const res = await api(`/api/vein/live/instances${projectQuery()}`);
-                        veinState.instances = res.instances || [];
+                row.append(
+                    button(telemetryState.showManualPort ? "Hide port" : "Manual port", () => {
+                        telemetryState.showManualPort = !telemetryState.showManualPort;
+                        if (!telemetryState.showManualPort) {
+                            telemetryState.livePort = pickLiveInstancePort(telemetryState.instances, telemetryState.livePort);
+                        }
                         renderSourceBar();
-                    } catch (err) {
-                        veinState.liveError = errorText(err);
-                        renderSourceBar();
+                    }, "button subtle"),
+                    button("Discover", async () => {
+                        try {
+                            await discoverLiveInstances();
+                            renderSourceBar();
+                            if (!telemetryState.liveSessionId) scheduleLiveDiscover();
+                        } catch (err) {
+                            telemetryState.liveError = errorText(err);
+                            renderSourceBar();
+                        }
+                    }, "button subtle"),
+                );
+                if (!telemetryState.liveSessionId && onlineCount === 0) {
+                    if (!telemetryState.showAllAis && activeProjectKey() && telemetryState.allOnlineInstances > 0) {
+                        const otherRow = element("div", "row");
+                        otherRow.append(
+                            notice(`${telemetryState.allOnlineInstances} live AI(s) are running under other projects.`),
+                            button("Show all AIs", async () => {
+                                telemetryState.showAllAis = true;
+                                try {
+                                    await discoverLiveInstances();
+                                } catch (err) {
+                                    telemetryState.liveError = errorText(err);
+                                }
+                                renderSourceBar();
+                                if (!telemetryState.liveSessionId) scheduleLiveDiscover();
+                            }, "button subtle"),
+                        );
+                        liveHelpEl = otherRow;
+                    } else {
+                        const dirHint = telemetryState.liveDir || "%LOCALAPPDATA%\\Telemetry\\live";
+                        liveHelpEl = element(
+                            "p",
+                            "muted",
+                            `Ports are auto-discovered (no port entry needed) from ${dirHint} once a match is running with live telemetry enabled. Studio match: enable "Record AI telemetry" when queueing. BAR game: enable enable_telemetry_inspector and telemetry_inspector_live in the AI's config/ai.json.`,
+                        );
                     }
-                }, "button subtle"));
+                }
             }
 
             sourcePanel.replaceChildren(row);
-            if (veinState.liveError) {
-                sourcePanel.append(notice(veinState.liveError, true));
+            if (liveHelpEl) {
+                sourcePanel.append(liveHelpEl);
+            }
+            if (telemetryState.liveError) {
+                sourcePanel.append(notice(telemetryState.liveError, true));
             }
         }
 
         function renderDiagnostics() {
-            const d = veinState.trace?.diagnostics;
+            const d = telemetryState.trace?.diagnostics;
             if (!d) {
-                diagStrip.replaceChildren(element("p", "muted", "Load a recorded trace or connect to a live Vein AI to inspect telemetry."));
+                diagStrip.replaceChildren(element("p", "muted", "Load a recorded trace or connect to a live AI to inspect telemetry."));
                 return;
             }
             const b = d.builder || {};
             const def = d.defense || {};
             const eco = d.economy || {};
             const sq = d.squads || {};
-            const cards = element("div", "vein-kpi-grid");
+            const cards = element("div", "telemetry-kpi-grid");
             for (const [k, v] of [
                 ["Builder Uptime", `${b.uptime_pct ?? 0}% (${b.completed ?? 0} done / ${b.interrupted ?? 0} intr)`],
                 ["Defense Funnel", `${def.evaluations ?? 0} evals · ${def.worth_rejected ?? 0} worth-rej · ${def.placement_vetoes ?? 0} place-veto · ${def.plans_ordered ?? 0} ordered`],
                 ["Economy", `low_power=${eco.low_power_seconds ?? 0}s · peak=${eco.peak_metal_income ?? 0}M/s · T2=${eco.first_t2_frame ?? "—"}`],
                 ["Squads", `${sq.missions_assigned ?? 0} missions · P:${sq.mode_counts?.pincer ?? 0} K:${sq.mode_counts?.kite ?? 0} M:${sq.mode_counts?.march ?? 0}`],
             ]) {
-                const c = element("div", "vein-kpi-card");
+                const c = element("div", "telemetry-kpi-card");
                 c.append(element("div", "muted", k), element("strong", "", v));
                 cards.append(c);
             }
             const anomalies = d.anomalies || [];
-            const chips = element("div", "vein-anomaly-chips");
+            const chips = element("div", "telemetry-anomaly-chips");
             for (const item of anomalies.slice(0, 18)) {
                 const chip = button(
                     `${formatClock(item.frame)} · ${item.title}`,
                     () => {
-                        veinState.currentFrame = Number(item.frame || 0);
+                        telemetryState.currentFrame = Number(item.frame || 0);
                         if (item.decision_id) selectDecision(item.decision_id, false);
                         refreshAll();
                     },
-                    `vein-chip vein-chip-${item.severity}`,
+                    `telemetry-chip telemetry-chip-${item.severity}`,
                     item.detail,
                 );
                 chips.append(chip);
@@ -1603,18 +1742,18 @@
 
         function renderScrubber() {
             const top = maxFrame();
-            if (veinState.currentFrame > top) veinState.currentFrame = top;
-            const controls = element("div", "row vein-scrubber-row");
-            const playBtn = button(veinState.playing ? "Pause" : "Play", () => {
-                if (veinState.playing) {
+            if (telemetryState.currentFrame > top) telemetryState.currentFrame = top;
+            const controls = element("div", "row telemetry-scrubber-row");
+            const playBtn = button(telemetryState.playing ? "Pause" : "Play", () => {
+                if (telemetryState.playing) {
                     stopTimers();
                     renderScrubber();
                 } else {
-                    veinState.playing = true;
-                    veinState.playTimer = setInterval(() => {
+                    telemetryState.playing = true;
+                    telemetryState.playTimer = setInterval(() => {
                         const limit = maxFrame();
-                        veinState.currentFrame = Math.min(limit, veinState.currentFrame + 30 * veinState.playSpeed);
-                        if (veinState.currentFrame >= limit) stopTimers();
+                        telemetryState.currentFrame = Math.min(limit, telemetryState.currentFrame + 30 * telemetryState.playSpeed);
+                        if (telemetryState.currentFrame >= limit) stopTimers();
                         refreshAll();
                     }, 250);
                     renderScrubber();
@@ -1625,38 +1764,38 @@
                 const opt = document.createElement("option");
                 opt.value = String(sp);
                 opt.textContent = `${sp}×`;
-                opt.selected = veinState.playSpeed === sp;
+                opt.selected = telemetryState.playSpeed === sp;
                 speedSel.append(opt);
             }
-            speedSel.addEventListener("change", () => { veinState.playSpeed = Number(speedSel.value); });
+            speedSel.addEventListener("change", () => { telemetryState.playSpeed = Number(speedSel.value); });
 
             const slider = document.createElement("input");
             slider.type = "range";
-            slider.className = "grow vein-slider";
+            slider.className = "grow telemetry-slider";
             slider.min = "0";
             slider.max = String(top);
             slider.step = "10";
-            slider.value = String(veinState.currentFrame);
+            slider.value = String(telemetryState.currentFrame);
             slider.addEventListener("input", () => {
-                veinState.currentFrame = Number(slider.value);
-                veinState.liveFollow = false;
+                telemetryState.currentFrame = Number(slider.value);
+                telemetryState.liveFollow = false;
                 if (canvasEl) drawMapCanvas(canvasEl, canvasStatusEl);
-                readout.textContent = `${formatClock(veinState.currentFrame)} · frame ${veinState.currentFrame} / ${top}`;
+                readout.textContent = `${formatClock(telemetryState.currentFrame)} · frame ${telemetryState.currentFrame} / ${top}`;
             });
             slider.addEventListener("change", () => refreshAll());
 
-            const readout = element("span", "vein-clock", `${formatClock(veinState.currentFrame)} · frame ${veinState.currentFrame} / ${top}`);
+            const readout = element("span", "telemetry-clock", `${formatClock(telemetryState.currentFrame)} · frame ${telemetryState.currentFrame} / ${top}`);
             controls.append(
                 playBtn,
                 speedSel,
-                button("-1s", () => { veinState.currentFrame = Math.max(0, veinState.currentFrame - 30); refreshAll(); }, "button subtle"),
-                button("+1s", () => { veinState.currentFrame = Math.min(top, veinState.currentFrame + 30); refreshAll(); }, "button subtle"),
+                button("-1s", () => { telemetryState.currentFrame = Math.max(0, telemetryState.currentFrame - 30); refreshAll(); }, "button subtle"),
+                button("+1s", () => { telemetryState.currentFrame = Math.min(top, telemetryState.currentFrame + 30); refreshAll(); }, "button subtle"),
                 button("Prev Dec", () => {
-                    const prev = [...(veinState.trace?.decisions || [])].reverse().find(d => Number(d.frame) < veinState.currentFrame);
+                    const prev = [...(telemetryState.trace?.decisions || [])].reverse().find(d => Number(d.frame) < telemetryState.currentFrame);
                     if (prev) { selectDecision(prev.decision_id, true); refreshAll(); }
                 }, "button subtle"),
                 button("Next Dec", () => {
-                    const next = (veinState.trace?.decisions || []).find(d => Number(d.frame) > veinState.currentFrame);
+                    const next = (telemetryState.trace?.decisions || []).find(d => Number(d.frame) > telemetryState.currentFrame);
                     if (next) { selectDecision(next.decision_id, true); refreshAll(); }
                 }, "button subtle"),
                 slider,
@@ -1666,12 +1805,12 @@
         }
 
         function renderMapPanel() {
-            const toolbar = element("div", "vein-layer-bar");
+            const toolbar = element("div", "telemetry-layer-bar");
             terrainSelEl = document.createElement("select");
             terrainOptionsSig = "";
             syncTerrainSelector();
             terrainSelEl.addEventListener("change", () => {
-                veinState.terrainLayer = terrainSelEl.value;
+                telemetryState.terrainLayer = terrainSelEl.value;
                 drawMapCanvas(canvasEl, canvasStatusEl);
             });
             toolbar.append(terrainSelEl);
@@ -1686,12 +1825,12 @@
                 ["threats", "Threats"],
                 ["squads", "Squads"],
             ]) {
-                const lbl = element("label", "vein-layer-pill");
+                const lbl = element("label", "telemetry-layer-pill");
                 const cb = document.createElement("input");
                 cb.type = "checkbox";
-                cb.checked = veinState.layers[key];
+                cb.checked = telemetryState.layers[key];
                 cb.addEventListener("change", () => {
-                    veinState.layers[key] = cb.checked;
+                    telemetryState.layers[key] = cb.checked;
                     drawMapCanvas(canvasEl, canvasStatusEl);
                 });
                 lbl.append(cb, label);
@@ -1700,8 +1839,8 @@
             toolbar.append(button("Reset view", () => { resetCamera(); drawMapCanvas(canvasEl, canvasStatusEl); }, "button subtle"));
 
             canvasEl = document.createElement("canvas");
-            canvasEl.className = "vein-canvas";
-            canvasStatusEl = element("div", "muted vein-canvas-status", "");
+            canvasEl.className = "telemetry-canvas";
+            canvasStatusEl = element("div", "muted telemetry-canvas-status", "");
 
             let dragging = false;
             let moved = false;
@@ -1719,28 +1858,28 @@
                     const dx = e.clientX - lastX;
                     const dy = e.clientY - lastY;
                     if (Math.abs(dx) > 2 || Math.abs(dy) > 2) moved = true;
-                    veinState.camera.panX += dx;
-                    veinState.camera.panY += dy;
+                    telemetryState.camera.panX += dx;
+                    telemetryState.camera.panY += dy;
                     lastX = e.clientX;
                     lastY = e.clientY;
                     drawMapCanvas(canvasEl, canvasStatusEl);
                     return;
                 }
                 const hit = hitTestCanvas(canvasEl, e.clientX, e.clientY);
-                veinState.hoverInfo = hit.unit
+                telemetryState.hoverInfo = hit.unit
                     ? `Unit ${hit.unit.key} (${hit.unit.def} · ${hit.unit.role}) at (${Math.round(hit.wx)}, ${Math.round(hit.wz)})`
                     : `World (${Math.round(hit.wx)}, ${Math.round(hit.wz)})`;
-                canvasStatusEl.textContent = veinState.hoverInfo;
+                canvasStatusEl.textContent = telemetryState.hoverInfo;
             });
             canvasEl.addEventListener("pointerup", e => {
                 dragging = false;
                 if (!moved) {
                     const hit = hitTestCanvas(canvasEl, e.clientX, e.clientY);
                     if (hit.unit) {
-                        veinState.selectedUnitId = hit.unit.id;
-                        const matching = [...(veinState.trace?.decisions || [])]
+                        telemetryState.selectedUnitId = hit.unit.id;
+                        const matching = [...(telemetryState.trace?.decisions || [])]
                             .reverse()
-                            .find(d => d.actor_id === hit.unit.id && Number(d.frame) <= veinState.currentFrame);
+                            .find(d => d.actor_id === hit.unit.id && Number(d.frame) <= telemetryState.currentFrame);
                         if (matching) selectDecision(matching.decision_id, false);
                         refreshAll();
                     }
@@ -1749,7 +1888,7 @@
             canvasEl.addEventListener("wheel", e => {
                 e.preventDefault();
                 const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-                veinState.camera.zoom = Math.max(0.5, Math.min(8, veinState.camera.zoom * factor));
+                telemetryState.camera.zoom = Math.max(0.5, Math.min(8, telemetryState.camera.zoom * factor));
                 drawMapCanvas(canvasEl, canvasStatusEl);
             }, {passive: false});
 
@@ -1762,8 +1901,12 @@
 
         try {
             await loadTraceList();
-            if (veinState.traces.length && !veinState.trace) {
+            if (telemetryState.traces.length && !telemetryState.trace) {
                 await loadSelectedTrace();
+            }
+            if (telemetryState.mode === "live" && !telemetryState.liveSessionId) {
+                await discoverLiveInstances();
+                scheduleLiveDiscover();
             }
             renderSourceBar();
             refreshAll();

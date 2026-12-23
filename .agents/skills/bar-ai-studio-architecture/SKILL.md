@@ -20,7 +20,7 @@ Use this skill when modifying backend modules in `app/`, frontend modules in
      `/session.js` -> `config.js` -> `tooltips.js` -> `scripts.js` ->
      `editors.js` -> `openings.js` -> `grids.js` -> `experiments.js` ->
      `guides.js` -> `logs.js` -> `defense-templates.js` -> `replays.js` ->
-     `vein.js` -> `match-history.js` -> `studio.js`.
+     `telemetry.js` -> `match-history.js` -> `studio.js`.
    - Keep pure parsing/formatting/domain logic in the modular `window.Studio*`
      files (`StudioConfig`, `StudioScripts`, `StudioEditors`, `StudioLogs`,
      `StudioTips`, `StudioGuides`) so Node.js unit tests can load them with

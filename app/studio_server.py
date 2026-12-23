@@ -33,7 +33,7 @@ from .settings import (Settings, SettingsError, load_settings, load_studio_prefe
 from .studio_matches import MatchService
 from .studio_replays import ReplayHistory
 from .studio_runtime import RuntimeBuilds, describe
-from .vein_traces import LiveTraceManager, TraceCatalog, load_trace, normalize_ai_slug
+from .telemetry_traces import LiveTraceManager, TraceCatalog, load_trace, normalize_ai_slug
 
 APP_ROOT = Path(__file__).resolve().parent.parent
 PROJECTS_ROOT = APP_ROOT / "projects"
@@ -64,8 +64,8 @@ class StudioServer(ThreadingHTTPServer):
         projects_root: Path = PROJECTS_ROOT,
         settings_path: Path = SETTINGS_PATH,
         studio_root: Path = STUDIO_ROOT,
-        vein_trace_roots: dict[str, Path] | None = None,
-        vein_live_dir: Path | None = None,
+        telemetry_trace_roots: dict[str, Path] | None = None,
+        telemetry_live_dir: Path | None = None,
     ) -> None:
         if address[0] != "127.0.0.1":
             raise ValueError("The studio server must bind to 127.0.0.1.")
@@ -74,8 +74,8 @@ class StudioServer(ThreadingHTTPServer):
         self.studio_root = studio_root
         self.match_service = MatchService(APP_ROOT, projects_root=projects_root)
         self.replay_history = ReplayHistory()
-        self.vein_traces = TraceCatalog(APP_ROOT, roots=vein_trace_roots)
-        self.vein_live = LiveTraceManager(live_dir=vein_live_dir)
+        self.telemetry_traces = TraceCatalog(APP_ROOT, roots=telemetry_trace_roots)
+        self.telemetry_live = LiveTraceManager(live_dir=telemetry_live_dir)
         self.write_lock = threading.RLock()
         self.runtime_builds = RuntimeBuilds(
             settings_path.parent / "native-builds", projects_root.resolve(), self.write_lock,
@@ -290,28 +290,47 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     return self._json(200, {"experiments": self.server.match_service.experiment_history()})
                 except Exception as error:
                     return self._handle_error(error)
-            if parsed.path == "/api/vein/traces":
+            if parsed.path == "/api/telemetry/traces":
                 try:
-                    slugs = self._vein_project_slugs(parsed.query)
-                    return self._json(200, {"traces": self.server.vein_traces.list_traces(prefixes=slugs)})
+                    slugs = self._telemetry_project_slugs(parsed.query)
+                    return self._json(200, {"traces": self.server.telemetry_traces.list_traces(prefixes=slugs)})
                 except Exception as error:
                     return self._handle_error(error)
-            if parsed.path == "/api/vein/trace/load":
+            if parsed.path == "/api/telemetry/trace/load":
                 try:
                     fields = self._query_fields(parsed.query, "id")
-                    path = self.server.vein_traces.resolve(fields["id"])
+                    path = self.server.telemetry_traces.resolve(fields["id"])
                     return self._json(200, {"id": fields["id"], "trace": load_trace(path)})
                 except FileNotFoundError as error:
                     return self._error(404, str(error))
                 except Exception as error:
                     return self._handle_error(error)
-            if parsed.path == "/api/vein/live/instances":
+            if parsed.path == "/api/telemetry/live/instances":
                 try:
-                    slugs = self._vein_project_slugs(parsed.query)
-                    return self._json(200, {"instances": self.server.vein_live.list_instances(ai_names=slugs)})
+                    slugs = self._telemetry_project_slugs(parsed.query)
+                    all_instances = self.server.telemetry_live.list_instances()
+                    if slugs is not None:
+                        instances = [
+                            item for item in all_instances
+                            if (
+                                normalize_ai_slug(str(item.get("ai") or "").strip())
+                                if str(item.get("ai") or "").strip()
+                                else normalize_ai_slug(str(item.get("profile") or "").split("/", 1)[0])
+                                if "/" in str(item.get("profile") or "")
+                                else "telemetry"
+                            ) in slugs
+                        ]
+                    else:
+                        instances = all_instances
+                    all_online_count = sum(1 for item in all_instances if item.get("reachable"))
+                    return self._json(200, {
+                        "instances": instances,
+                        "live_dir": str(self.server.telemetry_live.live_dir()),
+                        "all_online_count": all_online_count,
+                    })
                 except Exception as error:
                     return self._handle_error(error)
-            if parsed.path == "/api/vein/live/poll":
+            if parsed.path == "/api/telemetry/live/poll":
                 try:
                     query = (
                         urllib.parse.parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
@@ -326,7 +345,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         if not raw_since.isdecimal():
                             raise ValueError("since must be a non-negative integer.")
                         since = int(raw_since)
-                    return self._json(200, self.server.vein_live.poll(session_id, since))
+                    return self._json(200, self.server.telemetry_live.poll(session_id, since))
                 except Exception as error:
                     return self._handle_error(error)
             if parsed.path in {"/api/replays", "/api/replays/details"}:
@@ -594,7 +613,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             "/api/experiment/start", "/api/experiment/pause", "/api/experiment/promote",
             "/api/experiment/delete",
             "/api/analysis/summarize", "/api/analysis/compare", "/api/analysis/search-logs",
-            "/api/vein/live/connect", "/api/vein/live/disconnect", "/api/vein/live/save",
+            "/api/telemetry/live/connect", "/api/telemetry/live/disconnect", "/api/telemetry/live/save",
         }:
             return self._error(404, "Unknown API endpoint.")
         try:
@@ -632,26 +651,26 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         job = self.server.runtime_builds.cancel(self._string(payload["id"], "id"))
                         return self._json(200, {"build": job})
                     return self._json(200, self._runtime_action(payload))
-            if parsed.path == "/api/vein/live/connect":
+            if parsed.path == "/api/telemetry/live/connect":
                 self._require_fields(payload, ("port",))
                 if set(payload) != {"port"}:
                     raise ValueError("Supply only the loopback port.")
-                return self._json(200, self.server.vein_live.connect(payload["port"]))
-            if parsed.path == "/api/vein/live/disconnect":
+                return self._json(200, self.server.telemetry_live.connect(payload["port"]))
+            if parsed.path == "/api/telemetry/live/disconnect":
                 self._require_fields(payload, ("session_id",))
                 if set(payload) != {"session_id"}:
                     raise ValueError("Supply only session_id.")
-                self.server.vein_live.disconnect(self._string(payload["session_id"], "session_id"))
+                self.server.telemetry_live.disconnect(self._string(payload["session_id"], "session_id"))
                 return self._json(200, {"ok": True})
-            if parsed.path == "/api/vein/live/save":
+            if parsed.path == "/api/telemetry/live/save":
                 self._require_fields(payload, ("session_id",))
                 if set(payload) != {"session_id"}:
                     raise ValueError("Supply only session_id.")
                 target_dir = (
-                    self.server.vein_traces.roots.get("vein-traces")
-                    or next(iter(self.server.vein_traces.roots.values()))
+                    self.server.telemetry_traces.roots.get("telemetry-traces")
+                    or next(iter(self.server.telemetry_traces.roots.values()))
                 )
-                return self._json(200, self.server.vein_live.save_session(self._string(payload["session_id"], "session_id"), target_dir))
+                return self._json(200, self.server.telemetry_live.save_session(self._string(payload["session_id"], "session_id"), target_dir))
             if parsed.path in {"/api/client/heartbeat", "/api/client/close"}:
                 self._require_fields(payload, ("client_id",))
                 client_id = self._string(payload["client_id"], "client_id")
@@ -1587,7 +1606,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("Projects directory cannot be a link.")
         return projects.project_path(self.server.projects_root.resolve(), key)
 
-    def _vein_project_slugs(self, query: str) -> set[str] | None:
+    def _telemetry_project_slugs(self, query: str) -> set[str] | None:
         if not query:
             return None
         parsed = urllib.parse.parse_qs(query, keep_blank_values=True, strict_parsing=True)

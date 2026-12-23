@@ -1,4 +1,4 @@
-"""Structured trace loader, match/series diagnostics, and live TCP bridge for Vein."""
+"""Structured trace loader, match/series diagnostics, and live TCP bridge for AI telemetry."""
 
 from __future__ import annotations
 
@@ -29,23 +29,23 @@ class LiveSessionError(ValueError):
 
 
 def default_live_dir() -> Path:
-    override = os.environ.get("VEIN_TRACE_LIVE_DIR", "").strip()
+    override = os.environ.get("TELEMETRY_TRACE_LIVE_DIR", "").strip()
     if override:
         return Path(override)
     local = os.environ.get("LOCALAPPDATA", "").strip()
     if local:
-        return Path(local) / "Vein" / "live"
-    return Path(tempfile.gettempdir()) / "vein-live"
+        return Path(local) / "Telemetry" / "live"
+    return Path(tempfile.gettempdir()) / "telemetry-live"
 
 
 def default_local_traces_dir() -> Path:
-    override = os.environ.get("VEIN_TRACE_LOCAL_DIR", "").strip()
+    override = os.environ.get("TELEMETRY_TRACE_LOCAL_DIR", "").strip()
     if override:
         return Path(override)
     local = os.environ.get("LOCALAPPDATA", "").strip()
     if local:
-        return Path(local) / "Vein" / "traces"
-    return Path(tempfile.gettempdir()) / "vein-traces"
+        return Path(local) / "Telemetry" / "traces"
+    return Path(tempfile.gettempdir()) / "telemetry-traces"
 
 
 _GENERIC_TRACE_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]*-ai.*\.jsonl$", re.IGNORECASE)
@@ -76,7 +76,7 @@ def _is_trace_file(path: Path, prefixes: set[str] | None = None) -> bool:
 
 
 def parse_ndjson_lines(lines: list[str] | Any) -> dict[str, Any]:
-    """Parse Vein NDJSON lines into structured buckets, tolerating a truncated tail."""
+    """Parse AI telemetry NDJSON lines into structured buckets, tolerating a truncated tail."""
     init: dict[str, Any] = {}
     map_survey: dict[str, Any] = {}
     snapshots: list[dict[str, Any]] = []
@@ -127,7 +127,7 @@ def parse_ndjson_lines(lines: list[str] | Any) -> dict[str, Any]:
 
 
 def load_trace(path: Path) -> dict[str, Any]:
-    """Load and analyze a Vein NDJSON trace file from disk."""
+    """Load and analyze an AI telemetry NDJSON trace file from disk."""
     with path.open("r", encoding="utf-8", errors="replace") as handle:
         return parse_ndjson_lines(handle)
 
@@ -515,15 +515,14 @@ def _quick_metadata(path: Path) -> dict[str, Any]:
 
 
 class TraceCatalog:
-    """Discover and safely resolve recorded Vein-compatible NDJSON traces under allowed roots."""
+    """Discover and safely resolve recorded AI telemetry NDJSON traces under allowed roots."""
 
     def __init__(self, app_root: Path, roots: dict[str, Path] | None = None) -> None:
         self.app_root = app_root.resolve()
         default_roots = {
-            "vein-target": self.app_root / "ai" / "Vein" / "target",
             "studio-matches": self.app_root / "data" / "studio-matches" / "matches",
             "matches": self.app_root / "data" / "matches",
-            "vein-traces": self.app_root / "data" / "vein-traces",
+            "telemetry-traces": self.app_root / "data" / "telemetry-traces",
             "local-traces": default_local_traces_dir(),
         }
         self.roots: dict[str, Path] = {
@@ -595,7 +594,7 @@ class _LiveSession:
         self.stop_event = threading.Event()
         self.thread = threading.Thread(
             target=self._reader_loop,
-            name=f"vein-live-client-{port}",
+            name=f"telemetry-live-client-{port}",
             daemon=True,
         )
 
@@ -681,7 +680,7 @@ class _LiveSession:
 
 
 class LiveTraceManager:
-    """Manage loopback-only TCP connections to running Vein AI instances."""
+    """Manage loopback-only TCP connections to running AI telemetry instances."""
 
     def __init__(self, live_dir: Path | None = None) -> None:
         self._live_dir = live_dir
@@ -697,6 +696,7 @@ class LiveTraceManager:
         if not directory.is_dir():
             return []
         instances: list[dict[str, Any]] = []
+        probe_cache: dict[int, bool] = {}
         for path in sorted(directory.glob("ai-*.json")):
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
@@ -712,10 +712,12 @@ class LiveTraceManager:
             elif "/" in profile:
                 descriptor_ai = normalize_ai_slug(profile.split("/", 1)[0])
             else:
-                descriptor_ai = "vein"
+                descriptor_ai = "telemetry"
             if allowed_ais is not None and descriptor_ai not in allowed_ais:
                 continue
-            reachable = _probe_loopback(port)
+            if port not in probe_cache:
+                probe_cache[port] = _probe_loopback(port)
+            reachable = probe_cache[port]
             instances.append({
                 "file": path.name,
                 "pid": data.get("pid"),
@@ -760,7 +762,7 @@ class LiveTraceManager:
             raise LiveSessionError("No trace events buffered yet to save.")
         target_dir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        ai_prefix = "vein"
+        ai_prefix = "telemetry"
         for raw in lines:
             try:
                 obj = json.loads(raw)
@@ -776,7 +778,7 @@ class LiveTraceManager:
         if not dest.is_relative_to(target_dir.resolve()):
             raise TracePathError("Invalid save destination.")
         dest.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        return {"filename": filename, "id": f"vein-traces/{filename}", "lines": len(lines)}
+        return {"filename": filename, "id": f"telemetry-traces/{filename}", "lines": len(lines)}
 
     def disconnect(self, session_id: str) -> None:
         with self._lock:
@@ -794,7 +796,7 @@ def _probe_loopback(port: int) -> bool:
 
 
 def analyze_series(directory: Path) -> dict[str, Any]:
-    """Aggregate Vein-compatible trace diagnostics across all trace files in a duel/series directory."""
+    """Aggregate AI telemetry trace diagnostics across all trace files in a duel/series directory."""
     traces = sorted(
         p for p in directory.rglob("*.jsonl")
         if _is_trace_file(p) and p.is_file() and not any(part in SKIP_DIR_PARTS for part in p.parts)
@@ -903,7 +905,7 @@ def _format_series_report(report: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("target", type=Path, help="Path to a vein-ai*.jsonl trace or series directory.")
+    parser.add_argument("target", type=Path, help="Path to a *-ai*.jsonl telemetry trace or series directory.")
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args(argv)
     target = args.target.resolve()

@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 
 global.window = {};
-const V = require("../web/studio/vein.js");
+const V = require("../web/studio/telemetry.js");
 
 test("evaluatePerceptronJs matches linear and multi-layer ReLU math", () => {
     const linear = {layers: [{weights: [[3, -2]], bias: [0.5], activation: "linear"}]};
@@ -132,4 +132,21 @@ test("hasControlGridData returns true only when valid control_grid exists", () =
             {frame: 60, control_grid: {rows: ["F.", ".H"], cell_size: 128}},
         ],
     }), true);
+});
+
+test("pickLiveInstancePort picks first reachable port and preserves valid current selection", () => {
+    assert.equal(V.pickLiveInstancePort(null, ""), "");
+    assert.equal(V.pickLiveInstancePort([], ""), "");
+    assert.equal(V.pickLiveInstancePort([{port: 50001, reachable: false}], ""), "");
+    assert.equal(V.pickLiveInstancePort([{port: 0, reachable: true}, {port: 70000, reachable: true}], ""), "");
+
+    const list = [
+        {port: 50001, reachable: false},
+        {port: 50002, reachable: true},
+        {port: 50003, reachable: true},
+    ];
+    assert.equal(V.pickLiveInstancePort(list, ""), "50002");
+    assert.equal(V.pickLiveInstancePort(list, "50001"), "50002");
+    assert.equal(V.pickLiveInstancePort(list, "59999"), "50002");
+    assert.equal(V.pickLiveInstancePort(list, "50003"), "50003");
 });

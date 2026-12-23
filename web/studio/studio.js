@@ -60,7 +60,7 @@ const pages = {
     match: ["Test match", "Run a smoke test and a headless match with installed AIs.", "▶"],
     experiments: ["Tournaments & sweeps", "Compare installed AIs or test a range of values in an isolated copy of a profile.", "▥"],
     replays: ["Played games", "Review damage and resource use from local BAR replays.", "↻"],
-    vein: ["Vein inspector", "Inspect Vein maps, squads, economy, and traceable perceptron decisions.", "◎"]
+    telemetry: ["Telemetry Inspector", "Inspect AI maps, squads, economy, and traceable decisions.", "◎"]
 };
 const groups = {
     production: ["factory.json", "factory_leg.json"],
@@ -4406,7 +4406,7 @@ function matchView(target) {
             replayLabel.append(replay);
             const telemetry = element("input"), telemetryLabel = element("label", "field", "Telemetry");
             telemetry.type = "checkbox"; telemetry.checked = m.recordTelemetry === true;
-            describeControl(telemetry, "Enable AI telemetry recording and live stream (Vein Inspector) for this match. Starts disabled to avoid extra disk and runtime overhead.");
+            describeControl(telemetry, "Enable AI telemetry recording and live stream (Telemetry Inspector) for this match. Starts disabled to avoid extra disk and runtime overhead.");
             telemetry.addEventListener("change", () => { m.recordTelemetry = telemetry.checked; });
             telemetryLabel.append(telemetry);
             const startLabel = (m.seriesGames || 1) > 1 ? `Queue ${m.seriesGames}-game series` : "Queue match";
@@ -4662,8 +4662,8 @@ async function pollMatch(restart = false) {
 }
 const EDITOR_PAGES = new Set(["overview", "opening", "production", "economy", "defense", "combat", "units", "placement", "advanced"]);
 function navigate(page) {
-    if (state.page === "vein" && page !== "vein" && typeof window.stopVeinLivePolling === "function") {
-        window.stopVeinLivePolling();
+    if (state.page === "telemetry" && page !== "telemetry" && typeof window.stopTelemetryLivePolling === "function") {
+        window.stopTelemetryLivePolling();
     }
     if (EDITOR_PAGES.has(page)) state.lastEditorPage = page;
     state.page = page;
@@ -4706,11 +4706,11 @@ function render() {
         playedGamesView(target);
         return;
     }
-    if (state.page === "vein") {
-        if (typeof window.veinInspectorView === "function") {
-            window.veinInspectorView(target);
+    if (state.page === "telemetry") {
+        if (typeof window.telemetryInspectorView === "function") {
+            window.telemetryInspectorView(target);
         } else {
-            target.append(notice("Vein inspector module is unavailable.", true));
+            target.append(notice("Telemetry Inspector module is unavailable.", true));
         }
         return;
     }

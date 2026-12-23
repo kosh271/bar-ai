@@ -64,7 +64,7 @@
 - `logs.js` (`window.StudioLogs`) — Bounded-page match log parser, severity filter, search, and jump map.
 - `defense-templates.js` — Visual defense template editor.
 - `replays.js` — Played-game replay browser and team stat comparison view.
-- `vein.js` — Vein decision-trace inspector.
+- `telemetry.js` — Telemetry decision-trace inspector.
 - `match-history.js` (`window.StudioMatchHistory`) — Matchup grouping, outcome label formatting, and series summary helpers for Test match history.
 - `studio.js` — Main SPA router, workspace state, dialogs, save/install/history/C++/match workflows.
 - `data/units.json` — Bundled English unit-name fallback reference.

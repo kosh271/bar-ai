@@ -354,20 +354,20 @@ window.StudioGuides = {
             ["Promotion", "Creating an editable profile from the recorded variant Studio offers."]
         ]
     },
-    vein: {
-        intro: "Inspect Vein’s internal map beliefs, squad missions, economy targets, and exact decision traces—either from a recorded NDJSON trace or live over a local loopback tap.",
+    telemetry: {
+        intro: "Inspect AI internal map beliefs, squad missions, economy targets, and exact decision traces—either from a recorded NDJSON trace or live over a local loopback tap.",
         brief: [
-            "Select Recorded trace to scrub through any duel or match recorded with --trace or trace=record, or switch to Live AI tap to attach to a running Vein instance on 127.0.0.1.",
+            "Select Recorded trace to scrub through any duel or match recorded with AI telemetry enabled, or switch to Live AI tap to attach to a running AI instance on 127.0.0.1.",
             "Click any anomaly chip, map unit, or order to inspect the priority cascade (\"Why NOT?\"), perceptron inputs/contributions, and geometric vetoes.",
             "Use Interactive What-If Weight Sliders to see which defense, air, or factory rankings flip before re-running a match."
         ],
         detail: [
-            ["Recorded vs. Live", "Recorded mode reads vein-ai*.jsonl files from ai/Vein/target/, data/matches/, and data/vein-traces/. Live mode connects over localhost TCP to any Vein DLL launched with trace=live or VEIN_TRACE_LIVE=auto and replays its recent ring buffer immediately."],
+            ["Recorded vs. Live", "Recorded mode reads AI telemetry *.jsonl files from data/studio-matches/, data/telemetry-traces/, and %LOCALAPPDATA%\\Telemetry\\traces\\. Live mode auto-discovers running AIs from %LOCALAPPDATA%\\Telemetry\\live\\ (enable \"Record AI telemetry\" when queueing a Studio match, or set enable_telemetry_inspector and telemetry_inspector_live in config/ai.json / TELEMETRY_TRACE_LIVE=auto) and connects over localhost TCP to replay their recent ring buffer immediately."],
             ["Priority cascades & vetoes", "Every constructor tick checks branches in priority order. Clicking a decision shows which higher-priority branches rejected or skipped, plus exact placement, budget, or cooldown vetoes."],
-            ["What-If & Rust test export", "Weight sliders re-evaluate recorded candidate inputs in the browser using the same layer math as Vein's Rust Perceptron. Export Rust test generates a ready-to-paste #[test] case for cargo test."]
+            ["What-If & Rust test export", "Weight sliders re-evaluate recorded candidate inputs in the browser using the same layer math as the Rust Perceptron. Export Rust test generates a ready-to-paste #[test] case for cargo test."]
         ],
         glossary: [
-            ["Worth threshold", "Minimum defense worth perceptron score required before Vein considers spending on a site."],
+            ["Worth threshold", "Minimum defense worth perceptron score required before the AI considers spending on a site."],
             ["Decision ID", "Monotonic identifier linking an issued order or work item to the exact decision trace that produced it."],
             ["Ring buffer", "In-memory rolling history replayed automatically when a live inspector attaches."]
         ]

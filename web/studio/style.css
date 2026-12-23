@@ -1150,44 +1150,44 @@ dialog:has(.played-game-details) { max-width: 1120px; }
     }
 }
 
-.vein-shell { display: grid; gap: 14px; }
-.vein-source-bar select { min-width: 0; max-width: 100%; }
-.vein-kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-bottom: 10px; }
-.vein-kpi-card { background: #121a24; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; display: grid; gap: 4px; }
-.vein-anomaly-chips { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 8px; }
-.vein-chip { font-size: 11px; padding: 4px 9px; border-radius: 999px; border: 1px solid #40505e; background: #192430; color: var(--text); }
-.vein-chip-warn { border-color: #9e6b3b; background: #2d2219; color: #f6cf9e; }
-.vein-chip-error { border-color: #9e4747; background: #2f1b1d; color: #f8b4b4; }
-.vein-chip-info { border-color: #3f7a6c; background: #172a26; color: #a7e4d3; }
-.vein-scrubber-row { align-items: center; }
-.vein-slider { min-width: 180px; }
-.vein-clock { font-family: Consolas, monospace; font-size: 12px; color: var(--mint); white-space: nowrap; }
-.vein-layer-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 10px; }
-.vein-layer-pill { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: #c3d0db; background: #111a23; border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
-.vein-canvas { width: 100%; height: 470px; display: block; border-radius: 8px; border: 1px solid #324354; cursor: grab; touch-action: none; }
-.vein-canvas:active { cursor: grabbing; }
-.vein-canvas-status { margin-top: 7px; font-family: Consolas, monospace; font-size: 11px; }
-.vein-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
-.vein-filters { margin-bottom: 12px; align-items: center; }
-.vein-split { display: grid; grid-template-columns: minmax(260px, 340px) minmax(0, 1fr); gap: 14px; align-items: start; }
-.vein-feed { max-height: 620px; overflow: auto; display: grid; gap: 6px; padding: 12px; }
-.vein-feed-item { width: 100%; text-align: left; display: grid; gap: 3px; padding: 8px 10px; background: #121a24; border: 1px solid #2b3946; border-radius: 7px; }
-.vein-feed-item.active { border-color: var(--orange); background: #212a36; }
-.vein-feed-top { font-size: 12px; font-weight: 600; color: var(--text); }
-.vein-detail-panel { min-width: 0; }
-.vein-cascade-list { display: grid; gap: 6px; margin-bottom: 14px; }
-.vein-step { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-radius: 6px; background: #121a24; border: 1px solid #2b3845; }
-.vein-badge { font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 4px; letter-spacing: .5px; }
-.vein-badge-accepted { background: #1e4236; color: #9ee8cf; }
-.vein-badge-rejected { background: #462326; color: #f6b3b3; }
-.vein-badge-skipped { background: #26313d; color: #9eb0bf; }
-.vein-perceptron-card { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
-.vein-flip-row { background: #2d251b; }
-.vein-whatif-body { padding: 10px 13px 12px; display: grid; gap: 8px; }
-.vein-slider-row { display: grid; grid-template-columns: 140px minmax(0, 1fr) 55px; gap: 10px; align-items: center; font-size: 12px; }
-.vein-log-list { max-height: 460px; overflow: auto; display: grid; gap: 5px; margin-top: 10px; }
-.vein-log-row { display: flex; align-items: center; gap: 10px; font-family: Consolas, monospace; font-size: 12px; padding: 4px 6px; border-bottom: 1px solid #222e3a; }
-@media (max-width: 900px) { .vein-split { grid-template-columns: 1fr; } }
+.telemetry-shell { display: grid; gap: 14px; }
+.telemetry-source-bar select { min-width: 0; max-width: 100%; }
+.telemetry-kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-bottom: 10px; }
+.telemetry-kpi-card { background: #121a24; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; display: grid; gap: 4px; }
+.telemetry-anomaly-chips { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 8px; }
+.telemetry-chip { font-size: 11px; padding: 4px 9px; border-radius: 999px; border: 1px solid #40505e; background: #192430; color: var(--text); }
+.telemetry-chip-warn { border-color: #9e6b3b; background: #2d2219; color: #f6cf9e; }
+.telemetry-chip-error { border-color: #9e4747; background: #2f1b1d; color: #f8b4b4; }
+.telemetry-chip-info { border-color: #3f7a6c; background: #172a26; color: #a7e4d3; }
+.telemetry-scrubber-row { align-items: center; }
+.telemetry-slider { min-width: 180px; }
+.telemetry-clock { font-family: Consolas, monospace; font-size: 12px; color: var(--mint); white-space: nowrap; }
+.telemetry-layer-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 10px; }
+.telemetry-layer-pill { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: #c3d0db; background: #111a23; border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+.telemetry-canvas { width: 100%; height: 470px; display: block; border-radius: 8px; border: 1px solid #324354; cursor: grab; touch-action: none; }
+.telemetry-canvas:active { cursor: grabbing; }
+.telemetry-canvas-status { margin-top: 7px; font-family: Consolas, monospace; font-size: 11px; }
+.telemetry-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.telemetry-filters { margin-bottom: 12px; align-items: center; }
+.telemetry-split { display: grid; grid-template-columns: minmax(260px, 340px) minmax(0, 1fr); gap: 14px; align-items: start; }
+.telemetry-feed { max-height: 620px; overflow: auto; display: grid; gap: 6px; padding: 12px; }
+.telemetry-feed-item { width: 100%; text-align: left; display: grid; gap: 3px; padding: 8px 10px; background: #121a24; border: 1px solid #2b3946; border-radius: 7px; }
+.telemetry-feed-item.active { border-color: var(--orange); background: #212a36; }
+.telemetry-feed-top { font-size: 12px; font-weight: 600; color: var(--text); }
+.telemetry-detail-panel { min-width: 0; }
+.telemetry-cascade-list { display: grid; gap: 6px; margin-bottom: 14px; }
+.telemetry-step { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-radius: 6px; background: #121a24; border: 1px solid #2b3845; }
+.telemetry-badge { font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 4px; letter-spacing: .5px; }
+.telemetry-badge-accepted { background: #1e4236; color: #9ee8cf; }
+.telemetry-badge-rejected { background: #462326; color: #f6b3b3; }
+.telemetry-badge-skipped { background: #26313d; color: #9eb0bf; }
+.telemetry-perceptron-card { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.telemetry-flip-row { background: #2d251b; }
+.telemetry-whatif-body { padding: 10px 13px 12px; display: grid; gap: 8px; }
+.telemetry-slider-row { display: grid; grid-template-columns: 140px minmax(0, 1fr) 55px; gap: 10px; align-items: center; font-size: 12px; }
+.telemetry-log-list { max-height: 460px; overflow: auto; display: grid; gap: 5px; margin-top: 10px; }
+.telemetry-log-row { display: flex; align-items: center; gap: 10px; font-family: Consolas, monospace; font-size: 12px; padding: 4px 6px; border-bottom: 1px solid #222e3a; }
+@media (max-width: 900px) { .telemetry-split { grid-template-columns: 1fr; } }
 
 .match-history-table { min-width: 820px; }
 .history-matchup-cell { min-width: 170px; }

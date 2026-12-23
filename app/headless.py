@@ -859,17 +859,17 @@ def _match_environment(
 ) -> dict[str, str]:
     env = {
         **os.environ, "SPRING_DATADIR": str(data), "SPRING_WRITEDIR": str(run),
-        "VEIN_FACTORY_CACHE": str((local_data / "vein-factory-cache").resolve()),
+        "TELEMETRY_FACTORY_CACHE": str((local_data / "telemetry-factory-cache").resolve()),
     }
-    env_record = os.environ.get("VEIN_RECORD_MATCH_TRACES", "").strip().lower() in {"1", "true", "yes"}
+    env_record = os.environ.get("TELEMETRY_RECORD_MATCH_TRACES", "").strip().lower() in {"1", "true", "yes"}
     if record_telemetry or env_record:
         env["STUDIO_AI_TELEMETRY"] = "1"
-        env["VEIN_TRACE_DIR"] = str(run)
-        env.setdefault("VEIN_TRACE_LIVE", "0")
+        env["TELEMETRY_TRACE_DIR"] = str(run)
+        env.setdefault("TELEMETRY_TRACE_LIVE", "auto")
     else:
         env["STUDIO_AI_TELEMETRY"] = "0"
-        env.pop("VEIN_TRACE_DIR", None)
-        env["VEIN_TRACE_LIVE"] = "off"
+        env.pop("TELEMETRY_TRACE_DIR", None)
+        env["TELEMETRY_TRACE_LIVE"] = "off"
     return env
 
 

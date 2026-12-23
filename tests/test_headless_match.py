@@ -26,14 +26,14 @@ class HeadlessMatchTests(unittest.TestCase):
                          self.stop, self.events.append, **kwargs)
 
     def test_smoke_accepts_the_selected_native_profile(self):
-        players = [Player("Vein", "0.1", "survey", "Armada", 0, "Vein"), self.players[1]]
+        players = [Player("NativeAI", "0.1", "survey", "Armada", 0, "NativeAI"), self.players[1]]
         log = (
-            "[f=-000001] Skirmish AI <Vein-0.1>: Vein | Native profile loaded: survey [ai=0]\n"
+            "[f=-000001] Skirmish AI <NativeAI-0.1>: NativeAI | Native profile loaded: survey [ai=0]\n"
             "[f=-000001] Skirmish AI <AI-1>: Load script: LuaRules/Configs/AI/1/script/hard/init.as\n"
         )
         self.assertEqual(headless._smoke_load_errors(log, players), [])
         self.assertEqual(headless._smoke_load_errors(log.replace("loaded: survey", "loaded: other"), players), [
-            "vein-0.1, profile survey: no profile load was found.",
+            "nativeai-0.1, profile survey: no profile load was found.",
         ])
 
     def test_live_snapshot_requires_complete_sample_and_uses_engine_side_mapping(self):
@@ -160,16 +160,16 @@ class HeadlessMatchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             run = root / "run"
-            with patch.dict("os.environ", {"VEIN_TRACE_DIR": "old-dir"}, clear=False):
+            with patch.dict("os.environ", {"TELEMETRY_TRACE_DIR": "old-dir"}, clear=False):
                 disabled = headless._match_environment(root, run, root, record_telemetry=False)
                 self.assertEqual(disabled["STUDIO_AI_TELEMETRY"], "0")
-                self.assertEqual(disabled["VEIN_TRACE_LIVE"], "off")
-                self.assertNotIn("VEIN_TRACE_DIR", disabled)
+                self.assertEqual(disabled["TELEMETRY_TRACE_LIVE"], "off")
+                self.assertNotIn("TELEMETRY_TRACE_DIR", disabled)
 
                 enabled = headless._match_environment(root, run, root, record_telemetry=True)
                 self.assertEqual(enabled["STUDIO_AI_TELEMETRY"], "1")
-                self.assertEqual(enabled["VEIN_TRACE_DIR"], str(run))
-                self.assertEqual(enabled["VEIN_TRACE_LIVE"], "0")
+                self.assertEqual(enabled["TELEMETRY_TRACE_DIR"], str(run))
+                self.assertEqual(enabled["TELEMETRY_TRACE_LIVE"], "auto")
 
         with self.assertRaisesRegex(MatchError, "record_telemetry must be a boolean"):
             run_match(Path("."), Path("."), Path("."), "Map", "Game", self.players, 1, self.stop,
