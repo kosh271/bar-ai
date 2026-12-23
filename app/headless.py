@@ -670,6 +670,11 @@ _TACTICAL_EXPERIENCE = re.compile(
 _TACTICAL_SHOTS = re.compile(
     r"^Studio tactical shots: team=(\d+) unit=(\d+) type=(armemp|cortron|legperdition) observed=(\d+)$"
 )
+_EARLY_METRICS = re.compile(
+    r"^Studio early metrics: team=(\d+) energyStallSec=(\d+(?:\.\d+)?) "
+    r"metalStallSec=(\d+(?:\.\d+)?) anyStallSec=(\d+(?:\.\d+)?) "
+    r"mexActive=(\d+) mexLost=(\d+)$"
+)
 
 
 def match_telemetry(run: Path, players: list[Player], log: str, output: str) -> dict:
@@ -717,6 +722,17 @@ def match_telemetry(run: Path, players: list[Player], log: str, output: str) -> 
                 team_id, stats = parsed_stats
                 if team_id < len(teams):
                     teams[team_id]["stats"].update(stats)
+            if early := _EARLY_METRICS.fullmatch(message):
+                team_id = int(early[1])
+                if team_id < len(teams):
+                    teams[team_id]["stats"].update({
+                        "energy_stall_sec": float(early[2]),
+                        "metal_stall_sec": float(early[3]),
+                        "any_stall_sec": float(early[4]),
+                        "mex_active": int(early[5]),
+                        "mex_lost": int(early[6]),
+                    })
+                continue
             experience = _TACTICAL_EXPERIENCE.fullmatch(message)
             shots = _TACTICAL_SHOTS.fullmatch(message)
             if experience or shots:

@@ -269,6 +269,7 @@
         commander: "#ffd166",
         constructor: "#5ec8e5",
         advanced_constructor: "#7ef9ff",
+        support: "#a78bfa",
         factory: "#c084fc",
         tech_factory: "#e879f9",
         air_factory: "#93c5fd",

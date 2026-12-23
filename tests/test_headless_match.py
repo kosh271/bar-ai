@@ -604,6 +604,34 @@ class MultiAIRosterScriptTests(unittest.TestCase):
             ["The engine reported an unknown Skirmish AI ([FetchSkirmishAILibrary]). Refresh installed content or reinstall the AI."],
         )
 
+    def test_early_metrics_parse_without_affecting_team_stats(self):
+        players = [
+            Player("AI", "1", "hard", "Armada", 0, "AI"),
+            Player("AI", "1", "hard", "Cortex", 1, "AI"),
+        ]
+        log = "\n".join((
+            "[f=0018000] Team 0 stats: damageDealt=1234.500000, damageReceived=800.000000, metalProduced=3500.000000, energyProduced=42000.000000",
+            "[f=0018000] Team 1 stats: damageDealt=900.000000, damageReceived=1200.000000, metalProduced=3100.000000, energyProduced=39000.000000",
+            "[f=0018000] Studio early metrics: team=0 energyStallSec=12 metalStallSec=45 anyStallSec=50 mexActive=7 mexLost=1",
+            "[f=0018000] Studio early metrics: team=1 energyStallSec=30 metalStallSec=20 anyStallSec=44 mexActive=6 mexLost=3",
+        ))
+        with tempfile.TemporaryDirectory() as directory:
+            summary = headless.match_telemetry(Path(directory), players, log, log)
+        s0 = summary["teams"][0]["stats"]
+        s1 = summary["teams"][1]["stats"]
+        self.assertEqual(s0["damage_dealt"], 1234.5)
+        self.assertEqual(s0["metal_produced"], 3500.0)
+        self.assertEqual(s0["energy_stall_sec"], 12.0)
+        self.assertEqual(s0["metal_stall_sec"], 45.0)
+        self.assertEqual(s0["any_stall_sec"], 50.0)
+        self.assertEqual(s0["mex_active"], 7)
+        self.assertEqual(s0["mex_lost"], 1)
+        self.assertEqual(s1["energy_stall_sec"], 30.0)
+        self.assertEqual(s1["metal_stall_sec"], 20.0)
+        self.assertEqual(s1["any_stall_sec"], 44.0)
+        self.assertEqual(s1["mex_active"], 6)
+        self.assertEqual(s1["mex_lost"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

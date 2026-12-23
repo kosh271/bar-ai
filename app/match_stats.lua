@@ -18,8 +18,88 @@ local tacticalNames = {armemp = true, cortron = true, legperdition = true}
 local tacticalUnits = {}
 local tacticalHistory = {}
 local seenTacticalProjectiles = {}
+local energyStallSec = {}
+local metalStallSec = {}
+local anyStallSec = {}
+local completedMexes = {}
+local mexLost = {}
+local mexSeeded = false
+
+local function isMexDef(defID)
+    local def = defID and UnitDefs[defID]
+    return def ~= nil and type(def.extractsMetal) == "number" and def.extractsMetal > 0
+end
+
+local function seedCompletedMexes()
+    if mexSeeded then
+        return
+    end
+    mexSeeded = true
+    local allUnits = Spring.GetAllUnits() or {}
+    for _, id in ipairs(allUnits) do
+        local defID = Spring.GetUnitDefID(id)
+        if isMexDef(defID) then
+            local _, _, _, _, buildProgress = Spring.GetUnitHealth(id)
+            if (buildProgress or 0) >= 0.9999 then
+                completedMexes[id] = true
+            end
+        end
+    end
+end
+
+local function sampleResourceStalls()
+    local gaia = Spring.GetGaiaTeamID()
+    for _, team in ipairs(Spring.GetTeamList()) do
+        if team ~= gaia then
+            local eCurr, eStor, ePull, eInc = Spring.GetTeamResources(team, "energy")
+            local mCurr, mStor, mPull, mInc = Spring.GetTeamResources(team, "metal")
+            local eStall = (eCurr ~= nil and eStor ~= nil and ePull ~= nil and eInc ~= nil
+                and eCurr < math.max(50, eStor * 0.05) and ePull > eInc * 1.05)
+            local mStall = (mCurr ~= nil and mStor ~= nil and mPull ~= nil and mInc ~= nil
+                and mCurr < math.max(25, mStor * 0.05) and mPull > mInc * 1.05)
+            if eStall then
+                energyStallSec[team] = (energyStallSec[team] or 0) + 1
+            end
+            if mStall then
+                metalStallSec[team] = (metalStallSec[team] or 0) + 1
+            end
+            if eStall or mStall then
+                anyStallSec[team] = (anyStallSec[team] or 0) + 1
+            end
+        end
+    end
+end
+
+local function countActiveMexes(team)
+    local active = 0
+    local units = Spring.GetTeamUnits(team) or {}
+    for _, u in ipairs(units) do
+        if isMexDef(Spring.GetUnitDefID(u)) then
+            local _, _, _, _, buildProgress = Spring.GetUnitHealth(u)
+            if (buildProgress or 0) >= 0.9999 then
+                active = active + 1
+            end
+        end
+    end
+    return active
+end
+
+local function reportEarlyMetrics()
+    local gaia = Spring.GetGaiaTeamID()
+    for _, team in ipairs(Spring.GetTeamList()) do
+        if team ~= gaia then
+            Spring.Echo(string.format(
+                "Studio early metrics: team=%d energyStallSec=%d metalStallSec=%d anyStallSec=%d mexActive=%d mexLost=%d",
+                team, energyStallSec[team] or 0, metalStallSec[team] or 0, anyStallSec[team] or 0,
+                countActiveMexes(team), mexLost[team] or 0))
+        end
+    end
+end
 
 function widget:UnitFinished(id, defID, team)
+    if isMexDef(defID) then
+        completedMexes[id] = true
+    end
     local def = UnitDefs[defID]
     if def and tacticalNames[def.name] then
         local xp = Spring.GetUnitExperience(id) or 0
@@ -37,6 +117,15 @@ function widget:UnitFinished(id, defID, team)
 end
 
 function widget:UnitDestroyed(id, defID, team, attackerID, attackerDefID, attackerTeam, weaponID)
+    if completedMexes[id] then
+        local gaia = Spring.GetGaiaTeamID()
+        local health = Spring.GetUnitHealth(id)
+        local enemyKill = (attackerTeam ~= nil and attackerTeam ~= gaia and not Spring.AreTeamsAllied(attackerTeam, team))
+        if enemyKill or (health ~= nil and health <= 0) then
+            mexLost[team] = (mexLost[team] or 0) + 1
+        end
+        completedMexes[id] = nil
+    end
     local attacker = tacticalUnits[attackerID]
     if attacker and attackerTeam == attacker.team and UnitDefs[attackerDefID] and
        UnitDefs[attackerDefID].name == attacker.name and
@@ -135,6 +224,12 @@ local function report(frame, logTotals)
 end
 
 function widget:GameFrame(frame)
+    if not mexSeeded then
+        seedCompletedMexes()
+    end
+    if frame > 0 and frame % 30 == 0 then
+        sampleResourceStalls()
+    end
     sampleTactical()
     if frame % 15 == 0 then
         sampleTacticalShots()
@@ -151,6 +246,7 @@ function widget:GameOver()
         Spring.Echo("Studio match GameOver frame: " .. frame)
         report(frame, true)
         reportTactical()
+        reportEarlyMetrics()
     end
 end
 
@@ -158,5 +254,6 @@ function widget:Shutdown()
     if not gameOver then
         report(Spring.GetGameFrame(), true)
         reportTactical()
+        reportEarlyMetrics()
     end
 end
