@@ -68,8 +68,9 @@ Maintain a concise match log tracking match number, `run_id`, target AI version,
 #### B. Evaluate Outcome
 Read `data/studio-matches/matches/<run_id>/result.json`:
 - **Clean win for the target AI** (`winning_sides == [0]`, no crash or failure):
+  - Always run `python -m app.replay_analysis audit --run-id <run_id> --format markdown` even on wins to catch masked teammate/eco/nano/spawn anomalies (e.g., `high_idle_nano`, `low_e_conv`, `lopsided_teammate_metal`, `spawn_drift`, `empty_chokes`, `zero_reclaim_metric`) before treating the win as clean.
   - Increment `consecutive_wins += 1`.
-  - Report match summary (`run_id`, duration, key scoreboard stats, and streak `<consecutive_wins> / 3`).
+  - Report match summary (`run_id`, duration, key scoreboard stats, health-audit flags, and streak `<consecutive_wins> / 3`).
   - If `consecutive_wins == 3`, **stop** and present a complete final summary (all matches played, root causes fixed, and the 3 consecutive winning `run_id`s).
   - Otherwise, start the next match (Step 2A).
 - **Loss, timeout, draw, or failure to close out**:

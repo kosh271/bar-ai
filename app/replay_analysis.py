@@ -95,6 +95,11 @@ _STAT_KEYS = (
     "units_produced",
     "units_killed",
     "units_died",
+    "energy_stall_sec",
+    "metal_stall_sec",
+    "any_stall_sec",
+    "mex_active",
+    "mex_lost",
 )
 
 
@@ -1912,7 +1917,163 @@ def _format_markdown(command: str, payload: dict[str, Any]) -> str:
             lines.append(f"- `{r['run_id']}`: {r['hit_count']} hits")
         return "\n".join(lines)
 
+    if command == "audit":
+        lines = [
+            f"### Match Health Audit: `{payload['run_id']}` ({payload.get('map') or 'unknown'}, {payload.get('outcome') or 'unknown'})",
+            f"Flags: **{len(payload['flags'])}**",
+            "",
+            "| Team | AI | Side | mProd | eConv% | eWaste% | Idle BP% | Eco BP% | mStall(s) | eStall(s) |",
+            "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for t in payload["teams"]:
+            lines.append(
+                f"| T{t['team']} | {t.get('ai') or '-'} | S{t['side']} | {t['metal_produced']:.0f} | "
+                f"{t['e_conv_pct'] if t.get('e_conv_pct') is not None else '-'} | "
+                f"{t['e_waste_pct'] if t.get('e_waste_pct') is not None else '-'} | "
+                f"{t['idle_bp_pct'] if t.get('idle_bp_pct') is not None else '-'} | "
+                f"{t['eco_bp_pct'] if t.get('eco_bp_pct') is not None else '-'} | "
+                f"{t['metal_stall_sec']:.0f} | {t['energy_stall_sec']:.0f} |"
+            )
+        if payload["flags"]:
+            lines.extend(["", "**Anomalies:**"])
+            for f in payload["flags"]:
+                lines.append(f"- **[{f['severity']}]** `{f['code']}` (T{f['team']}): {f['detail']}")
+        else:
+            lines.extend(["", "No health anomalies flagged."])
+        return "\n".join(lines)
+
     return json.dumps(payload, indent=2)
+
+
+def audit_match_health(repo_root: str | Path, *, run_id: str) -> dict[str, Any]:
+    """Audit per-team health metrics from `result.json`, `barai-gadgets.log`, and `infolog.txt` (even on wins)."""
+    match_dir = Path(repo_root) / "data" / "studio-matches" / "matches" / run_id
+    if not match_dir.is_dir():
+        raise ValueError(f"Match directory not found: {match_dir}")
+    result_path = match_dir / "result.json"
+    result_data: dict[str, Any] = json.loads(result_path.read_text(encoding="utf-8")) if result_path.is_file() else {}
+
+    teams_raw = (result_data.get("telemetry") or {}).get("teams") or []
+    waste_by_team: dict[int, dict[str, float]] = {}
+    nano_by_team: dict[int, dict[str, float]] = {}
+
+    gadgets_path = match_dir / "barai-gadgets.log"
+    if gadgets_path.is_file():
+        re_waste = re.compile(r"\[BARAI_WASTE\]\s+frame=(\d+)\s+team=(\d+)\s+mWaste=([0-9.]+)\s+mMade=([0-9.]+)\s+eWaste=([0-9.]+)\s+eMade=([0-9.]+)\s+eConv=([0-9.]+)")
+        re_nano = re.compile(r"\[BARAI_NANO\]\s+frame=(\d+)\s+team=(\d+)\s+n=([0-9.]+)\s+bp=([0-9.]+)\s+units=([0-9.]+)\s+eco=([0-9.]+)\s+struct=([0-9.]+)\s+repair=([0-9.]+)\s+idle=([0-9.]+)\s+ally=([0-9.]+)")
+        for line in gadgets_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            mw = re_waste.search(line)
+            if mw:
+                tid = int(mw.group(2))
+                waste_by_team[tid] = {
+                    "frame": float(mw.group(1)),
+                    "mWaste": float(mw.group(3)),
+                    "mMade": float(mw.group(4)),
+                    "eWaste": float(mw.group(5)),
+                    "eMade": float(mw.group(6)),
+                    "eConv": float(mw.group(7)),
+                }
+                continue
+            mn = re_nano.search(line)
+            if mn:
+                tid = int(mn.group(2))
+                acc = nano_by_team.setdefault(tid, {"bp": 0.0, "idle": 0.0, "eco": 0.0, "repair": 0.0, "samples": 0.0})
+                acc["bp"] += float(mn.group(4))
+                acc["idle"] += float(mn.group(9))
+                acc["eco"] += float(mn.group(6))
+                acc["repair"] += float(mn.group(8))
+                acc["samples"] += 1.0
+
+    z_start_water: dict[int, int] = {}
+    z_spawn_delta: dict[int, float] = {}
+    z_chokes_empty: set[int] = set()
+    z_max_reclaim: dict[int, float] = {}
+    z_metrics_seen: set[int] = set()
+    infolog_path = match_dir / "infolog.txt"
+    if infolog_path.is_file():
+        re_start = re.compile(r"\[ZATHRAS_START\]\s+team=(\d+).*?\bwater=(\d+)")
+        re_spawn = re.compile(r"\[ZATHRAS_SPAWN\]\s+team=(\d+).*?\bdelta=([0-9.]+)")
+        re_chokes = re.compile(r"\[ZATHRAS_CHOKES\]\s+team=(\d+).*?\bchokes=\[\]")
+        re_metrics = re.compile(r"\[ZATHRAS_METRICS\]\s+team=(\d+).*?\breclaim=([0-9.]+)")
+        for line in infolog_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            m = re_start.search(line)
+            if m:
+                z_start_water[int(m.group(1))] = int(m.group(2))
+                continue
+            m = re_spawn.search(line)
+            if m:
+                z_spawn_delta[int(m.group(1))] = float(m.group(2))
+                continue
+            m = re_chokes.search(line)
+            if m:
+                z_chokes_empty.add(int(m.group(1)))
+                continue
+            m = re_metrics.search(line)
+            if m:
+                tid = int(m.group(1))
+                z_metrics_seen.add(tid)
+                z_max_reclaim[tid] = max(z_max_reclaim.get(tid, 0.0), float(m.group(2)))
+
+    teams_out: list[dict[str, Any]] = []
+    flags: list[dict[str, Any]] = []
+    max_mprod_by_side: dict[int, float] = {}
+    for entry in teams_raw:
+        tid = int(entry.get("team", -1))
+        side = int(entry.get("side", 0))
+        stats = entry.get("stats") or {}
+        mprod = float(stats.get("metal_produced") or 0.0)
+        eprod = float(stats.get("energy_produced") or 0.0)
+        m_stall = float(stats.get("metal_stall_sec") or 0.0)
+        e_stall = float(stats.get("energy_stall_sec") or 0.0)
+        max_mprod_by_side[side] = max(max_mprod_by_side.get(side, 0.0), mprod)
+        w = waste_by_team.get(tid)
+        e_conv_pct = round(100.0 * w["eConv"] / w["eMade"], 1) if w and w["eMade"] > 0 else None
+        e_waste_pct = round(100.0 * w["eWaste"] / w["eMade"], 2) if w and w["eMade"] > 0 else None
+        n = nano_by_team.get(tid)
+        idle_bp_pct = round(100.0 * n["idle"] / n["bp"], 1) if n and n["bp"] > 0 else None
+        eco_bp_pct = round(100.0 * n["eco"] / n["bp"], 1) if n and n["bp"] > 0 else None
+        row = {
+            "team": tid,
+            "side": side,
+            "ai": entry.get("ai"),
+            "metal_produced": mprod,
+            "energy_produced": eprod,
+            "metal_stall_sec": m_stall,
+            "energy_stall_sec": e_stall,
+            "e_conv_pct": e_conv_pct,
+            "e_waste_pct": e_waste_pct,
+            "idle_bp_pct": idle_bp_pct,
+            "eco_bp_pct": eco_bp_pct,
+        }
+        teams_out.append(row)
+        if idle_bp_pct is not None and idle_bp_pct > 35.0:
+            flags.append({"severity": "WARN", "code": "high_idle_nano", "team": tid, "detail": f"idle BP {idle_bp_pct}% (>35%)"})
+        if e_conv_pct is not None and e_conv_pct < 35.0 and eprod > 2_000_000.0:
+            flags.append({"severity": "WARN", "code": "low_e_conv", "team": tid, "detail": f"eConv {e_conv_pct}% (<35%) with eProd={eprod:.0f}"})
+        if tid in z_metrics_seen and z_max_reclaim.get(tid, 0.0) == 0.0:
+            flags.append({"severity": "INFO", "code": "zero_reclaim_metric", "team": tid, "detail": "reclaim=0 across all [ZATHRAS_METRICS]"})
+        if tid in z_chokes_empty:
+            flags.append({"severity": "INFO", "code": "empty_chokes", "team": tid, "detail": "chokes=[] reported at match start"})
+        if tid in z_spawn_delta and z_spawn_delta[tid] > 1000.0:
+            flags.append({"severity": "WARN", "code": "spawn_drift", "team": tid, "detail": f"actual spawn drifted {z_spawn_delta[tid]:.0f}e from chosen"})
+
+    for row in teams_out:
+        side_max = max_mprod_by_side.get(row["side"], 0.0)
+        if side_max > 0.0 and row["metal_produced"] < side_max * 0.40:
+            flags.append({
+                "severity": "WARN",
+                "code": "lopsided_teammate_metal",
+                "team": row["team"],
+                "detail": f"mProd={row['metal_produced']:.0f} is <40% of side max {side_max:.0f}",
+            })
+
+    return {
+        "run_id": run_id,
+        "map": result_data.get("map"),
+        "outcome": result_data.get("outcome"),
+        "teams": teams_out,
+        "flags": flags,
+    }
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1974,6 +2135,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_log.add_argument("--context-lines", type=int, default=0)
     p_log.add_argument("--format", choices=["json", "markdown"], default="json")
 
+    p_aud = sub.add_parser("audit", help="Audit per-team health metrics (including wins)")
+    p_aud.add_argument("--run-id", required=True)
+    p_aud.add_argument("--format", choices=["json", "markdown"], default="json")
+
     return parser
 
 
@@ -2011,6 +2176,8 @@ def main(argv: list[str] | None = None) -> int:
                 pattern=args.pattern, preset=args.preset, context_lines=args.context_lines,
                 max_runs=args.max_runs, dedupe=not args.no_dedupe,
             )
+        elif args.command == "audit":
+            payload = audit_match_health(args.repo, run_id=args.run_id)
         else:
             parser.error(f"Unknown command: {args.command}")
             return 2

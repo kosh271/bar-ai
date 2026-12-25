@@ -498,3 +498,37 @@ class ReplayMcpStdioTests(unittest.IsolatedAsyncioTestCase):
         finally:
             proc.stdin.close()
             await asyncio.wait_for(proc.wait(), timeout=10)
+
+    def test_audit_match_health_flags_per_team_anomalies(self):
+        from app.replay_analysis import _STAT_KEYS, audit_match_health
+        for key in ("energy_stall_sec", "metal_stall_sec", "any_stall_sec", "mex_active", "mex_lost"):
+            self.assertIn(key, _STAT_KEYS)
+
+        run_dir = self.repo / "data" / "studio-matches" / "matches" / "match-audit1"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "result.json").write_text(json.dumps({
+            "map": "TestMap",
+            "outcome": "Winner: side 1.",
+            "telemetry": {"teams": [
+                {"team": 0, "side": 1, "ai": "Zathras", "stats": {"metal_produced": 500000.0, "energy_produced": 5000000.0, "metal_stall_sec": 100.0, "energy_stall_sec": 0.0}},
+                {"team": 1, "side": 1, "ai": "Zathras", "stats": {"metal_produced": 100000.0, "energy_produced": 4000000.0, "metal_stall_sec": 300.0, "energy_stall_sec": 5.0}},
+            ]},
+        }), encoding="utf-8")
+        (run_dir / "barai-gadgets.log").write_text("\n".join([
+            "[t=00:10:00][f=0018000] [BARAI_WASTE] frame=18000 team=0 mWaste=0 mMade=500000 eWaste=100 eMade=5000000 eConv=3000000",
+            "[t=00:10:00][f=0018000] [BARAI_WASTE] frame=18000 team=1 mWaste=0 mMade=100000 eWaste=10000 eMade=4000000 eConv=800000",
+            "[t=00:10:00][f=0018000] [BARAI_NANO] frame=18000 team=0 n=5 bp=1000 units=700 eco=100 struct=100 repair=0 idle=100 ally=0",
+            "[t=00:10:00][f=0018000] [BARAI_NANO] frame=18000 team=1 n=5 bp=1000 units=400 eco=50 struct=50 repair=0 idle=500 ally=0",
+        ]) + "\n", encoding="utf-8")
+        (run_dir / "infolog.txt").write_text("\n".join([
+            "[t=00:00:01][f=0000150] [ZATHRAS_CHOKES] team=1 backline=0 chokes=[] patrol_segs=[]",
+            "[t=00:05:00][f=0009000] [ZATHRAS_METRICS] team=1 frame=9000 posture=Expand units=20 cap=0.01 m_inc=30.0 e_inc=500.0 reclaim=0 stall_f=0 float_f=0 cmds=10/0 ema_us=10.0 mex=4 t1_con=2 t2_con=0 t2_lab=0 hub=0",
+        ]) + "\n", encoding="utf-8")
+
+        report = audit_match_health(self.repo, run_id="match-audit1")
+        codes = {(f["code"], f["team"]) for f in report["flags"]}
+        self.assertIn(("high_idle_nano", 1), codes)
+        self.assertIn(("low_e_conv", 1), codes)
+        self.assertIn(("lopsided_teammate_metal", 1), codes)
+        self.assertIn(("zero_reclaim_metric", 1), codes)
+        self.assertIn(("empty_chokes", 1), codes)

@@ -26,6 +26,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--game", default=None, help="Installed game name (defaults to saved preference or BAR $VERSION).")
     parser.add_argument("--minutes", type=int, default=120, help="Simulated game-time limit in minutes.")
     parser.add_argument("--factions", default="Armada", help="Comma-separated factions per side.")
+    parser.add_argument(
+        "--opponent-factions",
+        default=None,
+        help="Optional comma-separated factions for opponent side (defaults to --factions).",
+    )
     parser.add_argument("--preset", default=None, help="Built-in custom match preset id (e.g., vibes).")
     parser.add_argument("--starting-metal", type=int, default=None)
     parser.add_argument("--starting-energy", type=int, default=None)
@@ -71,6 +76,13 @@ def main(argv: list[str] | None = None) -> int:
         ai_version = "1"
 
     factions = [f.strip() for f in args.factions.split(",") if f.strip()]
+    opponent_factions = (
+        [f.strip() for f in args.opponent_factions.split(",") if f.strip()]
+        if args.opponent_factions
+        else list(factions)
+    )
+    if len(opponent_factions) != len(factions):
+        parser.error("--opponent-factions must have the same number of entries as --factions.")
     project_ally = 1 if args.swap_sides else 0
     opponent_ally = 0 if args.swap_sides else 1
     project_players = [
@@ -85,7 +97,7 @@ def main(argv: list[str] | None = None) -> int:
             "faction": f,
             "ally": opponent_ally,
         }
-        for f in factions
+        for f in opponent_factions
     ]
     players = (opponent_players + project_players) if args.swap_sides else (project_players + opponent_players)
     if args.preset:

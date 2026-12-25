@@ -31,6 +31,7 @@ UDP_RECEIVE_SIZE = 65535
 SMOKE_MINUTES = 2
 SMOKE_TIMEOUT = 600
 GAME_OVER_GRACE = 30
+GAME_OVER_DEMO_GRACE = 120
 CHILD_STOP_WAIT = 3
 _ARCHIVE_CACHE_LOCK = threading.Lock()
 
@@ -1046,10 +1047,11 @@ def _run_match(
                 sampled_at = 0.0
                 last_sample = None
                 limit_registered = False
+                game_over_grace = GAME_OVER_DEMO_GRACE if record_demo else GAME_OVER_GRACE
                 while process.poll() is None:
                     try:
                         packet, address = host.recvfrom(UDP_RECEIVE_SIZE)
-                    except socket.timeout:
+                    except (socket.timeout, ConnectionResetError):
                         packet, address = b"", None
                     if address and address[0] == "127.0.0.1" and packet:
                         if peer is None and packet == b"\x00":
@@ -1082,22 +1084,33 @@ def _run_match(
                         ))
                         if not limit_registered and now - game_started >= 120:
                             limit_failure = True
-                    grace_expired = game_over_at is not None and now - game_over_at >= GAME_OVER_GRACE
+                    grace_expired = game_over_at is not None and now - game_over_at >= game_over_grace
                     if (stop.is_set() or limit_failure or grace_expired) and termination_started is None:
                         was_stopped = stop.is_set() and winner is None
                         termination_started = now
                         if peer is not None:
-                            host.sendto(b"/kill", peer)
+                            try:
+                                host.sendto(b"/kill", peer)
+                            except OSError:
+                                pass
                     if termination_started is not None and time.monotonic() - termination_started > 10:
                         forced = True
                         _stop_child(process)
                 code = process.wait()
                 finished_at = time.monotonic()
                 host.setblocking(False)
+                conn_resets = 0
                 while True:
                     try:
                         packet, address = host.recvfrom(UDP_RECEIVE_SIZE)
                     except BlockingIOError:
+                        break
+                    except ConnectionResetError:
+                        conn_resets += 1
+                        if conn_resets >= 8:
+                            break
+                        continue
+                    except OSError:
                         break
                     if peer is None and address[0] == "127.0.0.1" and packet == b"\x00":
                         peer = address

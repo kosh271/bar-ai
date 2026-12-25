@@ -41,6 +41,7 @@ On the first turn after locating the match directory:
 2. **Concurrently, Agent A conducts an independent forensic analysis** across all five layers:
    - **Timeline & Match Metadata:**
      - Run `python -m app.replay_analysis timeline --run-id <match-id> --interval 60 --format markdown` (and finer intervals around inflections if needed).
+     - Run `python -m app.replay_analysis audit --run-id <match-id> --format markdown` to surface per-team outliers (`lopsided_teammate_metal`, `high_idle_nano`, `low_e_conv`, `spawn_drift`, `empty_chokes`, `zero_reclaim_metric`) even when the team won.
      - Read `result.json` (winners, team cumulative stats, mod options, AI versions) and `script.txt` (map, ally teams, factions, start positions mode, game rules).
    - **Economy, Energy Waste & Nano Logs (`barai-gadgets.log`):**
      - Parse `[BARAI_WASTE]` (`mWaste`, `mMade`, `eWaste`, `eMade`, `eConv`), `[BARAI_NANO]` (`n`, `bp`, `units`, `eco`, `struct`, `repair`, `idle`, `ally`), and `ORDERS` per team and per minute to pinpoint metal-rate plateaus, energy excess/conversion ratios, and nano starvation/idleness.

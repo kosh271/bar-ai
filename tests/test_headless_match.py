@@ -497,6 +497,136 @@ class HeadlessMatchTests(unittest.TestCase):
         self.assertFalse(passed)
         self.assertEqual(metadata["telemetry"]["ai_script_errors"], 1)
 
+    def _run_udp_match_scenario(self, *, events, poll_results, sendto_error=None, record_demo=False):
+        clock = {"now": 10.0}
+        event_iter = iter(events)
+        poll_iter = iter(poll_results)
+        sent = []
+        last_poll = {"value": 0}
+
+        class FakeSocket:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def bind(self, _addr):
+                pass
+
+            def getsockname(self):
+                return ("127.0.0.1", 54321)
+
+            def settimeout(self, _timeout):
+                pass
+
+            def setblocking(self, _blocking):
+                pass
+
+            def recvfrom(self, _size):
+                item = next(event_iter, BlockingIOError())
+                if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], (int, float)):
+                    clock["now"] = float(item[0])
+                    payload = item[1]
+                else:
+                    payload = item
+                if isinstance(payload, BaseException):
+                    raise payload
+                return payload
+
+            def sendto(self, data, addr):
+                sent.append((data, addr))
+                if sendto_error is not None:
+                    raise sendto_error
+                return len(data)
+
+        def poll():
+            try:
+                last_poll["value"] = next(poll_iter)
+            except StopIteration:
+                last_poll["value"] = 0
+            return last_poll["value"]
+
+        process = unittest.mock.Mock()
+        process.poll.side_effect = poll
+        process.wait.return_value = 0
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "spring-headless.exe").touch()
+            with (
+                patch("app.headless.subprocess.Popen", return_value=process),
+                patch("app.headless.socket.socket", return_value=FakeSocket()),
+                patch("app.headless.time.monotonic", side_effect=lambda: clock["now"]),
+            ):
+                summary, run = run_match(
+                    root, root, root, "Map", "Game", self.players, 1, self.stop,
+                    skip_smoke=True, record_demo=record_demo,
+                )
+            details = json.loads((run / "result.json").read_text(encoding="utf-8"))
+        return summary, details, sent, process
+
+    def test_match_ignores_udp_connection_reset_after_game_over_kill(self):
+        peer = ("127.0.0.1", 55555)
+        summary, details, sent, process = self._run_udp_match_scenario(
+            events=[
+                (10.0, (b"\x00", peer)),
+                (10.0, (bytes([3, 4, 0, 1]), peer)),
+                (41.0, TimeoutError("timed out")),
+                (42.0, ConnectionResetError(10054, "An existing connection was forcibly closed by the remote host")),
+                (43.0, ConnectionResetError(10054, "An existing connection was forcibly closed by the remote host")),
+                (43.0, BlockingIOError()),
+            ],
+            poll_results=[None, None, None, None, 0],
+        )
+        self.assertIn("Winner: side 2.", summary)
+        self.assertEqual(details["winning_sides"], [1])
+        self.assertEqual(details["engine_exit"], 0)
+        self.assertEqual(details["finish_cause"], "game_over")
+        self.assertEqual(sent, [(b"/kill", peer)])
+        process.terminate.assert_not_called()
+        process.kill.assert_not_called()
+
+    def test_match_ignores_kill_sendto_oserror(self):
+        peer = ("127.0.0.1", 55555)
+        summary, details, sent, process = self._run_udp_match_scenario(
+            events=[
+                (10.0, (b"\x00", peer)),
+                (10.0, (bytes([3, 4, 0, 1]), peer)),
+                (41.0, TimeoutError("timed out")),
+                (42.0, BlockingIOError()),
+            ],
+            poll_results=[None, None, None, 0],
+            sendto_error=OSError("network unreachable"),
+        )
+        self.assertIn("Winner: side 2.", summary)
+        self.assertEqual(details["winning_sides"], [1])
+        self.assertEqual(details["engine_exit"], 0)
+        self.assertEqual(details["finish_cause"], "game_over")
+        self.assertEqual(sent, [(b"/kill", peer)])
+        process.terminate.assert_not_called()
+        process.kill.assert_not_called()
+
+    def test_record_demo_uses_extended_game_over_grace(self):
+        peer = ("127.0.0.1", 55555)
+        summary, details, sent, process = self._run_udp_match_scenario(
+            events=[
+                (10.0, (b"\x00", peer)),
+                (10.0, (bytes([3, 4, 0, 1]), peer)),
+                (45.0, TimeoutError("timed out")),
+                (50.0, BlockingIOError()),
+            ],
+            poll_results=[None, None, None, 0],
+            record_demo=True,
+        )
+        self.assertIn("Winner: side 2.", summary)
+        self.assertEqual(details["winning_sides"], [1])
+        self.assertEqual(details["engine_exit"], 0)
+        self.assertEqual(details["finish_cause"], "game_over")
+        self.assertEqual(sent, [])
+        process.terminate.assert_not_called()
+        process.kill.assert_not_called()
+
     @patch("app.headless._run_match")
     @patch("app.headless._run_smoke")
     def test_smoke_error_reports_elapsed_time_and_remains_an_error(self, smoke, match):

@@ -876,6 +876,12 @@ impl Callback {
             .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
     }
 
+    pub fn unit_def_max_water_depth(&self, unit_def_id: c_int) -> f32 {
+        self.raw()
+            .and_then(|cb| cb.UnitDef_getMaxWaterDepth)
+            .map_or(0.0, |f| unsafe { f(self.skirmish_ai_id, unit_def_id) })
+    }
+
     pub fn unit_def_is_builder(&self, unit_def_id: c_int) -> bool {
         self.raw()
             .and_then(|cb| cb.UnitDef_isBuilder)
@@ -1823,6 +1829,25 @@ impl Callback {
             toLoadUnitIds_size: ids.len() as c_int,
         };
         self.send_engine_cmd(sys::COMMAND_UNIT_LOAD_UNITS, &mut cmd)
+    }
+
+    pub fn unit_unload_unit(
+        &self,
+        unit_id: c_int,
+        mut pos: [f32; 3],
+        to_unload_unit_id: c_int,
+        options: c_short,
+        timeout: c_int,
+    ) -> c_int {
+        let mut cmd = sys::SUnloadUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+            toPos_posF3: pos.as_mut_ptr(),
+            toUnloadUnitId: to_unload_unit_id,
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_UNLOAD_UNIT, &mut cmd)
     }
 
     pub fn unit_unload_units_area(
