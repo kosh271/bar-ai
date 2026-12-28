@@ -762,6 +762,26 @@ class MultiAIRosterScriptTests(unittest.TestCase):
         self.assertEqual(s1["mex_active"], 6)
         self.assertEqual(s1["mex_lost"], 3)
 
+    def test_build_script_handicap_emits_only_when_positive_and_validates(self):
+        players = [
+            Player("AI0", "1", "hard", "Armada", 0, "AI0", handicap=0),
+            Player("AI1", "1", "hard", "Cortex", 1, "AI1", handicap=25),
+        ]
+        script = headless.build_script("Map", "Game", players, 20)
+        team0 = script.split("[TEAM0]")[1].split("}")[0]
+        team1 = script.split("[TEAM1]")[1].split("}")[0]
+        self.assertNotIn("Handicap=", team0)
+        self.assertIn("Handicap=25;", team1)
+
+        for bad in (-1, 101, True, 12.5):
+            with self.subTest(bad=bad):
+                bad_players = [
+                    Player("AI0", "1", "hard", "Armada", 0, "AI0"),
+                    Player("AI1", "1", "hard", "Cortex", 1, "AI1", handicap=bad),  # type: ignore[arg-type]
+                ]
+                with self.assertRaises(MatchError):
+                    headless.build_script("Map", "Game", bad_players, 20)
+
 
 if __name__ == "__main__":
     unittest.main()

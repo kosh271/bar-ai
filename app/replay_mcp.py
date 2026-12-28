@@ -167,6 +167,11 @@ def create_server(repo_root: str | Path, bar_root: str | Path | None = None):
             max_matches_per_run=max_matches_per_run, dedupe=dedupe,
         )
 
+    @register_tool()
+    def audit_match(run_id: str) -> dict[str, Any]:
+        """Run the structured match health audit on a Studio headless match run ID."""
+        return replay_analysis.audit_match_health(repo, run_id=run_id)
+
     return mcp
 
 

@@ -422,3 +422,47 @@ class StudioMcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(compared["deltas_b_minus_a"]["win_rate_delta"], 0.0)
         searched = self.structured(await self.call("search_match_logs", preset="gameover"))
         self.assertEqual(searched["runs_with_hits"], 1)
+        audited = self.structured(await self.call("audit_match", run_id="match-mcp-analysis"))
+        self.assertIn("flags", audited)
+        self.assertEqual(audited["run_id"], "match-mcp-analysis")
+
+    async def test_forwards_skip_smoke_handicap_and_fast_build_flags(self):
+        from app import studio_mcp
+
+        requests: list[tuple[str, dict]] = []
+
+        class RecordingStudio:
+            def installation(self):
+                return {"bar_root": "/bar", "engine": "2026.09.03"}
+
+            def request(self, path, payload=None, **_query):
+                requests.append((path, dict(payload or {})))
+                return {"state": "idle"}
+
+        mcp = studio_mcp.create_server(RecordingStudio())
+        await mcp.call_tool("start_test_match", {
+            "game": "BAR",
+            "map_name": "Map A",
+            "players": [
+                {"short_name": "A", "version": "1", "profile": "p", "faction": "Armada", "ally": 0},
+                {"short_name": "B", "version": "1", "profile": "p", "faction": "Cortex", "ally": 1, "handicap": 20},
+            ],
+            "game_minutes": 20,
+            "skip_smoke": True,
+        })
+        await mcp.call_tool("generate_ai_dll", {"project": "Zathras"})
+        await mcp.call_tool("generate_ai_dll", {"project": "Zathras", "fast": True})
+
+        match_path, match_payload = requests[0]
+        self.assertEqual(match_path, "/api/match/start")
+        self.assertTrue(match_payload["skip_smoke"])
+        self.assertNotIn("handicap", match_payload["players"][0])
+        self.assertEqual(match_payload["players"][1]["handicap"], 20)
+
+        build_default_path, build_default_payload = requests[1]
+        self.assertEqual(build_default_path, "/api/cpp/selected")
+        self.assertNotIn("fast", build_default_payload)
+
+        build_fast_path, build_fast_payload = requests[2]
+        self.assertEqual(build_fast_path, "/api/cpp/selected")
+        self.assertTrue(build_fast_payload["fast"])

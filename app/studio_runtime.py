@@ -136,7 +136,7 @@ class RuntimeBuilds:
             raise projects.ProjectError("This runtime already has a DLL.")
         self._launch(project, runtime, on_start, on_finish)
 
-    def start_cpp(self, project: Path, on_start, on_finish, *, restart: str = "") -> None:
+    def start_cpp(self, project: Path, on_start, on_finish, *, restart: str = "", fast: bool = False) -> None:
         previous = self.job
         if restart and (not previous or previous["id"] != restart or previous["project"] != project.name
                         or not previous.get("cpp") or previous.get("restarting")):
@@ -152,9 +152,10 @@ class RuntimeBuilds:
             rust_workspace.source_files(project / rust_workspace.DIRECTORY)
         else:
             cpp_workspace.source_files(project / cpp_workspace.DIRECTORY)
-        self._launch(project, native_runtime.attached(project), on_start, on_finish, cpp=True, language=language)
+        self._launch(project, native_runtime.attached(project), on_start, on_finish,
+                     cpp=True, language=language, fast=fast)
 
-    def _launch(self, project, runtime, on_start, on_finish, *, cpp=False, language="cpp") -> None:
+    def _launch(self, project, runtime, on_start, on_finish, *, cpp=False, language="cpp", fast=False) -> None:
         job_id = uuid4().hex
         self.directory.mkdir(parents=True, exist_ok=True)
         if projects._is_link(self.directory):
@@ -177,6 +178,8 @@ class RuntimeBuilds:
         job = {"id": job_id, "project": project.name, "state": "running", "message": message}
         if cpp:
             job.update(cpp=True, restarting=restarting, language=language)
+            if language == "rust" and fast:
+                job["fast"] = True
         worker = threading.Thread(
             target=self._run, args=(job, runtime, run, stop, on_finish, previous),
             name=f"studio-native-build-{job_id[:8]}", daemon=True,
@@ -267,10 +270,13 @@ class RuntimeBuilds:
                     )
                 output = scratch / "built.dll"
                 if (cpp and language == "rust") or runtime.recipe == native_runtime.RUST_WINDOWS_X64:
+                    fast = bool(job.get("fast", False))
+                    cache_name = "shared-fast" if fast else "shared"
                     receipt = rust_build.build(
                         runtime, output, run / "build.log", stop=stop,
-                        target_cache=(self.directory / "rust-target" / "shared") if cpp else None,
+                        target_cache=(self.directory / "rust-target" / cache_name) if cpp else None,
                         stage_dir=(self.directory / "rust-stage" / project_key) if cpp else None,
+                        fast=fast,
                     )
                 else:
                     options = {"managed": True, "image_cache": self.directory / "images", "compiler_cache": True} if cpp else {}

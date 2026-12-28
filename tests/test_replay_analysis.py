@@ -492,7 +492,7 @@ class ReplayMcpStdioTests(unittest.IsolatedAsyncioTestCase):
             proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}).encode() + b"\n")
             await proc.stdin.drain()
             tools = {t["name"] for t in (await rpc("tools/list", {}))["tools"]}
-            self.assertEqual(tools, {"list_replays", "analyze_match_timeline", "summarize_replays", "compare_replay_cohorts", "search_match_logs"})
+            self.assertEqual(tools, {"list_replays", "analyze_match_timeline", "summarize_replays", "compare_replay_cohorts", "search_match_logs", "audit_match"})
             listed = (await rpc("tools/call", {"name": "list_replays", "arguments": {"source": "matches"}}))["structuredContent"]
             self.assertEqual(listed["total"], 1)
         finally:

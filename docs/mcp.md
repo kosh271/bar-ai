@@ -42,7 +42,7 @@ Call `list_projects` to confirm the connection. If the tools appear but calls re
 | Find installed game names, map names, and AI identities | `get_installed_content`, `scan_installed_content` |
 | Look up a unit by name or ID | `build_unit_catalog`, `find_units` |
 | Submit a test match, track queued games, or read match logs | `start_test_match`, `get_run_status`, `list_queue_games`, `list_matches`, `read_match_log` |
-| Analyze multiple `.sdfz` replays and Studio matches | `list_replays`, `summarize_replays`, `compare_replay_cohorts`, `analyze_match_timeline`, `search_match_logs` |
+| Analyze multiple `.sdfz` replays and Studio matches | `list_replays`, `summarize_replays`, `compare_replay_cohorts`, `analyze_match_timeline`, `search_match_logs`, `audit_match` |
 | Run a round-robin tournament or numeric parameter sweep | `start_experiment`, `preview_sweep_literal`, `get_run_status`, `list_experiments`, `get_experiment` |
 | Create a profile from a qualifying sweep candidate | `promote_sweep_candidate` |
 | Control an active run | `set_parallel_games`, `set_experiment_paused`, `cancel_match_game`, `cancel_run` |
@@ -59,7 +59,7 @@ Open an AI project in the Studio editor and call `get_ai_cpp_status`. The respon
 
 For C++ projects without native sources yet, call `enable_ai_cpp` to copy the bundled BARbarIAn sources into `cpp/`. Paths from `list_ai_cpp_files` are relative to the AI project's `cpp/` or `rust/` folder. Read text, encoding, and revision with `read_ai_cpp_file`. Use `save_ai_cpp_file` with the full edited text and last-read `sha256`. Source reads use the same line and column pagination as profile reads.
 
-Check build prerequisites (Docker for C++, local `cargo`/`rustc` for Rust) with `check_ai_cpp_prerequisites` and start a background build with `generate_ai_dll`. Poll `get_ai_cpp_status` and use `read_ai_cpp_build_log` with the build ID and `next_offset` to read compiler output for the open AI project. Recent build IDs are available during the Studio session. Ask the user before restarting the build. If approved, pass that build ID as `restart` to `generate_ai_dll`. A successful build activates the new DLL for every profile of the AI. Use `install_project` to deploy it to BAR.
+Check build prerequisites (Docker for C++, local `cargo`/`rustc` for Rust) with `check_ai_cpp_prerequisites` and start a background build with `generate_ai_dll`. Pass `fast=True` for faster inner-loop Rust builds (`opt-level=2`, no LTO, separate `rust-target/shared-fast` cache); leave `fast=False` for full LTO release checkpoints. Poll `get_ai_cpp_status` and use `read_ai_cpp_build_log` with the build ID and `next_offset` to read compiler output for the open AI project. Recent build IDs are available during the Studio session. Ask the user before restarting the build. If approved, pass that build ID as `restart` to `generate_ai_dll`. A successful build activates the new DLL for every profile of the AI. Use `install_project` to deploy it to BAR.
 
 ### Start and track games
 
@@ -69,7 +69,7 @@ Call `get_installed_content` for the exact game, map, AI version, and profile na
 
 For saved results, `list_matches` supports filters for `project`, `profile`, `map_name`, and `checkpoint`. To read `infolog.txt`, `stdout.txt`, or `result.json`, use the game's artifact ID from `logs.run_id` in a queue row or `run_dir` in match history. Pass `next_offset` as `offset` to read the next page of a log or results list.
 
-`start_test_match` and `start_experiment` accept `parallel_games` and `start_options`. `start_test_match` also accepts `record_telemetry` (default `false`) to toggle AI telemetry recording and live streaming for headless matches. The start options specify `starting_metal`, `starting_energy`, `starter_base`, `build_turret`, and optional `start_box` (`default`, `north_south`, `east_west`, `nw_se`, `ne_sw`, `random`, or `full_map`), `extra_units`, `deathmode` (`killall`, `com`, or `neverend`), `tweakdefs`, `tweakunits` (base64 strings), and `modoptions` (extra non-reserved `key: value` modoptions). Setting parallel capacity to zero stops dispatch of additional games while active games finish. Use `set_parallel_games` with a positive capacity to resume dispatch.
+`start_test_match` and `start_experiment` accept `parallel_games`, `start_options`, and optional per-player `handicap` (`0`–`100`, emitted as `Handicap=<n>;` in `[TEAMn]` when `> 0`). `start_test_match` also accepts `skip_smoke` (default `false`; set `true` after already verifying the active DLL version) and `record_telemetry` (default `false`) to toggle AI telemetry recording and live streaming for headless matches. The start options specify `starting_metal`, `starting_energy`, `starter_base`, `build_turret`, and optional `start_box` (`default`, `north_south`, `east_west`, `nw_se`, `ne_sw`, `random`, or `full_map`), `extra_units`, `deathmode` (`killall`, `com`, or `neverend`), `tweakdefs`, `tweakunits` (base64 strings), and `modoptions` (extra non-reserved `key: value` modoptions). Setting parallel capacity to zero stops dispatch of additional games while active games finish. Use `set_parallel_games` with a positive capacity to resume dispatch.
 
 ### Run experiments
 
@@ -88,6 +88,29 @@ Use these read-only tools to analyze both played BAR `.sdfz` demos (`<bar_root>/
 - `compare_replay_cohorts`: Runs `summarize_replays` on two filter objects (`cohort_a` and `cohort_b`, each with a `label`) and returns `deltas_b_minus_a`.
 - `analyze_match_timeline`: Downsamples a single match (`run_id`) or demo (`replay_file`) into interval buckets with rates (`metal_per_s`, `damage_per_s`), ratios (`metal_excess_pct`, `damage_efficiency`, `unit_kd`), automatic `turning_points` (`metal_lead_change`, `damage_lead_change`, `eco_stall`, `excess_spike`, `combat_spike`), and noise-filtered `diagnostics`.
 - `search_match_logs`: Searches and deduplicates `infolog.txt` lines across up to 50 Studio matches using built-in presets (`ai_errors`, `ai_events`, `tactical`, `engine_errors`, `gameover`) or a regex `pattern`.
+- `audit_match`: Runs the structured match health audit (teammate eco balance, idle nanos, spawn drift, reclaim, etc.) for a Studio `run_id`.
+
+### Direct Standalone MCP (`app/direct_mcp.py`, no Studio HTTP server required)
+
+For fast agent workflows (such as Gemini / Antigravity) without launching the Studio web UI, configure `app/direct_mcp.py` in `~/.gemini/config/mcp_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "bar-ai": {
+      "command": "python",
+      "args": ["-m", "app.direct_mcp", "--repo", "C:/path/to/bar-ai"]
+    }
+  }
+}
+```
+
+In addition to all replay analysis tools (including `audit_match`) and match/experiment queue controls (`skip_smoke`, per-player `handicap`, `ai.json` parameter sweeps), `direct_mcp.py` exposes:
+
+- `sync_profile_file`: Copies a config/script file (default `config/ai.json`) across sibling profiles while preserving identity keys (`profile_name`).
+- `build_and_install_rust_ai`: Runs local Cargo build (`fast=True` uses `opt-level=2`, no LTO, separate cache), installs the DLL into BAR, prunes old build logs, and syncs the Studio content cache.
+- `pin_champion`, `unpin_champion`, `list_pinned_champions`: Pins a managed installed version so subsequent installs preserve it for paired Champion vs. Challenger self-play.
+- `prune_match_history`: Caps `data/studio-matches/` history and orphan match/smoke directories when idle.
 
 ### Standalone Replay Analysis MCP & CLI (without Studio running)
 

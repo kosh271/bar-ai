@@ -419,6 +419,15 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     ))
                 except Exception as error:
                     return self._handle_error(error)
+            if parsed.path == "/api/analysis/audit":
+                try:
+                    query = self._query_fields(parsed.query, "run_id")
+                    return self._json(200, replay_analysis.audit_match_health(
+                        self.server.match_service.root,
+                        run_id=query["run_id"],
+                    ))
+                except Exception as error:
+                    return self._handle_error(error)
             if parsed.path == "/api/match/presets" and not parsed.query:
                 return self._json(200, {"presets": match_presets.list_match_presets()})
             if parsed.path == "/api/match/history":
@@ -1476,10 +1485,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         action = payload["action"]
         if action == "enable" and payload.keys() == fields:
             cpp_workspace.enable(project)
-        elif action == "build" and fields <= payload.keys() <= fields | {"restart"}:
+        elif action == "build" and fields <= payload.keys() <= fields | {"restart", "fast"}:
             restart = self._string(payload["restart"], "restart") if "restart" in payload else ""
+            fast = payload.get("fast", False)
+            if type(fast) is not bool:
+                raise ValueError("fast must be a boolean.")
             self.server.runtime_builds.start_cpp(project, self.server.begin_request, self.server.end_request,
-                                                 restart=restart)
+                                                 restart=restart, fast=fast)
         elif selected and action == "save" and payload.keys() == fields | {"path", "sha256", "text"}:
             relative = self._string(payload["path"], "path")
             revision = self._string(payload["sha256"], "sha256")

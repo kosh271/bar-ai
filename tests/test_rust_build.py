@@ -371,6 +371,41 @@ class RustBuildTest(unittest.TestCase):
         self.assertIn("--offline", args2)
         self.assertNotIn("recoil_ai_sdk", cargo_toml2)
 
+    def test_fast_build_adds_release_fast_cargo_flags(self):
+        prereqs = {
+            "ready": True, "legacy_ready": True, "engine": rust_build.ENGINE,
+            "toolchain": "rust", "target": "x86_64-pc-windows-msvc", "cross_target": "",
+            "rustc_version": "rustc 1.93.1", "message": "Rust ready",
+        }
+        dll_bytes = b"fast rust dll"
+        captured_args = []
+
+        def run(args, _log, _stop, _deadline, *, capture=None, capture_limit=0, env=None, cwd=None):
+            captured_args.append(args)
+            target_dir = Path(env["CARGO_TARGET_DIR"])
+            built = target_dir / "release" / "skirmish_ai.dll"
+            built.parent.mkdir(parents=True, exist_ok=True)
+            built.write_bytes(dll_bytes)
+            capture.write_text(json.dumps({
+                "reason": "compiler-artifact",
+                "target": {"crate_types": ["cdylib"]},
+                "filenames": [str(built)],
+            }) + "\n", encoding="utf-8")
+            return 0
+
+        with (
+            patch("app.rust_build.prerequisites", return_value=prereqs),
+            patch("app.native_build._run", side_effect=run),
+            patch("app.native_runtime.validate_dll"),
+        ):
+            receipt = rust_build.build(self.runtime, self.dll, self.log, stop=self.stop, fast=True)
+
+        args = captured_args[0]
+        self.assertIn("profile.release.lto=false", args)
+        self.assertIn("profile.release.codegen-units=16", args)
+        self.assertIn("profile.release.opt-level=2", args)
+        self.assertEqual(receipt["build_type"], "ReleaseFast")
+
 
 if __name__ == "__main__":
     unittest.main()

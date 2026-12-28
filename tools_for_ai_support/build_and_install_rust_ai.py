@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -31,7 +32,9 @@ def _build_rust(
     project: Path,
     build_root: Path,
     log_path: Path,
-) -> native_runtime.Runtime:
+    *,
+    fast: bool = False,
+) -> tuple[native_runtime.Runtime, float]:
     build_root.mkdir(parents=True, exist_ok=True)
     if projects._is_link(build_root):
         raise projects.ProjectError(f"Native build storage cannot be a link: {build_root}")
@@ -54,15 +57,19 @@ def _build_rust(
             source_revision=source_revision,
         )
         output = scratch / "built.dll"
-        print(f"Building {project.name} Rust DLL via local Cargo (log: {log_path})...", flush=True)
+        mode_label = "fast (opt-level=2, no LTO)" if fast else "release"
+        print(f"Building {project.name} Rust DLL [{mode_label}] via local Cargo (log: {log_path})...", flush=True)
+        started = time.monotonic()
+        cache_name = "shared-fast" if fast else "shared"
         try:
             receipt = rust_build.build(
                 source_runtime,
                 output,
                 log_path,
                 stop=threading.Event(),
-                target_cache=build_root / "rust-target" / "shared",
+                target_cache=build_root / "rust-target" / cache_name,
                 stage_dir=build_root / "rust-stage" / project.name,
+                fast=fast,
             )
         except (projects.ProjectError, native_build.BuildCancelled, native_build.BuildError, OSError) as error:
             tail = _tail_lines(log_path)
@@ -70,6 +77,7 @@ def _build_rust(
                 print("--- Build log tail ---", file=sys.stderr)
                 print(tail, file=sys.stderr)
             raise error
+        elapsed = time.monotonic() - started
 
         receipt["source_kind"] = native_runtime.RUST_SOURCE_KIND
         completed = native_runtime.create_bundle(
@@ -86,15 +94,37 @@ def _build_rust(
         updated = native_runtime.attached(project)
         if updated is None:
             raise projects.ProjectError("Built native runtime could not be attached to the project.")
-        return updated
+        return updated, elapsed
+
+
+def _prune_build_logs(build_root: Path, project_name: str, keep_logs: int) -> int:
+    if keep_logs < 1:
+        return 0
+    logs = sorted(
+        build_root.glob(f"cli-{project_name}-rust-*.log"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    removed = 0
+    for old in logs[keep_logs:]:
+        try:
+            old.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build a Rust Studio AI project, install into BAR, and sync cache.")
     parser.add_argument("project", help="Studio project folder / short name (e.g. Zathras).")
+    parser.add_argument("--fast", action="store_true", help="Fast inner-loop build (opt-level=2, no LTO, 16 codegen units).")
+    parser.add_argument("--keep-logs", type=int, default=5, help="Keep only the newest N build logs (default 5).")
     parser.add_argument("--no-sync-presets", action="store_true", help="Do not update optionsPresets.json.")
     parser.add_argument("--allow-confirm", action="store_true", help="Allow overwriting modified/unmanaged AI files.")
     args = parser.parse_args(argv)
+    if args.keep_logs < 1:
+        parser.error("--keep-logs must be >= 1")
 
     project = projects.project_path(REPO_ROOT / "projects", args.project)
     loaded = settings.load_settings(REPO_ROOT / "data" / "settings.json")
@@ -112,7 +142,8 @@ def main(argv: list[str] | None = None) -> int:
     build_root = REPO_ROOT / "data" / "native-builds"
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     log_path = build_root / f"cli-{project.name}-rust-{timestamp}.log"
-    runtime = _build_rust(project, build_root, log_path)
+    runtime, elapsed = _build_rust(project, build_root, log_path, fast=args.fast)
+    _prune_build_logs(build_root, project.name, args.keep_logs)
 
     def confirm(msg: str) -> bool:
         if args.allow_confirm:
@@ -132,11 +163,14 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Project:   {project.name}")
     print(f"Engine:    {engine}")
     print(f"Version:   {version}")
+    print(f"BuildTime: {elapsed:.1f}s ({'fast' if args.fast else 'release'})")
     print(f"SourceSHA: {runtime.source_sha256}")
     print(f"DLL SHA:   {runtime.dll_sha256}")
     print(f"Installed: {res.path} (changed={res.changed})")
     print(f"Status:    {status['status']} - {status['message']}")
     print(f"Synced:    {synced}")
+    if status.get("pinned_versions"):
+        print(f"Pinned:    {', '.join(status['pinned_versions'])}")
     if updated_presets:
         print(f"Presets:   updated {', '.join(updated_presets)}")
     if res.removed_versions:

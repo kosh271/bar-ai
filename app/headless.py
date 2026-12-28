@@ -44,6 +44,7 @@ class Player:
     faction: str
     ally: int
     name: str = ""
+    handicap: int = 0
 
 
 @dataclass(frozen=True)
@@ -337,10 +338,15 @@ def build_script(map_name: str, game: str, players: list[Player], minutes: int, 
         if player.profile:
             ai["OPTIONS"] = {"profile": _value(player.profile)}
         lines.append(_section(f"AI{number}", ai))
-        lines.append(_section(f"TEAM{number}", {
+        if type(player.handicap) is not int or not 0 <= player.handicap <= 100:
+            raise MatchError("Player handicap must be an integer between 0 and 100.")
+        team_fields: dict[str, str | int] = {
             "TeamLeader": 0, "AllyTeam": player.ally, "Side": _value(player.faction),
             "RGBColor": "0.2 0.4 1" if player.ally == 0 else "1 0.2 0.2",
-        }))
+        }
+        if player.handicap > 0:
+            team_fields["Handicap"] = player.handicap
+        lines.append(_section(f"TEAM{number}", team_fields))
     for ally in (0, 1):
         ally_fields: dict[str, int | float] = {"NumAllies": 0}
         if start_box in _START_BOX_RECTS:

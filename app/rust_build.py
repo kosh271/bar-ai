@@ -333,6 +333,7 @@ def build(
     stage_dir: Path | None = None,
     cargo_home: Path | None = None,
     offline: bool = False,
+    fast: bool = False,
 ) -> dict[str, str]:
     """Build a Rust SkirmishAI source bundle using local Cargo and publish a validated DLL."""
     deadline = time.monotonic() + BUILD_TIMEOUT
@@ -379,6 +380,12 @@ def build(
                 "--manifest-path", str(crate / "Cargo.toml"),
                 "--message-format=json-render-diagnostics",
             ]
+            if fast:
+                command.extend([
+                    "--config", "profile.release.lto=false",
+                    "--config", "profile.release.codegen-units=16",
+                    "--config", "profile.release.opt-level=2",
+                ])
             if (crate / "Cargo.lock").is_file():
                 command.append("--locked")
             if (crate / "vendor").is_dir():
@@ -391,7 +398,8 @@ def build(
                 command.append("--offline")
             if info.get("cross_target"):
                 command.extend(["--target", info["cross_target"]])
-            writer.write(f"Building Rust AI with {info.get('rustc_version') or 'local cargo'}.\n".encode("utf-8"))
+            label = "Rust AI (fast: opt-level=2, no LTO)" if fast else "Rust AI"
+            writer.write(f"Building {label} with {info.get('rustc_version') or 'local cargo'}.\n".encode("utf-8"))
             cargo_json = scratch / "cargo.jsonl"
             native_build._require(
                 native_build._run(
@@ -418,7 +426,7 @@ def build(
         "engine": ENGINE,
         "engine_revision": ENGINE_REVISION,
         "compiler_image": f"local:{info.get('rustc_version') or info.get('target') or 'cargo'}",
-        "build_type": "Release",
+        "build_type": "ReleaseFast" if fast else "Release",
         "source_sha256": runtime.source_sha256,
         "dll_sha256": digest,
     }

@@ -191,6 +191,76 @@ def _read_manifest(target: Path) -> dict:
     return info if isinstance(info, dict) else {}
 
 
+def _is_pinned(target: Path) -> bool:
+    return _read_manifest(target).get("pinned") is True
+
+
+def _write_manifest_atomic(target: Path, manifest: dict) -> None:
+    manifest_path = target / MANIFEST
+    if _link(target) or _link(manifest_path):
+        raise InstallationError(f"Installation metadata cannot be a link: {target}")
+    content = json.dumps(manifest, indent=2) + "\n"
+    temporary: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=target, prefix=".manifest-", delete=False
+        ) as file:
+            temporary = file.name
+            file.write(content)
+        os.replace(temporary, manifest_path)
+        temporary = None
+    finally:
+        if temporary is not None:
+            os.unlink(temporary)
+
+
+def list_pinned(data: Path, engine: str, short_name: str) -> tuple[str, ...]:
+    """Return sorted managed versions currently pinned as champions for short_name."""
+    parent, managed = _installed_targets(data, engine, short_name)
+    return tuple(sorted(version for version in managed if _is_pinned(parent / version)))
+
+
+def pin_version(
+    data: Path, engine: str, short_name: str, version: str, *, unpin_others: bool = False,
+) -> tuple[str, ...]:
+    """Pin a managed installed version so future installs preserve it alongside the active version."""
+    if not _VERSION.fullmatch(version):
+        raise InstallationError("Invalid AI installation version.")
+    parent, managed = _installed_targets(data, engine, short_name)
+    if version not in managed:
+        raise InstallationError(f"Managed AI version {short_name}:{version} is not installed for {engine}.")
+    target = parent / version
+    if not _unchanged(target):
+        raise InstallationError(f"Installed AI files have been modified; cannot pin {short_name}:{version}.")
+    manifest = _read_manifest(target)
+    if manifest.get("pinned") is not True:
+        manifest["pinned"] = True
+        _write_manifest_atomic(target, manifest)
+    if unpin_others:
+        for other in managed:
+            if other == version:
+                continue
+            other_target = parent / other
+            other_manifest = _read_manifest(other_target)
+            if other_manifest.pop("pinned", None) is not None:
+                _write_manifest_atomic(other_target, other_manifest)
+    return list_pinned(data, engine, short_name)
+
+
+def unpin_version(data: Path, engine: str, short_name: str, version: str) -> tuple[str, ...]:
+    """Remove the champion pin from a managed installed version."""
+    if not _VERSION.fullmatch(version):
+        raise InstallationError("Invalid AI installation version.")
+    parent, managed = _installed_targets(data, engine, short_name)
+    if version not in managed:
+        raise InstallationError(f"Managed AI version {short_name}:{version} is not installed for {engine}.")
+    target = parent / version
+    manifest = _read_manifest(target)
+    if manifest.pop("pinned", None) is not None:
+        _write_manifest_atomic(target, manifest)
+    return list_pinned(data, engine, short_name)
+
+
 def _managed(target: Path, short_name: str) -> bool:
     info = _read_manifest(target)
     return (info.get("owner") == OWNER and info.get("short_name") == short_name
@@ -284,10 +354,12 @@ def inspect_status(project: Path, data: Path, engine: str) -> dict[str, object]:
         _check_links(parent, parent / group.version)
     existing = [parent / group.version for group in groups if (parent / group.version).exists()]
     found_paths = [*existing, *(parent / key for key in managed if parent / key not in existing)]
+    pinned = {version for version in managed if _is_pinned(parent / version)}
     result: dict[str, object] = {
         "installed": bool(found_paths), "managed": bool(found_paths) and all(p.name in managed for p in found_paths),
         "target": str(target), "pending_profiles": pending,
         "deployments": [group.entry(short_name) for group in groups],
+        "pinned_versions": sorted(pinned),
     }
     if not groups:
         return {**result, "status": pending[0]["status"], "message": pending[0]["message"]}
@@ -311,10 +383,16 @@ def inspect_status(project: Path, data: Path, engine: str) -> dict[str, object]:
     except InstallationError as error:
         return {**result, "status": "modified_externally", "message": str(error)}
     try:
-        current = set(managed) == {group.version for group in groups} and old_lobby == new_lobby and all(
-            _hashes(parent / group.version) == _expected_hashes(project, stock, short_name, group)
-            and _read_manifest(parent / group.version).get("native", {}) == group.native
-            for group in groups
+        group_versions = {group.version for group in groups}
+        current = (
+            group_versions <= set(managed)
+            and (set(managed) - pinned) <= group_versions
+            and old_lobby == new_lobby
+            and all(
+                _hashes(parent / group.version) == _expected_hashes(project, stock, short_name, group)
+                and _read_manifest(parent / group.version).get("native", {}) == group.native
+                for group in groups
+            )
         )
     except ProjectError as error:
         raise InstallationError(str(error)) from error
@@ -324,7 +402,10 @@ def inspect_status(project: Path, data: Path, engine: str) -> dict[str, object]:
     return {**result, "status": "out_of_date", "message": "Saved project changes are not yet installed."}
 
 
-def _prepare(project: Path, stock: Path, target: Path, short_name: str, group: _Deployment) -> None:
+def _prepare(
+    project: Path, stock: Path, target: Path, short_name: str, group: _Deployment,
+    *, pinned_versions: set[str] | frozenset[str] = frozenset(),
+) -> None:
     dll, info_text, options_text = _package_inputs(stock, short_name, group)
     target.mkdir()
     shutil.copy2(dll, target / "SkirmishAI.dll")
@@ -340,6 +421,8 @@ def _prepare(project: Path, stock: Path, target: Path, short_name: str, group: _
     manifest: dict = {"owner": OWNER, "short_name": short_name, "files": files}
     if group.native:
         manifest.update(version=group.version, native=group.native)
+    if group.version in pinned_versions:
+        manifest["pinned"] = True
     (target / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
@@ -578,7 +661,10 @@ def _apply_versions(parent: Path, originals: dict[str, dict[str, str] | None],
             shutil.rmtree(temp)
 
 
-def install(project: Path, data: Path, engine: str, confirm: Callable[[str], bool]) -> InstallResult:
+def install(
+    project: Path, data: Path, engine: str, confirm: Callable[[str], bool],
+    *, keep_versions: tuple[str, ...] | list[str] = (),
+) -> InstallResult:
     short_name, name, default = _metadata(project)
     groups, pending = _deployments(project, name, default, engine)
     if not groups:
@@ -586,7 +672,9 @@ def install(project: Path, data: Path, engine: str, confirm: Callable[[str], boo
     stock, parent, managed = _targets(data, engine, short_name, allow_other=bool(pending or any(g.native for g in groups)))
     target = parent / next((group.version for group in groups if group.default == default), groups[0].version)
     wanted = {group.version: group for group in groups}
-    obsolete = tuple(version for version in managed if version not in wanted)
+    pinned = {version for version in managed if _is_pinned(parent / version)}
+    preserved = pinned | (set(keep_versions) & set(managed))
+    obsolete = tuple(version for version in managed if version not in wanted and version not in preserved)
     lobby = data / LOBBY_FILE
     _check_links(data, lobby)
     old_lobby = new_lobby = _read_lobby(lobby)
@@ -619,7 +707,7 @@ def install(project: Path, data: Path, engine: str, confirm: Callable[[str], boo
         try:
             for group in groups:
                 directory = temp / group.version
-                _prepare(project, stock, directory, short_name, group)
+                _prepare(project, stock, directory, short_name, group, pinned_versions=pinned)
                 staged[group.version] = directory
         except ProjectError as error:
             raise InstallationError(str(error)) from error

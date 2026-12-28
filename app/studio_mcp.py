@@ -179,6 +179,7 @@ def create_server(studio: StudioClient):
         profile: str = ""
         faction: Literal["Armada", "Cortex", "Legion", "Rotate", "Random"]
         ally: Literal[0, 1]
+        handicap: int = Field(default=0, ge=0, le=100)
 
     class MatchPlayer(Player):
         faction: FixedFaction
@@ -333,11 +334,14 @@ def create_server(studio: StudioClient):
                                               "path": path, "sha256": sha256, "text": text})
 
     @register_tool(annotations=changes_state)
-    def generate_ai_dll(project: str, restart: str | None = None) -> dict[str, Any]:
-        """Build from the open AI project's native source folder (cpp/ or rust/) and activate its DLL. Restart only with confirmation."""
-        payload = {"project": project, "action": "build"}
+    def generate_ai_dll(project: str, restart: str | None = None, fast: bool = False) -> dict[str, Any]:
+        """Build from the open AI project's native source folder (cpp/ or rust/) and activate its DLL.
+        Set fast=True for faster inner-loop Rust builds (opt-level=2, no LTO). Restart only with confirmation."""
+        payload: dict[str, Any] = {"project": project, "action": "build"}
         if restart is not None:
             payload["restart"] = restart
+        if fast:
+            payload["fast"] = True
         return studio.request(_SELECTED_CPP, payload)
 
     @register_tool(annotations=read_only)
@@ -482,18 +486,23 @@ def create_server(studio: StudioClient):
     @register_tool(annotations=starts_work)
     def start_test_match(game: str, map_name: str, players: list[MatchPlayer], game_minutes: int,
                          record_demo: bool = False, record_telemetry: bool = False,
+                         skip_smoke: bool = False,
                          parallel_games: int | None = None,
                          start_options: StartOptions | None = None,
                          series: BenchmarkSeries | None = None) -> dict[str, Any]:
         """Queue a headless test match with installed players. Each player needs short_name, version, profile,
-        faction (Armada, Cortex, or Legion), and ally (0 or 1). game_minutes is simulated game time.
-        Set record_telemetry=True to enable AI telemetry recording and live streaming (defaults to False).
+        faction (Armada, Cortex, or Legion), ally (0 or 1), and optional handicap (0..100). game_minutes is
+        simulated game time. Set skip_smoke=True to skip the 2-min pre-match smoke test after already verifying
+        the installed DLL version. Set record_telemetry=True to enable AI telemetry recording and live streaming.
         Supply series for repeated benchmark games, optional map and faction rotations, and swapped sides.
         If supplied, parallel_games changes the shared limit for concurrent games."""
         return _status(studio.request("/api/match/start", {
             **studio.installation(), "game": game, "map_name": map_name,
-            "players": [player.model_dump() for player in players],
-            "minutes": game_minutes, "skip_smoke": False, "record_demo": record_demo,
+            "players": [
+                player.model_dump(exclude={"handicap"} if player.handicap == 0 else set())
+                for player in players
+            ],
+            "minutes": game_minutes, "skip_smoke": skip_smoke, "record_demo": record_demo,
             "record_telemetry": record_telemetry,
             "parallel_games": parallel_games,
             "start_options": start_options.model_dump(exclude_none=True) if start_options else None,
@@ -525,7 +534,10 @@ def create_server(studio: StudioClient):
         Poll get_run_status for preparation errors, progress, and the experiment ID."""
         return _status(studio.request("/api/experiment/start", {
             **studio.installation(), "game": game, "maps": maps,
-            "players": [player.model_dump() for player in players],
+            "players": [
+                player.model_dump(exclude={"handicap"} if player.handicap == 0 else set())
+                for player in players
+            ],
             "minutes": game_minutes, "game_limit": game_limit, "seconds_limit": real_time_seconds,
             "mode": mode, "sweep": sweep.model_dump(exclude_none=True) if sweep else None, "seed": seed,
             "parallel_games": parallel_games,
@@ -678,6 +690,11 @@ def create_server(studio: StudioClient):
             if value is not None:
                 payload[key] = value
         return studio.request("/api/analysis/search-logs", payload)
+
+    @register_tool(annotations=read_only)
+    def audit_match(run_id: str) -> dict[str, Any]:
+        """Run the structured match health audit on a Studio headless match run ID."""
+        return studio.request("/api/analysis/audit", run_id=run_id)
 
     return mcp
 

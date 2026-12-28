@@ -873,11 +873,14 @@ class MatchService:
                 raise headless.MatchError("Each player must be an object.")
             short_name, version = player.get("short_name"), player.get("version")
             profile, faction, ally = player.get("profile"), player.get("faction"), player.get("ally")
+            handicap = player.get("handicap", 0)
             if (not isinstance(short_name, str) or not isinstance(version, str)
                     or not isinstance(profile, str) or not isinstance(faction, str)
                     or type(ally) is not int or ally not in (0, 1)
                     or faction not in _VALID_FACTIONS):
                 raise headless.MatchError("Invalid player fields or faction.")
+            if type(handicap) is not int or not 0 <= handicap <= 100:
+                raise headless.MatchError("Player handicap must be an integer between 0 and 100.")
             ais = [ai for ai in content["ais"] if ai["short_name"] == short_name and ai["version"] == version]
             if len(ais) != 1:
                 raise headless.MatchError(f"AI {short_name}:{version} is not uniquely installed.")
@@ -889,7 +892,7 @@ class MatchService:
             profiles = ais[0]["profiles"]
             if profile not in [item["key"] for item in profiles] and (profile or profiles):
                 raise headless.MatchError(f"Profile {profile!r} is not installed for {short_name}:{version}.")
-            match_players.append(headless.Player(short_name, version, profile, faction, ally, ais[0]["name"]))
+            match_players.append(headless.Player(short_name, version, profile, faction, ally, ais[0]["name"], handicap))
         if require_both_sides and {player.ally for player in match_players} != {0, 1}:
             raise headless.MatchError("At least one AI is required on each side.")
         return match_players

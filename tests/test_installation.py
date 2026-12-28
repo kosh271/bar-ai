@@ -468,6 +468,52 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(len(status["pending_profiles"]), 1)
         self.assertEqual(status["pending_profiles"][0]["status"], "build_required")
 
+    def test_champion_pinning_preserves_version_across_installs_and_status(self):
+        from app import native_runtime
+        from app.installation import list_pinned, pin_version, unpin_version
+
+        def attach_dll(payload: bytes) -> str:
+            with tempfile.TemporaryDirectory() as tmp:
+                dll = Path(tmp) / "SkirmishAI.dll"
+                dll.write_bytes(payload)
+                with patch("app.native_runtime.validate_dll"):
+                    bundle = native_runtime.create_bundle(
+                        Path(tmp) / "bundle",
+                        engine=self.engine,
+                        recipe=native_runtime.RUST_WINDOWS_X64,
+                        dll=dll,
+                    )
+                    native_runtime.set_runtime(self.project, bundle.path)
+                    return f"1-{bundle.dll_sha256[:16]}"
+
+        with patch("app.native_runtime.validate_dll"):
+            v1 = attach_dll(b"champion-dll-v1")
+            res1 = install(self.project, self.data, self.engine, lambda _msg: True)
+            self.assertEqual(res1.entries[0]["version"], v1)
+
+            pinned = pin_version(self.data, self.engine, self.project.name, v1)
+            self.assertEqual(pinned, (v1,))
+            self.assertEqual(list_pinned(self.data, self.engine, self.project.name), (v1,))
+
+            v2 = attach_dll(b"challenger-dll-v2")
+            self.assertNotEqual(v1, v2)
+            res2 = install(self.project, self.data, self.engine, lambda _msg: True)
+            self.assertEqual(res2.entries[0]["version"], v2)
+            self.assertEqual(res2.removed_versions, ())
+            parent = self.data / "engine" / self.engine / "AI" / "Skirmish" / self.project.name
+            self.assertTrue((parent / v1).is_dir())
+            self.assertTrue((parent / v2).is_dir())
+
+            status = inspect_status(self.project, self.data, self.engine)
+            self.assertEqual(status["status"], "up_to_date")
+            self.assertEqual(status["pinned_versions"], [v1])
+
+            unpinned = unpin_version(self.data, self.engine, self.project.name, v1)
+            self.assertEqual(unpinned, ())
+            res3 = install(self.project, self.data, self.engine, lambda _msg: True)
+            self.assertEqual(res3.removed_versions, (v1,))
+            self.assertFalse((parent / v1).exists())
+
 
 if __name__ == "__main__":
     unittest.main()
