@@ -344,12 +344,58 @@ function workspaceSelection(project, profile) {
         entry?.profiles.find(p => p.key === entry.default_profile)?.key || entry?.profiles[0]?.key || "";
     return {project: entry?.key || "", profile: next};
 }
+const SHARED_PAGES = new Set(["projects", "runtime", "import", "manage", "match", "experiments", "replays", "telemetry"]);
+const DEFAULT_DESIGN_NAV_ITEMS = [
+    {page: "overview", icon: "◫", label: "Overview"},
+    {page: "opening", icon: "◷", label: "Opening"},
+    {page: "production", icon: "▦", label: "Production"},
+    {page: "economy", icon: "◈", label: "Economy"},
+    {page: "defense", icon: "◇", label: "Defense"},
+    {page: "combat", icon: "⌁", label: "Combat & response"},
+    {page: "units", icon: "⬡", label: "Unit behavior"},
+    {page: "placement", icon: "▧", label: "Building placement"},
+    {page: "advanced", icon: "⚙", label: "All files"},
+];
+function activeDesignUi() {
+    return selectedProject()?.design_ui || "";
+}
+function getPageEntry(page) {
+    return pages[page] || window.StudioCustomDesign?.getPageMeta(page) || ["Workspace", "", "◈"];
+}
+function getPageGuide(page) {
+    return window.StudioGuides[page] || window.StudioCustomDesign?.getGuide(page) || {
+        intro: "", brief: [], detail: [], glossary: []
+    };
+}
+function syncDesignNavigation() {
+    const container = $("design-nav-items");
+    if (!container) return;
+    const designUi = activeDesignUi();
+    const customItems = window.StudioCustomDesign?.designNavItems(designUi);
+    const items = customItems || DEFAULT_DESIGN_NAV_ITEMS;
+    container.replaceChildren(...items.map(item => {
+        const b = element("button");
+        b.type = "button";
+        b.dataset.page = item.page;
+        b.append(element("span", "", item.icon), " " + item.label);
+        b.addEventListener("click", () => navigate(item.page));
+        return b;
+    }));
+    if (window.StudioCustomDesign) {
+        const resolved = window.StudioCustomDesign.resolvePageForProject(state.page, designUi, SHARED_PAGES);
+        if (resolved !== state.page) {
+            state.page = resolved;
+            state.lastEditorPage = resolved;
+        }
+    }
+}
 function selectWorkspace(project, profile) {
     ({project: state.project, profile: state.profile} = workspaceSelection(project, profile));
     const projectInfo = selectedProject();
     selectOptions($("project"), state.projects.map(p => [p.key, p.name]), state.project);
     selectOptions($("profile"), (projectInfo?.profiles || []).map(p => [p.key, p.name]), state.profile);
     $("clone").disabled = !state.profile;
+    syncDesignNavigation();
 }
 let profileRequest = 0;
 async function loadProfile(nextProfile, project = state.project) {
@@ -391,8 +437,8 @@ function baselineLabel(file, label) {
     return file?.baselineChanged ? label + " · Modified from baseline" : label;
 }
 function header(page) {
-    const [title] = pages[page], head = element("div", "heading"), left = element("div");
-    const guide = window.StudioGuides[page];
+    const [title] = getPageEntry(page), head = element("div", "heading"), left = element("div");
+    const guide = getPageGuide(page);
     left.append(element("div", "eyebrow", "Strategy workshop"), element("h1", "", title),
         element("p", "lead", guide.intro));
     const actions = element("div", "row guide-actions");
@@ -404,7 +450,7 @@ function header(page) {
     head.append(left); return head;
 }
 function showGuide(page, inDepth) {
-    const guide = window.StudioGuides[page];
+    const guide = getPageGuide(page);
     const body = element("article", "section-guide");
     if (inDepth) {
         for (const [title, explanation] of guide.detail) {
@@ -420,7 +466,7 @@ function showGuide(page, inDepth) {
         for (const step of guide.brief) steps.append(distanceCopy("li", "", step));
         body.append(steps);
     }
-    showDialog(pages[page][0] + " · " + (inDepth ? "In-depth guide" : "Brief guide"), body);
+    showDialog(getPageEntry(page)[0] + " · " + (inDepth ? "In-depth guide" : "Brief guide"), body);
     $("dialog").querySelector(".dialog-inner").scrollTop = 0;
 }
 function showDialog(title, content) {
@@ -4733,7 +4779,9 @@ function navigate(page) {
     if (state.page === "telemetry" && page !== "telemetry" && typeof window.stopTelemetryLivePolling === "function") {
         window.stopTelemetryLivePolling();
     }
-    if (EDITOR_PAGES.has(page)) state.lastEditorPage = page;
+    if (EDITOR_PAGES.has(page) || window.StudioCustomDesign?.isDesignPage(page, activeDesignUi())) {
+        state.lastEditorPage = page;
+    }
     state.page = page;
     render();
     if (page === "match") {
@@ -4743,7 +4791,7 @@ function navigate(page) {
     if (page === "experiments") loadExperimentHistory(true);
 }
 function render() {
-    $("breadcrumb").textContent = pages[state.page][0];
+    $("breadcrumb").textContent = getPageEntry(state.page)[0];
     document.querySelectorAll("#navigation button[data-page]").forEach(b => {
         b.classList.toggle("active", b.dataset.page === state.page);
         if (b.dataset.page === state.page) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
@@ -4796,6 +4844,26 @@ function render() {
         target.append(empty); return;
     }
     try {
+        const customHandled = window.StudioCustomDesign?.renderPage(state.page, target, {
+            project: selectedProject(),
+            profile: selectedProject()?.profiles.find(p => p.key === state.profile) || null,
+            profileKey: state.profile,
+            files: state.files,
+            find,
+            assign,
+            status,
+            api,
+            notice,
+            button,
+            navigate,
+            validate: () => showValidation(C.validateProfile(state.files, state.catalog)),
+            saveAndInstall: (thenTest = false) => saveAndInstall({thenTest: Boolean(thenTest)}),
+            cloneProject,
+            legacyNativeBanner: () => legacyNativeBanner(selectedProject()),
+            setActiveFile: path => { state.file = path; },
+            renderAdvanced: advanced,
+        });
+        if (customHandled) return;
         if (state.page === "overview") overview(target);
         else if (state.page === "opening") opening(target);
         else if (state.page === "advanced") advanced(target);
@@ -4947,7 +5015,7 @@ async function saveAndInstall({thenTest = false} = {}) {
             : `${title} is already installed and up to date.`;
         message(msg);
         if (thenTest) navigate("match");
-        else if (["match", "overview", "manage", "projects", "runtime"].includes(state.page)) render();
+        else if (["match", "overview", "zathras_overview", "manage", "projects", "runtime"].includes(state.page)) render();
     } catch (error) {
         message("Save & install failed: " + errorText(error), true);
     } finally {
@@ -6082,9 +6150,26 @@ function projectsView(target) {
 
     const settingsPanel = element("section", "panel workspace-manager");
     const [projectLabel, projectName] = textInput("Project display name", project.name);
+    const designUiLabel = element("label", "field", "Design workspace");
+    const designUiSelect = element("select");
+    const designUiOptions = window.StudioCustomDesign?.listOptions() || [{value: "", label: "Default (BARbarIAn)"}];
+    designUiSelect.replaceChildren(...designUiOptions.map(opt => {
+        const option = element("option", "", opt.label);
+        option.value = opt.value;
+        option.selected = opt.value === (project.design_ui || "");
+        return option;
+    }));
+    designUiLabel.append(designUiSelect);
     const projectFeedback = workspaceFeedback();
     const projectActions = element("div", "workspace-manager-actions workspace-project-actions");
     let projectHeading = null;
+    const applyDesignUi = button("Apply design workspace", event => {
+        const nextDesignUi = designUiSelect.value;
+        change(event, "set_design_ui", {design_ui: nextDesignUi}, "Design workspace updated.", projectFeedback, result => {
+            project.design_ui = result?.design_ui || "";
+            syncDesignNavigation();
+        });
+    }, "button");
     const renameProject = button("Rename project", event => {
         const name = projectName.value.trim();
         change(event, "rename_project", {name}, "Project renamed.", projectFeedback, () => {
@@ -6100,8 +6185,8 @@ function projectsView(target) {
             change(event, "delete_project", {confirm: true}, "Project deleted.", projectFeedback);
         }
     }, "button danger");
-    projectActions.append(renameProject, deleteProject);
-    settingsPanel.append(element("h2", "", "Project settings"), projectLabel, projectActions, projectFeedback);
+    projectActions.append(renameProject, applyDesignUi, deleteProject);
+    settingsPanel.append(element("h2", "", "Project settings"), projectLabel, designUiLabel, projectActions, projectFeedback);
     target.append(settingsPanel);
 
     const profilesPanel = element("section", "panel workspace-manager");
@@ -6808,7 +6893,7 @@ function legacyNativeDialog(project, {noticeText = "", createdProject = null} = 
         state.dismissedLegacyNative.add(project.key);
         legacyNativeDialogProject = "";
         $("dialog").close();
-        if (state.page === "overview") render();
+        if (state.page === "overview" || state.page === "zathras_overview") render();
     });
     footer.append(dismiss);
 
@@ -7027,7 +7112,7 @@ $("dialog").addEventListener("close", () => {
     if (legacyNativeDialogProject) {
         state.dismissedLegacyNative.add(legacyNativeDialogProject);
         legacyNativeDialogProject = "";
-        if (state.page === "overview") render();
+        if (state.page === "overview" || state.page === "zathras_overview") render();
     }
 });
 $("new-project").addEventListener("click", () => createProject());

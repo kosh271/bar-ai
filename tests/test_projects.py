@@ -394,6 +394,44 @@ class ProjectTests(unittest.TestCase):
                 project_archive.load(destination, archive)
         self.assertEqual(list(destination.iterdir()), [])
 
+    def test_design_ui_metadata_validation_and_persistence(self):
+        project = create_project(self.projects, "Custom UI", self.stock)
+        # Omitted when unset
+        self.assertNotIn("design_ui", projects.project_metadata(project))
+
+        # Valid key persists across rename and default profile change
+        self.assertEqual(projects.set_design_ui(project, "  Zathras  "), "zathras")
+        self.assertEqual(projects.project_metadata(project)["design_ui"], "zathras")
+        projects.rename_project(project, "Custom UI Two")
+        self.assertEqual(projects.project_metadata(project)["design_ui"], "zathras")
+        second = clone_profile(project, "Alt", "hard")
+        projects.set_default_profile(project, second.name)
+        self.assertEqual(projects.project_metadata(project)["design_ui"], "zathras")
+
+        # Clearing removes key from project.json
+        self.assertEqual(projects.set_design_ui(project, ""), "")
+        self.assertNotIn("design_ui", projects.project_metadata(project))
+
+        # Invalid keys rejected
+        for bad in ("bad/key", "UPPER CASE", "-leading", "a" * 33):
+            with self.assertRaisesRegex(ProjectError, "design_ui"):
+                projects.set_design_ui(project, bad)
+
+        # Empty/null on disk is treated as unset
+        meta_path = project / "project.json"
+        for value in ("", None):
+            data = json.loads(meta_path.read_text(encoding="utf-8"))
+            data["design_ui"] = value
+            meta_path.write_text(json.dumps(data), encoding="utf-8")
+            self.assertNotIn("design_ui", projects.project_metadata(project))
+
+        # Corrupt value on disk raises ProjectError
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        data["design_ui"] = "../escape"
+        meta_path.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaisesRegex(ProjectError, "Invalid design_ui"):
+            projects.project_metadata(project)
+
 
 if __name__ == "__main__":
     unittest.main()

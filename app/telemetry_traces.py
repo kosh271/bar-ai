@@ -725,7 +725,7 @@ def _detect_anomalies(
             sf = int(snap.get("frame", 0))
             for u in snap.get("units", []):
                 uid = u.get("id")
-                if not isinstance(uid, int) or u.get("role") != "combat":
+                if not isinstance(uid, int) or u.get("role") != "combat" or not u.get("ready", True):
                     continue
                 hp = u.get("hp")
                 max_hp = u.get("max_hp")

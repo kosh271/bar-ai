@@ -2288,6 +2288,34 @@ class StudioInstallSeriesHistoryTests(unittest.TestCase):
         self.assertEqual(self._request(endpoint, method="POST", body={"all": True})[:2], (200, {"removed": 1, "removed_artifacts": []}))
         self.assertEqual(service.history(), [])
 
+    def test_project_design_ui_manage_and_state_payload(self):
+        status, state_before = self._request("/api/state")
+        self.assertEqual(status, 200)
+        entry = next(p for p in state_before["projects"] if p["key"] == "ExampleAI")
+        self.assertEqual(entry["design_ui"], "")
+
+        status, res = self._request("/api/project/manage", method="POST", body={
+            "project": "ExampleAI", "action": "set_design_ui", "design_ui": "zathras",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(res, {"project": "ExampleAI", "design_ui": "zathras"})
+
+        status, state_after = self._request("/api/state")
+        self.assertEqual(status, 200)
+        entry = next(p for p in state_after["projects"] if p["key"] == "ExampleAI")
+        self.assertEqual(entry["design_ui"], "zathras")
+
+        status, bad = self._request("/api/project/manage", method="POST", body={
+            "project": "ExampleAI", "action": "set_design_ui", "design_ui": "bad/value",
+        })
+        self.assertEqual(status, 400, bad)
+
+        status, cleared = self._request("/api/project/manage", method="POST", body={
+            "project": "ExampleAI", "action": "set_design_ui", "design_ui": "",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(cleared, {"project": "ExampleAI", "design_ui": ""})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,6 +21,7 @@ _DEVICES = {"CON", "PRN", "AUX", "NUL"} | {
     f"{prefix}{number}" for prefix in ("COM", "LPT") for number in range(1, 10)
 }
 _RESERVED_PATH = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\..*)?\Z", re.I)
+_DESIGN_UI = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 MAX_WORKSPACE_FILE_BYTES = 8 * 1024 * 1024
 MAX_WORKSPACE_BYTES = 64 * 1024 * 1024
 MAX_WORKSPACE_ENTRIES = 5000
@@ -110,6 +111,14 @@ def _read_metadata(path: Path, fields: tuple[str, ...]) -> dict[str, str]:
                 or not re.fullmatch(r"[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*", key) or key.upper() in _DEVICES):
             raise ProjectError(f"Invalid in-game profile key: {path}")
         result["game_key"] = key
+    if path.name == "project.json" and "design_ui" in value:
+        design_ui = value["design_ui"]
+        if design_ui is None or design_ui == "":
+            pass
+        elif not isinstance(design_ui, str) or not _DESIGN_UI.fullmatch(design_ui):
+            raise ProjectError(f"Invalid design_ui metadata: {path}")
+        else:
+            result["design_ui"] = design_ui
     try:
         for text in result.values():
             text.encode("utf-8")
@@ -510,6 +519,22 @@ def set_default_profile(project: Path, profile_key: str) -> None:
         raise ProjectError("Profile metadata cannot be a link.")
     _read_metadata(metadata, ("name",))
     _replace_metadata(project / "project.json", {**project_metadata(project), "default_profile": profile_key})
+
+
+def set_design_ui(project: Path, design_ui: str) -> str:
+    """Set or clear the optional per-project custom Design workspace key."""
+    if not isinstance(design_ui, str):
+        raise ProjectError("Design workspace key must be a string.")
+    normalized = design_ui.strip().lower()
+    if normalized and not _DESIGN_UI.fullmatch(normalized):
+        raise ProjectError("Invalid design_ui key. Use lowercase letters, digits, '-' or '_'.")
+    metadata = project_metadata(project)
+    if normalized:
+        metadata["design_ui"] = normalized
+    else:
+        metadata.pop("design_ui", None)
+    _replace_metadata(project / "project.json", metadata)
+    return normalized
 
 
 def _delete_tree(path: Path) -> None:

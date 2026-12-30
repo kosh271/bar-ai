@@ -23,7 +23,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 from . import (
-    cpp_workspace, discovery, game_sources, installation, legacy_native, match_presets, native_build,
+    cpp_workspace, discovery, game_sources, installation, legacy_native, map_bench, match_presets, native_build,
     native_runtime, profile_exchange, profile_text, project_archive, project_history, projects,
     replay_analysis, rust_build, rust_workspace, unit_icons,
 )
@@ -304,6 +304,86 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     return self._json(200, {"id": fields["id"], "trace": load_trace(path)})
                 except FileNotFoundError as error:
                     return self._error(404, str(error))
+                except Exception as error:
+                    return self._handle_error(error)
+            if parsed.path == "/api/map-bench/maps":
+                try:
+                    fields = self._query_fields(parsed.query, "project")
+                    project_dir = self._project(fields["project"])
+                    configured = load_settings(self.server.settings_path)
+                    cached = None
+                    installed_ready = False
+                    if configured is not None:
+                        try:
+                            cached = self.server.match_service.cached_content(configured.bar_root, configured.engine)
+                        except (MatchError, OSError):
+                            cached = None
+                        try:
+                            st = self._install_status(project_dir.name)
+                            installed_ready = bool(st.get("installed"))
+                        except Exception:
+                            installed_ready = False
+                    return self._json(200, map_bench.list_maps(
+                        self.server.settings_path.parent,
+                        project_dir,
+                        cached,
+                        bar_configured=configured is not None,
+                        installed_ready=installed_ready,
+                    ))
+                except Exception as error:
+                    return self._handle_error(error)
+            if parsed.path == "/api/map-bench/assets":
+                try:
+                    query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+                    if not {"map"} <= set(query) <= {"map", "force"} or any(len(v) != 1 for v in query.values()):
+                        raise ValueError("Provide map name and optional force flag.")
+                    map_name = self._string(query["map"][0], "map")
+                    force = query.get("force", ["0"])[0] in {"1", "true"}
+                    configured = load_settings(self.server.settings_path)
+                    if configured is None:
+                        raise map_bench.MapBenchError("Configure your BAR installation in Test match first.")
+                    assets = map_bench.ensure_map_assets(
+                        self.server.settings_path.parent,
+                        self.server.match_service.local_data,
+                        configured.bar_root,
+                        configured.engine,
+                        map_name,
+                        force=force,
+                    )
+                    encoded_map = urllib.parse.quote(map_name, safe="")
+                    return self._json(200, {
+                        **assets,
+                        "minimap_url": f"/api/map-bench/image?map={encoded_map}&kind=minimap",
+                        "heightmap_url": f"/api/map-bench/image?map={encoded_map}&kind=heightmap",
+                    })
+                except Exception as error:
+                    return self._handle_error(error)
+            if parsed.path == "/api/map-bench/image":
+                try:
+                    fields = self._query_fields(parsed.query, "map", "kind")
+                    image = map_bench.read_map_image(
+                        self.server.settings_path.parent, fields["map"], fields["kind"],
+                    )
+                    return self._send(200, image, "image/png")
+                except FileNotFoundError as error:
+                    return self._error(404, str(error))
+                except Exception as error:
+                    return self._handle_error(error)
+            if parsed.path == "/api/map-bench/survey":
+                try:
+                    fields = self._query_fields(parsed.query, "project", "map")
+                    project_dir = self._project(fields["project"])
+                    dll_sha = map_bench.current_project_dll_sha256(project_dir)
+                    return self._json(200, map_bench.load_cached_survey(
+                        self.server.settings_path.parent, fields["map"], dll_sha,
+                    ))
+                except Exception as error:
+                    return self._handle_error(error)
+            if parsed.path == "/api/map-bench/annotations":
+                try:
+                    fields = self._query_fields(parsed.query, "project", "map")
+                    project_dir = self._project(fields["project"])
+                    return self._json(200, map_bench.load_annotations(project_dir, fields["map"]))
                 except Exception as error:
                     return self._handle_error(error)
             if parsed.path == "/api/telemetry/live/instances":
@@ -625,6 +705,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             "/api/analysis/summarize", "/api/analysis/compare", "/api/analysis/search-logs",
             "/api/telemetry/live/connect", "/api/telemetry/live/disconnect", "/api/telemetry/live/save",
             "/api/telemetry/trace/delete",
+            "/api/map-bench/survey", "/api/map-bench/annotations",
         }:
             return self._error(404, "Unknown API endpoint.")
         try:
@@ -985,6 +1066,33 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 return self._json(200, replay_analysis.search_match_logs(
                     self.server.match_service.root, **payload,
                 ))
+            if parsed.path == "/api/map-bench/survey":
+                self._require_fields(payload, ("project", "map_name"))
+                project_dir = self._project(self._string(payload["project"], "project"))
+                profile_key = str(payload.get("profile") or "").strip()
+                map_name = self._string(payload["map_name"], "map_name")
+                configured = load_settings(self.server.settings_path)
+                if configured is None:
+                    raise map_bench.MapBenchError("Configure your BAR installation in Test match first.")
+                cached = self.server.match_service.cached_content(configured.bar_root, configured.engine)
+                return self._json(200, map_bench.generate_t0_survey(
+                    self.server.settings_path.parent,
+                    self.server.match_service.local_data,
+                    project_dir,
+                    profile_key,
+                    configured.bar_root,
+                    configured.engine,
+                    map_name,
+                    cached,
+                ))
+            if parsed.path == "/api/map-bench/annotations":
+                self._require_fields(payload, ("project", "map_name", "annotations"))
+                project_dir = self._project(self._string(payload["project"], "project"))
+                map_name = self._string(payload["map_name"], "map_name")
+                with self.server.write_lock:
+                    return self._json(200, map_bench.save_annotations(
+                        project_dir, map_name, payload["annotations"],
+                    ))
             if parsed.path == "/api/match/cancel":
                 expected = self._string(payload["id"], "id") if "id" in payload else None
                 return self._json(200, self.server.match_service.cancel(expected))
@@ -1029,7 +1137,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_error(self, error: Exception) -> None:
         if isinstance(error, (projects.ProjectError, project_history.HistoryError, game_sources.GameSourceError, installation.InstallationError,
-                              discovery.DiscoveryError, SettingsError, MatchError,
+                              discovery.DiscoveryError, map_bench.MapBenchError, SettingsError, MatchError,
                               OSError, ValueError)):
             self._error(400, str(error)[:1000])
         elif isinstance(error, (KeyError, TypeError)):
@@ -1129,7 +1237,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             for key, name in projects.list_projects(root, issues=issues):
                 project = root / key
                 try:
-                    default = projects.project_metadata(project)["default_profile"]
+                    metadata = projects.project_metadata(project)
+                    default = metadata["default_profile"]
                     profiles = projects.list_profiles(project, issues=issues)
                     if default not in dict(profiles):
                         issues.append({"project": key, "profile": default, "message": "Default profile is unavailable."})
@@ -1140,6 +1249,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     "key": key,
                     "name": name,
                     "default_profile": default,
+                    "design_ui": metadata.get("design_ui", ""),
                     "profiles": [{"key": profile_key, "name": profile_name}
                                  for profile_key, profile_name in profiles],
                 }
@@ -1293,6 +1403,14 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         if action == "rename_project":
             projects.rename_project(project, self._string(payload.get("name"), "name"))
             return {"project": project.name}
+        if action == "set_design_ui":
+            raw_design_ui = payload.get("design_ui", "")
+            if raw_design_ui is None:
+                raw_design_ui = ""
+            if not isinstance(raw_design_ui, str) or "\x00" in raw_design_ui:
+                raise ValueError("design_ui must be a string.")
+            design_ui = projects.set_design_ui(project, raw_design_ui)
+            return {"project": project.name, "design_ui": design_ui}
         elif action == "create_profile":
             self._require_fields(payload, ("bar_root", "source", "name"))
             source = self._stock_source(payload)
