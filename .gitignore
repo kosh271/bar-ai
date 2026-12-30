@@ -51,3 +51,6 @@ reference/within-reason/
 old/
 bash.exe.stackdump
 screenshots
+
+# Leftover unittest temporary directories
+/tests/tmp*/
