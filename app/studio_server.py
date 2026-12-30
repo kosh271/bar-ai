@@ -179,6 +179,7 @@ class StudioServer(ThreadingHTTPServer):
             self._cancel_timer_locked("_client_expiry_timer")
             self._cancel_timer_locked("_shutdown_timer")
         try:
+            self.telemetry_live.close_all()
             if not self.runtime_builds.shutdown():
                 print("The native build did not finish shutting down. Check its build log.", file=sys.stderr)
             if not self.match_service.shutdown():

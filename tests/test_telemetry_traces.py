@@ -379,3 +379,134 @@ class TelemetryTraceTests(unittest.TestCase):
             status, disc = req("/api/telemetry/live/disconnect", method="POST", body={"session_id": sid})
             self.assertEqual(status, 200)
             self.assertTrue(disc["ok"])
+
+    def test_list_instances_prunes_stale_descriptors_and_handles_errors_and_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live_dir = Path(tmp) / "live"
+            live_dir.mkdir()
+
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(8)
+            live_port = listener.getsockname()[1]
+            self.addCleanup(listener.close)
+
+            def accept_loop():
+                while True:
+                    try:
+                        conn, _ = listener.accept()
+                    except OSError:
+                        break
+                    conn.close()
+
+            threading.Thread(target=accept_loop, daemon=True).start()
+
+            dead_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            dead_sock.bind(("127.0.0.1", 0))
+            dead_port = dead_sock.getsockname()[1]
+            dead_sock.close()
+
+            live_file = live_dir / "ai-100-0.json"
+            dead_file = live_dir / "ai-200-0.json"
+            live_file.write_text(
+                json.dumps({"pid": 100, "ai_id": 0, "ai": "Zathras", "port": live_port, "started_unix_ms": 20}),
+                encoding="utf-8",
+            )
+            dead_file.write_text(
+                json.dumps({"pid": 200, "ai_id": 0, "ai": "Zathras", "port": dead_port, "started_unix_ms": 10}),
+                encoding="utf-8",
+            )
+
+            mgr = LiveTraceManager(live_dir=live_dir)
+            found = mgr.list_instances()
+            self.assertEqual([item["file"] for item in found], ["ai-100-0.json"])
+            self.assertTrue(found[0]["reachable"])
+            self.assertTrue(live_file.exists())
+            self.assertFalse(dead_file.exists())
+
+            # PermissionError on unlink should not crash and descriptor must still be omitted
+            dead_file.write_text(
+                json.dumps({"pid": 201, "ai_id": 0, "ai": "Zathras", "port": dead_port, "started_unix_ms": 15}),
+                encoding="utf-8",
+            )
+            with patch("pathlib.Path.unlink", side_effect=PermissionError("locked")):
+                found_after_err = mgr.list_instances()
+            self.assertEqual([item["file"] for item in found_after_err], ["ai-100-0.json"])
+            self.assertTrue(dead_file.exists())
+
+            # Symlinked descriptor must never be unlinked or returned
+            sym_file = live_dir / "ai-300-0.json"
+            sym_file.write_text(
+                json.dumps({"pid": 300, "ai_id": 0, "ai": "Zathras", "port": live_port, "started_unix_ms": 30}),
+                encoding="utf-8",
+            )
+            orig_is_symlink = Path.is_symlink
+
+            def fake_is_symlink(self_path: Path) -> bool:
+                if self_path.name == "ai-300-0.json":
+                    return True
+                return orig_is_symlink(self_path)
+
+            with patch.object(Path, "is_symlink", fake_is_symlink):
+                found_with_sym = mgr.list_instances()
+            self.assertEqual([item["file"] for item in found_with_sym], ["ai-100-0.json"])
+            self.assertTrue(sym_file.exists())
+
+    def test_live_session_ttl_pruning_and_close_all(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live_dir = Path(tmp) / "live"
+            live_dir.mkdir()
+
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(2)
+            port = listener.getsockname()[1]
+            self.addCleanup(listener.close)
+
+            def serve_once():
+                conn, _ = listener.accept()
+                conn.sendall((json.dumps(_sample_events()[0]) + "\n").encode("utf-8"))
+                conn.close()
+
+            threading.Thread(target=serve_once, daemon=True).start()
+            mgr = LiveTraceManager(live_dir=live_dir, stale_session_ttl=0.2)
+            sid = mgr.connect(port)["session_id"]
+
+            # Wait for reader thread to observe EOF and mark disconnected
+            disconnected = False
+            for _ in range(40):
+                polled = mgr.poll(sid, 0)
+                if not polled["connected"]:
+                    disconnected = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(disconnected)
+
+            # Still retained immediately after disconnect (within TTL) so users can inspect/save
+            self.assertIn(sid, mgr._sessions)
+            self.assertEqual(len(mgr.poll(sid, 0)["events"]), 1)
+
+            # After TTL expires without activity, pruning removes the session
+            time.sleep(0.25)
+            with self.assertRaises(LiveSessionError):
+                mgr.poll(sid, 0)
+            self.assertNotIn(sid, mgr._sessions)
+
+            # close_all() removes and closes active sessions
+            hold_event = threading.Event()
+            self.addCleanup(hold_event.set)
+
+            def serve_hold():
+                try:
+                    conn, _ = listener.accept()
+                    with conn:
+                        hold_event.wait(timeout=5)
+                except OSError:
+                    pass
+
+            threading.Thread(target=serve_hold, daemon=True).start()
+            active_sid = mgr.connect(port)["session_id"]
+            self.assertIn(active_sid, mgr._sessions)
+            mgr.close_all()
+            self.assertEqual(len(mgr._sessions), 0)
+

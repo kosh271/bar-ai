@@ -13,11 +13,13 @@ import tempfile
 import threading
 import time
 from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 SKIP_DIR_PARTS = {"x86_64-pc-windows-msvc", "debug", "release", "doc", ".git", "__pycache__"}
 MAX_RING_LINES = 25000
+STALE_SESSION_TTL_SECONDS = 300.0
 
 
 class TracePathError(ValueError):
@@ -591,6 +593,9 @@ class _LiveSession:
         self.base_seq = 0
         self.connected = True
         self.error: str | None = None
+        now = time.monotonic()
+        self.last_activity = now
+        self.disconnected_at: float | None = None
         self.stop_event = threading.Event()
         self.thread = threading.Thread(
             target=self._reader_loop,
@@ -603,8 +608,8 @@ class _LiveSession:
 
     def _reader_loop(self) -> None:
         buf = b""
-        self.sock.settimeout(0.25)
         try:
+            self.sock.settimeout(0.25)
             while not self.stop_event.is_set():
                 try:
                     chunk = self.sock.recv(65536)
@@ -625,9 +630,13 @@ class _LiveSession:
                             if len(self.lines) == self.lines.maxlen:
                                 self.base_seq += 1
                             self.lines.append(line)
+        except OSError as exc:
+            with self.lock:
+                self.error = str(exc)
         finally:
             with self.lock:
                 self.connected = False
+                self.disconnected_at = time.monotonic()
             try:
                 self.sock.close()
             except OSError:
@@ -635,6 +644,7 @@ class _LiveSession:
 
     def poll(self, since: int) -> dict[str, Any]:
         with self.lock:
+            self.last_activity = time.monotonic()
             total = self.base_seq + len(self.lines)
             start_idx = max(0, since - self.base_seq)
             raw_slice = list(self.lines)[start_idx:]
@@ -665,7 +675,14 @@ class _LiveSession:
 
     def raw_lines(self) -> list[str]:
         with self.lock:
+            self.last_activity = time.monotonic()
             return list(self.lines)
+
+    def is_stale(self, now: float, ttl_seconds: float) -> bool:
+        with self.lock:
+            if self.connected or self.disconnected_at is None:
+                return False
+            return (now - max(self.disconnected_at, self.last_activity)) >= ttl_seconds
 
     def close(self) -> None:
         self.stop_event.set()
@@ -679,25 +696,65 @@ class _LiveSession:
             pass
 
 
+def _remove_stale_descriptor(path: Path, live_dir: Path) -> None:
+    if path.is_symlink() or live_dir.is_symlink():
+        return
+    if path.parent != live_dir or not path.is_file():
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 class LiveTraceManager:
     """Manage loopback-only TCP connections to running AI telemetry instances."""
 
-    def __init__(self, live_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        live_dir: Path | None = None,
+        *,
+        stale_session_ttl: float = STALE_SESSION_TTL_SECONDS,
+    ) -> None:
         self._live_dir = live_dir
+        self._stale_session_ttl = max(0.0, float(stale_session_ttl))
         self._lock = threading.Lock()
         self._sessions: dict[str, _LiveSession] = {}
+
+    def _prune_stale_sessions(self, now: float | None = None) -> int:
+        check_time = time.monotonic() if now is None else now
+        stale: list[_LiveSession] = []
+        with self._lock:
+            expired_ids = [
+                sid for sid, session in self._sessions.items()
+                if session.is_stale(check_time, self._stale_session_ttl)
+            ]
+            for sid in expired_ids:
+                stale.append(self._sessions.pop(sid))
+        for session in stale:
+            session.close()
+        return len(stale)
+
+    def close_all(self) -> None:
+        with self._lock:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+        for session in sessions:
+            session.close()
 
     def live_dir(self) -> Path:
         return self._live_dir or default_live_dir()
 
     def list_instances(self, *, ai_names: set[str] | None = None) -> list[dict[str, Any]]:
+        self._prune_stale_sessions()
         allowed_ais = _normalize_prefixes(ai_names)
         directory = self.live_dir()
-        if not directory.is_dir():
+        if directory.is_symlink() or not directory.is_dir():
             return []
-        instances: list[dict[str, Any]] = []
-        probe_cache: dict[int, bool] = {}
+        candidates: list[tuple[Path, dict[str, Any], int, str]] = []
         for path in sorted(directory.glob("ai-*.json")):
+            if path.is_symlink():
+                continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 port = int(data.get("port", 0))
@@ -715,9 +772,23 @@ class LiveTraceManager:
                 descriptor_ai = "telemetry"
             if allowed_ais is not None and descriptor_ai not in allowed_ais:
                 continue
-            if port not in probe_cache:
-                probe_cache[port] = _probe_loopback(port)
-            reachable = probe_cache[port]
+            candidates.append((path, data, port, profile))
+
+        unique_ports = list(dict.fromkeys(port for _, _, port, _ in candidates))
+        probe_cache: dict[int, bool] = {}
+        if len(unique_ports) == 1:
+            port = unique_ports[0]
+            probe_cache[port] = _probe_loopback(port)
+        elif len(unique_ports) > 1:
+            with ThreadPoolExecutor(max_workers=min(16, len(unique_ports))) as pool:
+                for port, reachable in zip(unique_ports, pool.map(_probe_loopback, unique_ports)):
+                    probe_cache[port] = reachable
+
+        instances: list[dict[str, Any]] = []
+        for path, data, port, profile in candidates:
+            if not probe_cache.get(port, False):
+                _remove_stale_descriptor(path, directory)
+                continue
             instances.append({
                 "file": path.name,
                 "pid": data.get("pid"),
@@ -726,12 +797,13 @@ class LiveTraceManager:
                 "port": port,
                 "profile": profile,
                 "started_unix_ms": data.get("started_unix_ms", 0),
-                "reachable": reachable,
+                "reachable": True,
             })
-        instances.sort(key=lambda item: (not item["reachable"], -int(item.get("started_unix_ms", 0))))
+        instances.sort(key=lambda item: -int(item.get("started_unix_ms", 0)))
         return instances
 
     def connect(self, port: int) -> dict[str, Any]:
+        self._prune_stale_sessions()
         if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
             raise LiveSessionError("Port must be an integer between 1 and 65535.")
         try:
@@ -746,6 +818,7 @@ class LiveTraceManager:
         return {"session_id": session_id, "port": port}
 
     def poll(self, session_id: str, since: int = 0) -> dict[str, Any]:
+        self._prune_stale_sessions()
         with self._lock:
             session = self._sessions.get(session_id)
         if session is None:
@@ -753,6 +826,7 @@ class LiveTraceManager:
         return session.poll(max(0, since))
 
     def save_session(self, session_id: str, target_dir: Path) -> dict[str, Any]:
+        self._prune_stale_sessions()
         with self._lock:
             session = self._sessions.get(session_id)
         if session is None:

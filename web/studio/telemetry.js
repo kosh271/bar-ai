@@ -232,6 +232,12 @@
         return null;
     }
 
+    function filterOnlineInstances(instances) {
+        return (Array.isArray(instances) ? instances : []).filter(
+            inst => Boolean(inst && inst.reachable && Number(inst.port) >= 1 && Number(inst.port) <= 65535),
+        );
+    }
+
     function pickLiveInstancePort(instances, currentPort = "") {
         const list = Array.isArray(instances) ? instances : [];
         const reachable = list.filter(inst => inst && inst.reachable && Number(inst.port) >= 1 && Number(inst.port) <= 65535);
@@ -247,6 +253,7 @@
         availableTerrainLayers,
         hasControlGridData,
         controlCellColor,
+        filterOnlineInstances,
         pickLiveInstancePort,
         formatClock,
         evaluatePerceptronJs,
@@ -1398,7 +1405,7 @@
 
         const discoverLiveInstances = async () => {
             const res = await api(`/api/telemetry/live/instances${projectQuery()}`);
-            const nextInstances = res.instances || [];
+            const nextInstances = filterOnlineInstances(res.instances);
             const nextDir = String(res.live_dir || "");
             const nextAllOnline = Number.isFinite(Number(res.all_online_count))
                 ? Number(res.all_online_count)
@@ -1545,7 +1552,7 @@
                         opt.value = String(inst.port);
                         const aiLabel = inst.ai || "AI";
                         const profileLabel = inst.profile || "default";
-                        opt.textContent = `${aiLabel} #${inst.ai_id} (${profileLabel}) · pid ${inst.pid} · :${inst.port} · ${inst.reachable ? "online" : "stale"}`;
+                        opt.textContent = `${aiLabel} #${inst.ai_id} (${profileLabel}) · pid ${inst.pid} · :${inst.port} · online`;
                         opt.selected = String(inst.port) === String(telemetryState.livePort);
                         instSel.append(opt);
                     }

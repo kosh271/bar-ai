@@ -134,6 +134,26 @@ test("hasControlGridData returns true only when valid control_grid exists", () =
     }), true);
 });
 
+test("filterOnlineInstances keeps only reachable valid-port entries", () => {
+    assert.deepEqual(V.filterOnlineInstances(null), []);
+    assert.deepEqual(V.filterOnlineInstances([]), []);
+    const list = [
+        null,
+        {port: 50001, reachable: false},
+        {port: 0, reachable: true},
+        {port: 70000, reachable: true},
+        {port: 50002, reachable: true, ai: "Zathras"},
+        {port: 50003, reachable: true, ai: "OtherAI"},
+    ];
+    assert.deepEqual(
+        V.filterOnlineInstances(list),
+        [
+            {port: 50002, reachable: true, ai: "Zathras"},
+            {port: 50003, reachable: true, ai: "OtherAI"},
+        ],
+    );
+});
+
 test("pickLiveInstancePort picks first reachable port and preserves valid current selection", () => {
     assert.equal(V.pickLiveInstancePort(null, ""), "");
     assert.equal(V.pickLiveInstancePort([], ""), "");
