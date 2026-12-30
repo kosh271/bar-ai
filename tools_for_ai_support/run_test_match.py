@@ -40,6 +40,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--extra-units", action="store_true", default=None)
     parser.add_argument("--skip-smoke", action="store_true")
     parser.add_argument("--no-demo", action="store_true")
+    parser.add_argument("--record-telemetry", action="store_true")
     parser.add_argument(
         "--swap-sides",
         action="store_true",
@@ -133,6 +134,7 @@ def main(argv: list[str] | None = None) -> int:
         args.minutes,
         skip_smoke=args.skip_smoke,
         record_demo=not args.no_demo,
+        record_telemetry=args.record_telemetry,
         extra_units=bool(start_options.get("extra_units")),
         start_options=start_options,
     )

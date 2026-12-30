@@ -180,10 +180,12 @@ class HeadlessMatchTests(unittest.TestCase):
 
         default_script = headless.build_script("Map", "Game", self.players, 5, start_options={**base, "start_box": "default"})
         self.assertIn("StartPosType=0;", default_script)
+        self.assertIn("GameStartDelay=0;", default_script)
         self.assertNotIn("StartRectLeft=", default_script)
 
         random_script = headless.build_script("Map", "Game", self.players, 5, start_options={**base, "start_box": "random"})
         self.assertIn("StartPosType=1;", random_script)
+        self.assertIn("GameStartDelay=0;", random_script)
         self.assertNotIn("StartRectLeft=", random_script)
 
         expected_boxes = {
@@ -212,12 +214,18 @@ class HeadlessMatchTests(unittest.TestCase):
             with self.subTest(start_box=mode):
                 script = headless.build_script("Map", "Game", self.players, 5, start_options={**base, "start_box": mode})
                 self.assertIn("StartPosType=2;", script)
+                self.assertIn("GameStartDelay=5;", script)
                 section0 = script.split("[ALLYTEAM0]", 1)[1].split("[ALLYTEAM1]", 1)[0]
                 section1 = script.split("[ALLYTEAM1]", 1)[1].split("[MODOPTIONS]", 1)[0]
                 for line in ally0:
                     self.assertIn(line, section0)
                 for line in ally1:
                     self.assertIn(line, section1)
+
+        custom_delay_script = headless.build_script(
+            "Map", "Game", self.players, 5, start_options={**base, "start_box": "east_west", "game_start_delay": 10}
+        )
+        self.assertIn("GameStartDelay=10;", custom_delay_script)
 
         with self.assertRaises(MatchError):
             headless.build_script("Map", "Game", self.players, 5, start_options={**base, "start_box": "diagonal"})

@@ -45,7 +45,7 @@ _RESERVED_MODOPTION_KEYS = frozenset({
 })
 _START_OPTION_REQUIRED = frozenset(QUICKSTART_DEFAULTS)
 _START_OPTION_ALLOWED = _START_OPTION_REQUIRED | {
-    "start_box", "extra_units", "deathmode", "tweakdefs", "tweakunits", "modoptions",
+    "start_box", "extra_units", "deathmode", "game_start_delay", "tweakdefs", "tweakunits", "modoptions",
 }
 
 
@@ -67,6 +67,10 @@ def validate_start_options(options: object) -> None:
         type(options["deathmode"]) is not str or options["deathmode"] not in DEATH_MODES
     ):
         raise SettingsError("Choose a valid death mode (killall, com, or neverend).")
+    if "game_start_delay" in options and (
+        type(options["game_start_delay"]) is not int or not 0 <= options["game_start_delay"] <= 60
+    ):
+        raise SettingsError("Game start delay must be an integer between 0 and 60 seconds.")
     for key in ("tweakdefs", "tweakunits"):
         if key in options:
             val = options[key]

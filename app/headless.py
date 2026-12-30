@@ -323,9 +323,13 @@ def build_script(map_name: str, game: str, players: list[Player], minutes: int, 
             raise MatchError(str(error)) from error
         start_box = start_options.get("start_box", DEFAULT_START_BOX)
     start_pos_type = 0 if start_box == "default" else 1 if start_box == "random" else 2
+    if start_options is not None and "game_start_delay" in start_options:
+        game_start_delay = start_options["game_start_delay"]
+    else:
+        game_start_delay = 5 if start_pos_type == 2 else 0
     lines = [
         "[GAME]", "{", f"MapName={_value(map_name)};", f"GameType={_value(game)};",
-        f"StartPosType={start_pos_type};", "GameStartDelay=0;", "IsHost=1;", "OnlyLocal=1;", "HostIP=127.0.0.1;",
+        f"StartPosType={start_pos_type};", f"GameStartDelay={game_start_delay};", "IsHost=1;", "OnlyLocal=1;", "HostIP=127.0.0.1;",
         "HostPort=0;", "NumPlayers=1;", "NumUsers=1;", "NoHelperAIs=0;",
         "MyPlayerName=EditorHost;", f"RecordDemo={int(record_demo)};",
         _section("PLAYER0", {"Name": "EditorHost", "Spectator": 1}),
