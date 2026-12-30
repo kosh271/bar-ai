@@ -2104,6 +2104,99 @@ class StudioInstallSeriesHistoryTests(unittest.TestCase):
         status, info = self._request("/api/install-status?project=ExampleAI")
         self.assertEqual((status, info["status"]), (200, "modified_externally"))
 
+    def test_pin_unpin_managed_metadata_and_remove_old_version(self):
+        from app import native_runtime
+        from app.settings import save_content_cache
+
+        bar_root, data, engine = self._setup_bar()
+        save_settings(self.settings, Settings(str(bar_root), engine))
+        project_dir = self.projects / "ExampleAI"
+
+        def attach_dll(payload: bytes) -> str:
+            with tempfile.TemporaryDirectory() as tmp:
+                dll = Path(tmp) / "SkirmishAI.dll"
+                dll.write_bytes(payload)
+                with patch("app.native_runtime.validate_dll"):
+                    bundle = native_runtime.create_bundle(
+                        Path(tmp) / "bundle",
+                        engine=engine,
+                        recipe=native_runtime.RUST_WINDOWS_X64,
+                        dll=dll,
+                    )
+                    native_runtime.set_runtime(project_dir, bundle.path)
+                    return f"1-{bundle.dll_sha256[:16]}"
+
+        with patch("app.native_runtime.validate_dll"):
+            v1 = attach_dll(b"old-dll-v1")
+            status, inst1 = self._request("/api/install", method="POST", body={
+                "project": "ExampleAI", "bar_root": str(bar_root), "engine": engine, "confirmations": [],
+            })
+            self.assertEqual(status, 200)
+
+            # Pin v1 via HTTP endpoint (auth required + validation)
+            pin_body = {"project": "ExampleAI", "bar_root": str(bar_root), "engine": engine, "version": v1, "pinned": True}
+            self.assertEqual(self._request("/api/installations/pin", method="POST", body=pin_body, token=False)[0], 401)
+            self.assertEqual(self._request("/api/installations/pin", method="POST", body={**pin_body, "pinned": "yes"})[0], 400)
+            status, pinned_res = self._request("/api/installations/pin", method="POST", body=pin_body)
+            self.assertEqual(status, 200)
+            self.assertEqual(pinned_res["pinned_versions"], [v1])
+
+            # Install v2 -> v1 remains installed alongside v2
+            v2 = attach_dll(b"new-dll-v2")
+            status, _ = self._request("/api/install", method="POST", body={
+                "project": "ExampleAI", "bar_root": str(bar_root), "engine": engine, "confirmations": [],
+            })
+            self.assertEqual(status, 200)
+
+            # Managed list exposes pinned and is_current
+            status, managed = self._request("/api/installations/managed", method="POST", body={"bar_root": str(bar_root)})
+            self.assertEqual(status, 200)
+            by_ver = {row["version"]: row for row in managed["installations"]}
+            self.assertEqual((by_ver[v1]["pinned"], by_ver[v1]["is_current"]), (True, False))
+            self.assertEqual((by_ver[v2]["pinned"], by_ver[v2]["is_current"]), (False, True))
+
+            # /api/match/cache enriches managed AIs and leaves stock BARb untouched
+            cache_path = self.server.match_service._content_cache_path(data, engine)
+            save_content_cache(cache_path, data, engine, {
+                "maps": [{"name": "Map", "width": 512, "height": 512}],
+                "games": ["Game"],
+                "ais": [
+                    {"short_name": "ExampleAI", "version": v1, "name": "Example AI", "profiles": [{"key": "hard", "name": "Hard"}]},
+                    {"short_name": "ExampleAI", "version": v2, "name": "Example AI", "profiles": [{"key": "hard", "name": "Hard"}]},
+                    {"short_name": "BARb", "version": "stable", "name": "BARbarIAn", "profiles": [{"key": "hard", "name": "Hard"}]},
+                ],
+                "warnings": [],
+            })
+            status, cache_res = self._request("/api/match/cache", method="POST", body={"bar_root": str(bar_root), "engine": engine})
+            self.assertEqual(status, 200)
+            ais = cache_res["content"]["ais"]
+            self.assertEqual((ais[0]["managed"], ais[0]["pinned"], ais[0]["is_current"]), (True, True, False))
+            self.assertEqual((ais[1]["managed"], ais[1]["pinned"], ais[1]["is_current"]), (True, False, True))
+            self.assertNotIn("managed", ais[2])
+            self.assertNotIn("pinned", ais[2])
+            self.assertNotIn("is_current", ais[2])
+
+            # Reject pin/unpin while a match is active
+            with patch.object(self.server.match_service, "is_busy", side_effect=lambda op: op == "match"):
+                self.assertEqual(self._request("/api/installations/pin", method="POST", body={**pin_body, "pinned": False})[0], 400)
+
+            # Unpin v1 via HTTP endpoint
+            status, unpin_res = self._request("/api/installations/pin", method="POST", body={**pin_body, "pinned": False})
+            self.assertEqual(status, 200)
+            self.assertEqual(unpin_res["pinned_versions"], [])
+
+            # Remove only v1; v2 stays installed and cache is updated
+            status, rem_res = self._request("/api/remove", method="POST", body={
+                "project": "ExampleAI", "version": v1, "bar_root": str(bar_root), "engine": engine, "confirmations": [],
+            })
+            self.assertEqual(status, 200)
+            self.assertTrue(rem_res["cache_updated"])
+            parent = data / "engine" / engine / "AI" / "Skirmish" / "ExampleAI"
+            self.assertFalse((parent / v1).exists())
+            self.assertTrue((parent / v2).is_dir())
+            cached = self.server.match_service.cached_content(bar_root, engine)
+            self.assertEqual([(a["short_name"], a["version"]) for a in cached["ais"]], [("ExampleAI", v2), ("BARb", "stable")])
+
     def test_match_series_start_and_persistent_history_endpoint(self):
         self.assertEqual(self._request("/api/match/history", token=False)[0], 401)
         self.assertEqual(self._request("/api/match/history?unknown=1")[0], 400)

@@ -102,6 +102,12 @@ test("availableTerrainLayers hides missing overlays and preserves order", () => 
     ]);
 });
 
+test("terrainCellColor maps open cyan, mixed cliff amber, and blocked red", () => {
+    assert.equal(V.terrainCellColor("1"), "rgba(94, 200, 229, 0.08)");
+    assert.equal(V.terrainCellColor("2"), "rgba(250, 173, 20, 0.22)");
+    assert.equal(V.terrainCellColor("0"), "rgba(240, 90, 90, 0.22)");
+});
+
 test("controlCellColor maps friendly green, hostile red, contested yellow, and neutral transparent", () => {
     assert.equal(V.controlCellColor("F"), "rgba(74, 222, 128, 0.22)");
     assert.equal(V.controlCellColor("1"), "rgba(74, 222, 128, 0.22)");
@@ -169,4 +175,13 @@ test("pickLiveInstancePort picks first reachable port and preserves valid curren
     assert.equal(V.pickLiveInstancePort(list, "50001"), "50002");
     assert.equal(V.pickLiveInstancePort(list, "59999"), "50002");
     assert.equal(V.pickLiveInstancePort(list, "50003"), "50003");
+});
+
+test("formatTraceSourceBadge labels known roots and falls back cleanly", () => {
+    assert.equal(V.formatTraceSourceBadge("studio-matches"), "Match");
+    assert.equal(V.formatTraceSourceBadge("local-traces"), "Local BAR");
+    assert.equal(V.formatTraceSourceBadge("telemetry-traces"), "Saved");
+    assert.equal(V.formatTraceSourceBadge("matches"), "Legacy");
+    assert.equal(V.formatTraceSourceBadge("custom-root"), "custom-root");
+    assert.equal(V.formatTraceSourceBadge(""), "Trace");
 });

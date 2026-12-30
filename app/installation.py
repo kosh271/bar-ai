@@ -569,7 +569,71 @@ def _other_installation(data: Path, engine: str, short_name: str, version: str) 
     return False
 
 
-def list_managed(data: Path, engines: tuple[str, ...]) -> tuple[list[dict[str, str]], list[str]]:
+def _expected_project_versions(projects_root: Path | None, short_name: str, engine: str) -> set[str]:
+    if projects_root is None:
+        return set()
+    try:
+        root_resolved = projects_root.resolve()
+        project = projects_root / short_name
+        if not project.is_dir() or _link(project):
+            return set()
+        if project.resolve().parent != root_resolved:
+            return set()
+        if not (project / "project.json").is_file() or _link(project / "project.json"):
+            return set()
+        short, name, default = _metadata(project)
+        if short != short_name:
+            return set()
+        groups, _ = _deployments(project, name, default, engine)
+        return {group.version for group in groups}
+    except (ProjectError, InstallationError, OSError):
+        return set()
+
+
+def describe_managed_versions(
+    data: Path, engine: str, projects_root: Path | None = None,
+) -> dict[tuple[str, str], dict[str, bool]]:
+    """Return managed/pinned/is_current metadata keyed by (short_name, version) for an engine."""
+    result: dict[tuple[str, str], dict[str, bool]] = {}
+    directory = data / "engine" / engine / "AI" / "Skirmish"
+    try:
+        _check_links(data, directory)
+        if not directory.is_dir():
+            return result
+        children = sorted(directory.iterdir(), key=lambda item: item.name.casefold())
+    except (OSError, InstallationError):
+        return result
+    expected_cache: dict[str, set[str]] = {}
+    for parent in children:
+        try:
+            _check_links(data, parent)
+            if not parent.is_dir():
+                continue
+            validate_deploy_name(parent.name)
+            for target in sorted(parent.iterdir()):
+                if not _VERSION.fullmatch(target.name):
+                    continue
+                manifest = target / MANIFEST
+                _check_links(data, target)
+                if not manifest.exists() and not _link(manifest):
+                    continue
+                if not _managed(target, parent.name):
+                    continue
+                if parent.name not in expected_cache:
+                    expected_cache[parent.name] = _expected_project_versions(projects_root, parent.name, engine)
+                result[(parent.name, target.name)] = {
+                    "managed": True,
+                    "pinned": _is_pinned(target),
+                    "is_current": target.name in expected_cache[parent.name],
+                }
+        except (OSError, InstallationError, ProjectError):
+            continue
+    return result
+
+
+def list_managed(
+    data: Path, engines: tuple[str, ...], *, projects_root: Path | None = None,
+) -> tuple[list[dict[str, object]], list[str]]:
     """List deployments by their on-disk manifests, including deleted projects."""
     entries = []
     issues = []
@@ -590,6 +654,7 @@ def list_managed(data: Path, engines: tuple[str, ...]) -> tuple[list[dict[str, s
         except (OSError, InstallationError) as error:
             issues.append(f"{engine}: {error}")
             continue
+        expected_cache: dict[str, set[str]] = {}
         for parent in children:
             try:
                 _check_links(data, parent)
@@ -605,9 +670,16 @@ def list_managed(data: Path, engines: tuple[str, ...]) -> tuple[list[dict[str, s
                     validate_deploy_name(parent.name)
                     if not _managed(target, parent.name):
                         continue
+                    if parent.name not in expected_cache:
+                        expected_cache[parent.name] = _expected_project_versions(projects_root, parent.name, engine)
                     entries.append({
-                        "project": parent.name, "name": names.get(f"{parent.name} {target.name}", parent.name),
-                        "engine": engine, "path": str(target), "version": target.name,
+                        "project": parent.name,
+                        "name": names.get(f"{parent.name} {target.name}", parent.name),
+                        "engine": engine,
+                        "path": str(target),
+                        "version": target.name,
+                        "pinned": _is_pinned(target),
+                        "is_current": target.name in expected_cache[parent.name],
                     })
             except (OSError, InstallationError, ProjectError) as error:
                 issues.append(f"{engine}: {error}")

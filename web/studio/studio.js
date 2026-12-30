@@ -3252,7 +3252,7 @@ async function deleteMatchHistory({id = null, all = false, bytes = 0} = {}) {
         ? (m.historyTotalBytes > 0 ? ` (${formatStorageBytes(m.historyTotalBytes)})` : "")
         : (bytes > 0 ? ` (${formatStorageBytes(bytes)})` : "");
     const promptText = all
-        ? `Permanently delete all match history entries and their saved logs and replays${sizeNote}, including entries on other pages?`
+        ? `Permanently delete all match history entries, their saved logs and replays, and all recorded telemetry traces${sizeNote}, including entries on other pages and local BAR traces?`
         : `Permanently delete this match history entry and its saved logs and replays${sizeNote}?`;
     if (!confirm(promptText)) return;
     m.deletingHistory = true;
@@ -3260,15 +3260,31 @@ async function deleteMatchHistory({id = null, all = false, bytes = 0} = {}) {
     setFeedback("Deleting match history…");
     try {
         const result = await api("/api/match/history/delete", all ? {all: true} : {id});
+        let traceRemoved = 0;
+        const failures = Array.isArray(result.failed) ? [...result.failed] : [];
+        if (all) {
+            try {
+                const traceRes = await api("/api/telemetry/trace/delete", {all: true});
+                traceRemoved = typeof traceRes.removed_count === "number" ? traceRes.removed_count : 0;
+                if (Array.isArray(traceRes.failed)) {
+                    failures.push(...traceRes.failed);
+                }
+            } catch (traceErr) {
+                failures.push({id: "recorded-traces", error: errorText(traceErr)});
+            }
+        }
         await loadMatchHistory(all ? 0 : m.historyOffset);
-        const failures = Array.isArray(result.failed) ? result.failed : [];
+        window.StudioTelemetry?.refreshRecordedTraces?.().catch(() => {});
         if (failures.length) {
             const detail = failures.map(item => `${item.id}: ${item.error}`).join(" ");
             setFeedback(`Could not delete some artifacts. ${detail}`, true);
         } else {
             const count = typeof result.removed === "number" ? result.removed : 1;
+            const traceNote = traceRemoved > 0
+                ? ` and ${traceRemoved} recorded telemetry ${traceRemoved === 1 ? "trace" : "traces"}`
+                : "";
             setFeedback(all
-                ? `Deleted ${count} match history ${count === 1 ? "entry" : "entries"} and associated artifacts.`
+                ? `Deleted ${count} match history ${count === 1 ? "entry" : "entries"}${traceNote} and associated artifacts.`
                 : "Match history entry and associated artifacts deleted.");
         }
     } catch (error) {
@@ -4207,21 +4223,32 @@ function matchView(target) {
             if (!content.games.includes(m.game)) m.game = content.games[0];
             if (!content.maps.some(map => map.name === m.map)) m.map = content.maps[0].name;
             const shortNameCounts = countAiShortNames(content.ais);
-            const choices = content.ais.flatMap(ai => (ai.profiles.length ? ai.profiles : [{key: "", name: "Default"}])
+            const orderedAis = [...content.ais].sort((a, b) => {
+                if (a.short_name !== b.short_name) return 0;
+                return (b.is_current ? 1 : 0) - (a.is_current ? 1 : 0);
+            });
+            const choices = orderedAis.flatMap(ai => (ai.profiles.length ? ai.profiles : [{key: "", name: "Default"}])
                 .map(profile => ({
                     value: JSON.stringify([ai.short_name, ai.version, profile.key]),
                     label: formatAiChoiceLabel(ai, profile, shortNameCounts),
+                    shortName: ai.short_name,
+                    isCurrent: Boolean(ai.is_current),
                 })));
             const choiceValues = choices.map(c => c.value);
+            const currentChoiceValues = choices.filter(c => c.isCurrent).map(c => c.value);
             let rebound = false;
-            const resolvedFirst = resolveInstalledAiChoice(m.first, choiceValues);
+            const resolvedFirst = resolveInstalledAiChoice(m.first, choiceValues, currentChoiceValues);
             if (resolvedFirst) {
                 if (resolvedFirst !== m.first) rebound = true;
                 m.first = resolvedFirst;
             } else {
-                m.first = choices.find(c => JSON.parse(c.value)[0] === state.project)?.value || choices[0].value;
+                m.first = (
+                    choices.find(c => c.shortName === state.project && c.isCurrent)
+                    || choices.find(c => c.shortName === state.project)
+                    || choices[0]
+                ).value;
             }
-            const resolvedSecond = resolveInstalledAiChoice(m.second, choiceValues);
+            const resolvedSecond = resolveInstalledAiChoice(m.second, choiceValues, currentChoiceValues);
             if (resolvedSecond) {
                 if (resolvedSecond !== m.second) rebound = true;
                 m.second = resolvedSecond;
@@ -4229,7 +4256,7 @@ function matchView(target) {
                 m.second = choices[0].value;
             }
             const rebindRoster = slots => (Array.isArray(slots) ? slots : []).flatMap(slot => {
-                const resolved = resolveInstalledAiChoice(slot?.ai, choiceValues);
+                const resolved = resolveInstalledAiChoice(slot?.ai, choiceValues, currentChoiceValues);
                 if (!resolved) return [];
                 if (resolved !== slot.ai) rebound = true;
                 return [{...slot, ai: resolved}];
@@ -4251,6 +4278,47 @@ function matchView(target) {
             row.append(dropdown("Game", content.games.map(v => [v, v]), m.game, v => matchPreference("game", v)), mapField);
             panel.append(row);
 
+            const obsoleteManaged = content.ais.filter(ai =>
+                ai.managed && !ai.is_current && (shortNameCounts.get(ai.short_name) || 0) > 1
+            );
+            if (obsoleteManaged.length) {
+                const warnBox = element("div", "notice");
+                for (const ai of obsoleteManaged) {
+                    const itemRow = element("div", "row");
+                    const tag = formatAiVersionTag(ai);
+                    const desc = element("span", "grow",
+                        `Older installed version detected: ${ai.name} (${ai.version}${tag ? ` · ${tag}` : ""}).`);
+                    const removeOldBtn = button("Remove old version", async () => {
+                        if (!state.settings || state.saving || isMatchActive(m.snapshot)) return;
+                        const pinNote = ai.pinned ? " · Pinned" : "";
+                        if (!confirm(`Remove ${ai.name} (${ai.version}${pinNote}) from ${state.settings.engine}? The current version will remain installed. Close BAR before removal.`)) return;
+                        removeOldBtn.disabled = true;
+                        try {
+                            const result = await submitDeployment("remove", {
+                                project: ai.short_name,
+                                version: ai.version,
+                                bar_root: state.settings.bar_root,
+                                engine: state.settings.engine,
+                            });
+                            if (!result) {
+                                removeOldBtn.disabled = false;
+                                return;
+                            }
+                            await refreshDeploymentStatus(result);
+                            state.match.cacheKey = "";
+                            await loadCachedMatchContent();
+                            render();
+                        } catch (error) {
+                            warnBox.append(notice("Removal failed. " + errorText(error), true));
+                            removeOldBtn.disabled = false;
+                        }
+                    }, "action");
+                    removeOldBtn.disabled = Boolean(state.saving || isMatchActive(m.snapshot));
+                    itemRow.append(desc, removeOldBtn);
+                    warnBox.append(itemRow);
+                }
+                panel.append(warnBox);
+            }
             const factions = ["Armada", "Cortex", "Legion"].map(v => [v, v]);
             const aiChoices = choices.map(c => [c.value, c.label]);
             const rosterGrid = element("div", "roster-grid");
@@ -6818,13 +6886,41 @@ function managedInstallsPanel(barRoot) {
     function updateSelection() {
         const item = selection();
         remove.disabled = !item;
+        pinToggle.disabled = !item;
+        pinToggle.textContent = item?.pinned ? "Unpin champion" : "Pin as champion";
         path.textContent = item?.path || "";
     }
+    const pinToggle = button("Pin as champion", async () => {
+        const item = selection();
+        if (!item || state.saving) return;
+        const nextPinned = !item.pinned;
+        select.disabled = remove.disabled = pinToggle.disabled = reload.disabled = true;
+        feedback.textContent = `${nextPinned ? "Pinning" : "Unpinning"} ${item.name} (${item.version})…`;
+        try {
+            await api("/api/installations/pin", {
+                project: item.project,
+                bar_root: barRoot,
+                engine: item.engine,
+                version: item.version,
+                pinned: nextPinned,
+            });
+            state.match.cacheKey = "";
+            await loadCachedMatchContent();
+            await loadInstallStatus();
+            await load(`${item.name} (${item.version}) ${nextPinned ? "pinned as champion" : "unpinned"}.`);
+        } catch (error) {
+            feedback.textContent = `${nextPinned ? "Pin" : "Unpin"} failed. ` + errorText(error);
+        } finally {
+            select.disabled = !rows.length;
+            reload.disabled = false;
+            updateSelection();
+        }
+    });
     const remove = button("Remove managed installation", async () => {
         const item = selection();
         if (!item || state.saving) return;
         if (!confirm(`Remove ${item.name} from ${item.engine}? Close BAR before removal.`)) return;
-        select.disabled = remove.disabled = reload.disabled = true;
+        select.disabled = remove.disabled = pinToggle.disabled = reload.disabled = true;
         feedback.textContent = `Removing ${item.name} from ${item.engine}…`;
         try {
             const result = await submitDeployment("remove", {project: item.project, bar_root: barRoot, engine: item.engine,
@@ -6842,13 +6938,17 @@ function managedInstallsPanel(barRoot) {
         }
     });
     async function load(success = "") {
-        reload.disabled = select.disabled = remove.disabled = true;
+        reload.disabled = select.disabled = remove.disabled = pinToggle.disabled = true;
         if (!success) feedback.textContent = "Reading managed installations…";
         try {
             const result = await api("/api/installations/managed", {bar_root: barRoot});
             rows = result.installations;
-            selectOptions(select, [["", "Choose an installation"], ...rows.map((item, index) =>
-                [String(index), `${item.name} (${item.project}${item.version && item.version !== "1" ? " " + item.version : ""}) · ${item.engine}`])], "");
+            selectOptions(select, [["", "Choose an installation"], ...rows.map((item, index) => {
+                const tag = formatAiVersionTag({...item, managed: true});
+                const versionText = item.version && item.version !== "1" ? ` ${item.version}` : "";
+                const tagText = tag ? ` · ${tag}` : "";
+                return [String(index), `${item.name} (${item.project}${versionText}${tagText}) · ${item.engine}`];
+            })], "");
             issues.replaceChildren(...result.issues.map(issue => element("li", "", issue)));
             feedback.textContent = success || (rows.length ? "" : "No managed installations were found.");
         } catch (error) {
@@ -6864,9 +6964,11 @@ function managedInstallsPanel(barRoot) {
         }
     }
     const reload = button("Refresh managed installations", () => load());
+    const managedActions = element("div", "row");
+    managedActions.append(pinToggle, remove, reload);
     panel.append(element("h2", "", "3. Managed installations"),
-        element("p", "muted", "Remove managed copies across engines, including copies of deleted projects."),
-        field, path, remove, reload, feedback, issues);
+        element("p", "muted", "Pin champions, unpin older builds, or remove managed copies across engines, including copies of deleted projects."),
+        field, path, managedActions, feedback, issues);
     load();
     panel.load = load;
     return panel;

@@ -290,12 +290,166 @@ def _squad_metrics(snapshots: list[dict[str, Any]], decisions: list[dict[str, An
     }
 
 
+def _facing_vec(facing: int) -> tuple[float, float]:
+    if facing == 0:
+        return (0.0, 1.0)
+    if facing == 1:
+        return (1.0, 0.0)
+    if facing == 2:
+        return (0.0, -1.0)
+    return (-1.0, 0.0)
+
+
+def _dist2d(a: list[float] | tuple[float, float], b: list[float] | tuple[float, float]) -> float:
+    return ((float(a[0]) - float(b[0])) ** 2 + (float(a[1]) - float(b[1])) ** 2) ** 0.5
+
+
+def _combat_and_process_metrics(
+    snapshots: list[dict[str, Any]],
+    orders: list[dict[str, Any]],
+    init: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    reclaim_orders = sum(1 for o in orders if o.get("order_type") == "reclaim" or o.get("task") == "reclaim")
+    repair_orders = sum(1 for o in orders if o.get("order_type") == "repair" or o.get("task") == "repair")
+
+    base = init.get("base") if isinstance(init, dict) else None
+    hostiles = (init.get("expected_hostiles") or []) if isinstance(init, dict) else []
+    defense_positions: list[list[float]] = []
+    for o in orders:
+        if o.get("order_type") == "build" and o.get("task") == "Defense" and isinstance(o.get("pos"), list):
+            defense_positions.append(o["pos"])
+
+    warzone_eco_builds = 0
+    if isinstance(base, list) and len(base) >= 2:
+        for o in orders:
+            if o.get("order_type") != "build":
+                continue
+            task = str(o.get("task") or "")
+            tdef = str(o.get("target_def") or "").lower()
+            is_eco = task in {"Energy", "Converter"} or any(k in tdef for k in ("solar", "win", "fus", "conv"))
+            pos = o.get("pos")
+            if not is_eco or not isinstance(pos, list) or len(pos) < 2:
+                continue
+            d_base = _dist2d(pos, base)
+            closer_to_enemy = any(_dist2d(pos, h) < d_base for h in hostiles if isinstance(h, list) and len(h) >= 2)
+            has_def = any(_dist2d(pos, dp) <= 450.0 for dp in defense_positions)
+            if (d_base > 750.0 or closer_to_enemy) and not has_def:
+                warzone_eco_builds += 1
+
+    # Detect turret-range dancing (rapid attack <-> move alternation near static enemy threat)
+    static_threats_by_frame: list[tuple[int, list[dict[str, Any]]]] = []
+    for snap in snapshots:
+        st = [th for th in (snap.get("threats") or []) if th.get("stationary") and float(th.get("range", 0.0)) > 0.0]
+        if st:
+            static_threats_by_frame.append((int(snap.get("frame", 0)), st))
+
+    def _near_static_threat(frame: int, pos: tuple[float, float]) -> bool:
+        if not static_threats_by_frame:
+            return False
+        best_st = None
+        best_dt = 600
+        for sf, st_list in static_threats_by_frame:
+            dt = abs(sf - frame)
+            if dt < best_dt:
+                best_dt = dt
+                best_st = st_list
+        if not best_st:
+            return False
+        return any(_dist2d(pos, [th.get("x", 0.0), th.get("z", 0.0)]) <= float(th.get("range", 0.0)) + 120.0 for th in best_st)
+
+    unit_pos_by_frame: dict[tuple[int, int], tuple[float, float]] = {}
+    for snap in snapshots:
+        sf = int(snap.get("frame", 0))
+        for u in snap.get("units", []):
+            unit_pos_by_frame[(u.get("id"), sf)] = (float(u.get("x", 0.0)), float(u.get("z", 0.0)))
+
+    def _unit_pos_near(uid: int, frame: int) -> tuple[float, float] | None:
+        best_p = None
+        best_dt = 300
+        for snap in snapshots:
+            sf = int(snap.get("frame", 0))
+            dt = abs(sf - frame)
+            if dt < best_dt and (uid, sf) in unit_pos_by_frame:
+                best_dt = dt
+                best_p = unit_pos_by_frame[(uid, sf)]
+        return best_p
+
+    orders_by_unit: dict[int, list[dict[str, Any]]] = {}
+    for o in orders:
+        uid = o.get("unit_id")
+        ot = o.get("order_type")
+        if isinstance(uid, int) and ot in {"attack", "move"}:
+            orders_by_unit.setdefault(uid, []).append(o)
+
+    turret_dance_units = 0
+    for uid, u_ords in orders_by_unit.items():
+        u_ords.sort(key=lambda r: int(r.get("frame", 0)))
+        for i in range(len(u_ords)):
+            f0 = int(u_ords[i].get("frame", 0))
+            switches = 0
+            prev_t = u_ords[i].get("order_type")
+            for j in range(i + 1, len(u_ords)):
+                fj = int(u_ords[j].get("frame", 0))
+                if fj - f0 > 180:
+                    break
+                cur_t = u_ords[j].get("order_type")
+                if cur_t != prev_t:
+                    switches += 1
+                    prev_t = cur_t
+            if switches >= 4:
+                pos = _unit_pos_near(uid, f0)
+                if pos is not None and _near_static_threat(f0, pos):
+                    turret_dance_units += 1
+                    break
+
+    # Command freeze seconds (commander alive while 0 orders issued to any unit for >= 60s)
+    order_frames = sorted(int(o.get("frame", 0)) for o in orders)
+    freeze_seconds = 0
+    if snapshots:
+        snap_frames = [int(s.get("frame", 0)) for s in snapshots]
+        com_alive_frames = {
+            int(s.get("frame", 0))
+            for s in snapshots
+            if any(u.get("ready") and u.get("role") == "commander" for u in s.get("units", []))
+        }
+        last_order_f = -1
+        oi = 0
+        span_start = None
+        for sf in snap_frames:
+            while oi < len(order_frames) and order_frames[oi] <= sf:
+                last_order_f = order_frames[oi]
+                oi += 1
+            if sf in com_alive_frames and last_order_f >= 0 and (sf - last_order_f) >= 1800:
+                if span_start is None:
+                    span_start = last_order_f
+                freeze_seconds = max(freeze_seconds, int((sf - span_start) / 30))
+            else:
+                span_start = None
+
+    return {
+        "reclaim_orders": reclaim_orders,
+        "repair_orders": repair_orders,
+        "command_freeze_seconds": freeze_seconds,
+        "turret_dance_units": turret_dance_units,
+        "warzone_eco_builds": warzone_eco_builds,
+    }
+
+
 def _detect_anomalies(
     snapshots: list[dict[str, Any]],
     decisions: list[dict[str, Any]],
     work_events: list[dict[str, Any]],
+    *,
+    init: dict[str, Any] | None = None,
+    map_survey: dict[str, Any] | None = None,
+    orders: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     anomalies: list[dict[str, Any]] = []
+    orders = orders or []
+    init = init or {}
+    map_size = init.get("map_size") if isinstance(init.get("map_size"), list) else None
+    base = init.get("base") if isinstance(init.get("base"), list) else None
+    hostiles = init.get("expected_hostiles") if isinstance(init.get("expected_hostiles"), list) else []
 
     for ev in work_events:
         if ev.get("event") == "interrupted":
@@ -337,6 +491,265 @@ def _detect_anomalies(
                     "decision_id": dec.get("decision_id"),
                     "pos": dec.get("pos"),
                 })
+
+    # Factory facing check
+    for o in orders:
+        if o.get("order_type") == "build" and o.get("task") == "Factory":
+            facing = o.get("facing")
+            pos = o.get("pos")
+            if facing in (0, 1, 2, 3) and isinstance(pos, list) and len(pos) >= 2:
+                fx, fz = _facing_vec(int(facing))
+                px, pz = float(pos[0]), float(pos[1])
+                bad_reason = None
+                if map_size and len(map_size) >= 2:
+                    mw, mh = float(map_size[0]), float(map_size[1])
+                    if (fx > 0 and mw - px < 260.0) or (fx < 0 and px < 260.0) or (fz > 0 and mh - pz < 260.0) or (fz < 0 and pz < 260.0):
+                        bad_reason = "faces map edge"
+                if bad_reason is None and hostiles:
+                    h0 = hostiles[0]
+                    if isinstance(h0, list) and len(h0) >= 2:
+                        hx, hz = float(h0[0]) - px, float(h0[1]) - pz
+                        hlen = (hx * hx + hz * hz) ** 0.5
+                        if hlen > 1.0:
+                            dot_enemy = (fx * hx + fz * hz) / hlen
+                            if dot_enemy < -0.20 and base and len(base) >= 2:
+                                bx, bz = float(base[0]) - px, float(base[1]) - pz
+                                blen = (bx * bx + bz * bz) ** 0.5
+                                if blen > 1.0 and (fx * bx + fz * bz) / blen > 0.65:
+                                    bad_reason = "faces back toward base corner away from enemy"
+                if bad_reason:
+                    anomalies.append({
+                        "frame": int(o.get("frame", 0)),
+                        "severity": "warn",
+                        "kind": "factory_bad_facing",
+                        "title": f"Factory {o.get('target_def') or 'lab'} facing={facing} ({bad_reason})",
+                        "detail": f"built at ({px:.0f}, {pz:.0f})",
+                        "decision_id": o.get("decision_id"),
+                        "pos": pos,
+                    })
+
+    # Warzone / undefended far economy placement check
+    def_positions = [
+        o["pos"]
+        for o in orders
+        if o.get("order_type") == "build" and o.get("task") == "Defense" and isinstance(o.get("pos"), list)
+    ]
+    if base and len(base) >= 2:
+        for o in orders:
+            if o.get("order_type") != "build":
+                continue
+            task = str(o.get("task") or "")
+            tdef = str(o.get("target_def") or "").lower()
+            is_eco = task in {"Energy", "Converter"} or any(k in tdef for k in ("solar", "win", "fus", "conv"))
+            pos = o.get("pos")
+            if not is_eco or not isinstance(pos, list) or len(pos) < 2:
+                continue
+            d_base = _dist2d(pos, base)
+            closer_to_enemy = any(_dist2d(pos, h) < d_base for h in hostiles if isinstance(h, list) and len(h) >= 2)
+            has_def = any(_dist2d(pos, dp) <= 450.0 for dp in def_positions)
+            if (d_base > 750.0 or closer_to_enemy) and not has_def:
+                anomalies.append({
+                    "frame": int(o.get("frame", 0)),
+                    "severity": "warn",
+                    "kind": "warzone_eco_placement",
+                    "title": f"Undefended far eco build: {tdef or task} ({d_base:.0f}e from base)",
+                    "detail": f"pos=({float(pos[0]):.0f}, {float(pos[1]):.0f}) closer_to_enemy={closer_to_enemy}",
+                    "decision_id": o.get("decision_id"),
+                    "pos": pos,
+                })
+
+    # Turret-range dancing check
+    static_threats_by_frame = [
+        (int(s.get("frame", 0)), [th for th in (s.get("threats") or []) if th.get("stationary") and float(th.get("range", 0.0)) > 0.0])
+        for s in snapshots
+        if any(th.get("stationary") and float(th.get("range", 0.0)) > 0.0 for th in (s.get("threats") or []))
+    ]
+    if static_threats_by_frame:
+        pos_lookup: dict[int, list[tuple[int, tuple[float, float]]]] = {}
+        for s in snapshots:
+            sf = int(s.get("frame", 0))
+            for u in s.get("units", []):
+                uid = u.get("id")
+                if isinstance(uid, int):
+                    pos_lookup.setdefault(uid, []).append((sf, (float(u.get("x", 0.0)), float(u.get("z", 0.0)))))
+        orders_by_u: dict[int, list[dict[str, Any]]] = {}
+        for o in orders:
+            uid = o.get("unit_id")
+            if isinstance(uid, int) and o.get("order_type") in {"attack", "move"}:
+                orders_by_u.setdefault(uid, []).append(o)
+        for uid, u_ords in orders_by_u.items():
+            u_ords.sort(key=lambda r: int(r.get("frame", 0)))
+            pts = pos_lookup.get(uid, [])
+            for i in range(len(u_ords)):
+                f0 = int(u_ords[i].get("frame", 0))
+                switches = 0
+                prev_t = u_ords[i].get("order_type")
+                for j in range(i + 1, len(u_ords)):
+                    fj = int(u_ords[j].get("frame", 0))
+                    if fj - f0 > 180:
+                        break
+                    if u_ords[j].get("order_type") != prev_t:
+                        switches += 1
+                        prev_t = u_ords[j].get("order_type")
+                if switches >= 4 and pts:
+                    _, upos = min(pts, key=lambda pair: abs(pair[0] - f0))
+                    _, st_list = min(static_threats_by_frame, key=lambda pair: abs(pair[0] - f0))
+                    if any(_dist2d(upos, [th.get("x", 0.0), th.get("z", 0.0)]) <= float(th.get("range", 0.0)) + 120.0 for th in st_list):
+                        anomalies.append({
+                            "frame": f0,
+                            "severity": "warn",
+                            "kind": "turret_range_dance",
+                            "title": f"Unit {uid} ({u_ords[i].get('def_name')}) dancing in enemy turret range ({switches} switches/6s)",
+                            "detail": f"pos=({upos[0]:.0f}, {upos[1]:.0f})",
+                            "decision_id": None,
+                            "pos": [upos[0], upos[1]],
+                        })
+                        break
+
+    # Commander / AI command freeze check (>= 60s with ready commander and 0 orders)
+    if snapshots:
+        order_frames = sorted(int(o.get("frame", 0)) for o in orders)
+        last_order_f = -1
+        oi = 0
+        freeze_start: int | None = None
+        last_freeze_f = 0
+        for snap in snapshots:
+            sf = int(snap.get("frame", 0))
+            while oi < len(order_frames) and order_frames[oi] <= sf:
+                last_order_f = order_frames[oi]
+                oi += 1
+            has_com = any(u.get("ready") and u.get("role") == "commander" for u in snap.get("units", []))
+            if has_com and last_order_f >= 0 and (sf - last_order_f) >= 1800:
+                if freeze_start is None:
+                    freeze_start = last_order_f
+                last_freeze_f = sf
+            elif freeze_start is not None:
+                dur_s = int((last_freeze_f - freeze_start) / 30)
+                anomalies.append({
+                    "frame": freeze_start,
+                    "severity": "error",
+                    "kind": "commander_frozen",
+                    "title": f"Command freeze with Commander alive ({dur_s}s)",
+                    "detail": f"zero orders between frames {freeze_start}–{last_freeze_f}",
+                    "decision_id": None,
+                    "pos": None,
+                })
+                freeze_start = None
+        if freeze_start is not None:
+            dur_s = int((last_freeze_f - freeze_start) / 30)
+            anomalies.append({
+                "frame": freeze_start,
+                "severity": "error",
+                "kind": "commander_frozen",
+                "title": f"Command freeze with Commander alive ({dur_s}s)",
+                "detail": f"zero orders between frames {freeze_start}–{last_freeze_f}",
+                "decision_id": None,
+                "pos": None,
+            })
+
+    # Low reclaim check
+    if snapshots:
+        last_f = int(snapshots[-1].get("frame", 0))
+        seen_combat: set[int] = set()
+        alive_last: set[int] = {u.get("id") for u in snapshots[-1].get("units", []) if isinstance(u.get("id"), int)}
+        for s in snapshots:
+            for u in s.get("units", []):
+                if u.get("role") == "combat" and isinstance(u.get("id"), int):
+                    seen_combat.add(u["id"])
+        combat_lost = len(seen_combat - alive_last)
+        reclaim_ords = sum(1 for o in orders if o.get("order_type") == "reclaim" or o.get("task") == "reclaim")
+        if last_f >= 10800 and combat_lost >= 15 and reclaim_ords <= 5:
+            anomalies.append({
+                "frame": last_f,
+                "severity": "warn",
+                "kind": "low_reclaim",
+                "title": f"Low reclaim ({reclaim_ords} reclaim orders across {combat_lost} combat losses)",
+                "detail": "wrecks left unreclaimed on map",
+                "decision_id": None,
+                "pos": None,
+            })
+
+    # Undefended outer mex check (> 700e from base for >= 90s with 0 defenses within 420e)
+    if base and len(base) >= 2 and snapshots:
+        mex_undef_start: dict[int, tuple[int, list[float]]] = {}
+        mex_flagged: set[int] = set()
+        for snap in snapshots:
+            sf = int(snap.get("frame", 0))
+            defs = [
+                (float(u.get("x", 0.0)), float(u.get("z", 0.0)))
+                for u in snap.get("units", [])
+                if u.get("role") == "defense" or any(k in str(u.get("def", "")).lower() for k in ("llt", "lht", "hlt", "rl", "tur"))
+            ]
+            seen_now: set[int] = set()
+            for u in snap.get("units", []):
+                uid = u.get("id")
+                if not isinstance(uid, int) or not u.get("ready"):
+                    continue
+                if "mex" not in str(u.get("def", "")).lower():
+                    continue
+                pos = [float(u.get("x", 0.0)), float(u.get("z", 0.0))]
+                if _dist2d(pos, base) <= 700.0:
+                    continue
+                seen_now.add(uid)
+                has_def = any(_dist2d(pos, dpos) <= 420.0 for dpos in defs)
+                if has_def:
+                    mex_undef_start.pop(uid, None)
+                else:
+                    if uid not in mex_undef_start:
+                        mex_undef_start[uid] = (sf, pos)
+                    elif uid not in mex_flagged and (sf - mex_undef_start[uid][0]) >= 2700:
+                        mex_flagged.add(uid)
+                        anomalies.append({
+                            "frame": mex_undef_start[uid][0],
+                            "severity": "warn",
+                            "kind": "undefended_outer_mex",
+                            "title": f"Outer mex {uid} undefended for >= 90s",
+                            "detail": f"pos=({pos[0]:.0f}, {pos[1]:.0f}), {_dist2d(pos, base):.0f}e from base",
+                            "decision_id": None,
+                            "pos": pos,
+                        })
+            for uid in list(mex_undef_start):
+                if uid not in seen_now:
+                    mex_undef_start.pop(uid, None)
+
+    # Unrepaired high-value asset check (requires hp/max_hp/cost_metal in snapshots)
+    if snapshots:
+        repaired_ids = {
+            o.get("target_unit")
+            for o in orders
+            if o.get("order_type") == "repair" and isinstance(o.get("target_unit"), int)
+        }
+        dmg_start: dict[int, tuple[int, str, float, list[float]]] = {}
+        flagged_hv: set[int] = set()
+        for snap in snapshots:
+            sf = int(snap.get("frame", 0))
+            for u in snap.get("units", []):
+                uid = u.get("id")
+                if not isinstance(uid, int) or u.get("role") != "combat":
+                    continue
+                hp = u.get("hp")
+                max_hp = u.get("max_hp")
+                cost_m = float(u.get("cost_metal") or 0.0)
+                if hp is None or max_hp is None or float(max_hp) <= 0.0 or cost_m < 100.0:
+                    continue
+                ratio = float(hp) / float(max_hp)
+                if ratio < 0.55 and uid not in repaired_ids:
+                    pos = [float(u.get("x", 0.0)), float(u.get("z", 0.0))]
+                    if uid not in dmg_start:
+                        dmg_start[uid] = (sf, str(u.get("def") or "unit"), ratio, pos)
+                    elif uid not in flagged_hv and (sf - dmg_start[uid][0]) >= 900:
+                        flagged_hv.add(uid)
+                        anomalies.append({
+                            "frame": dmg_start[uid][0],
+                            "severity": "warn",
+                            "kind": "unrepaired_high_value",
+                            "title": f"Damaged high-value {dmg_start[uid][1]} ({uid}) unrepaired for >= 30s",
+                            "detail": f"hp={ratio*100:.0f}%, cost={cost_m:.0f}M",
+                            "decision_id": None,
+                            "pos": pos,
+                        })
+                else:
+                    dmg_start.pop(uid, None)
 
     # Detect sustained low-power spans (>= 15s) and metal-float spans with no expansion/production.
     low_start: int | None = None
@@ -433,7 +846,15 @@ def analyze_trace(parsed: dict[str, Any]) -> dict[str, Any]:
         "defense": _defense_metrics(decisions, work_events),
         "economy": _economy_metrics(snapshots),
         "squads": _squad_metrics(snapshots, decisions),
-        "anomalies": _detect_anomalies(snapshots, decisions, work_events),
+        "combat_and_process": _combat_and_process_metrics(snapshots, orders, parsed.get("init")),
+        "anomalies": _detect_anomalies(
+            snapshots,
+            decisions,
+            work_events,
+            init=parsed.get("init"),
+            map_survey=parsed.get("map_survey"),
+            orders=orders,
+        ),
     }
 
 
@@ -581,6 +1002,97 @@ class TraceCatalog:
         if not candidate.is_file():
             raise FileNotFoundError(f"Trace not found: {trace_id}")
         return candidate
+
+    def delete_trace(
+        self,
+        trace_id: str,
+        *,
+        protected_dirs: set[Path] | None = None,
+    ) -> dict[str, Any]:
+        """Safely delete a single recorded telemetry trace under an allowed root."""
+        cleaned = (trace_id or "").strip().replace("\\", "/")
+        if not cleaned or cleaned.startswith("/") or ".." in cleaned.split("/"):
+            raise TracePathError("Invalid trace identifier.")
+        parts = cleaned.split("/", 1)
+        if len(parts) != 2 or not parts[1]:
+            raise TracePathError("Trace identifier must include root and relative path.")
+        root_key, rel = parts
+        root = self.roots.get(root_key)
+        if root is None:
+            raise TracePathError(f"Unknown trace root: {root_key}")
+        if not rel.endswith(".jsonl"):
+            raise TracePathError("Trace file must end with .jsonl.")
+        raw_candidate = root / rel
+        if raw_candidate.is_symlink():
+            raise TracePathError("Refusing to delete symlink trace.")
+        path = self.resolve(trace_id)
+        if path.is_symlink():
+            raise TracePathError("Refusing to delete symlink trace.")
+        if not _is_trace_file(path):
+            raise TracePathError("Refusing to delete non-trace file.")
+        if protected_dirs:
+            for pdir in protected_dirs:
+                try:
+                    if path.is_relative_to(pdir.resolve()):
+                        raise TracePathError("Cannot delete a trace belonging to an active match.")
+                except OSError:
+                    continue
+        try:
+            path.unlink()
+        except OSError as exc:
+            return {
+                "removed": [],
+                "removed_count": 0,
+                "failed": [{"id": trace_id, "error": str(exc)}],
+            }
+        return {"removed": [trace_id], "removed_count": 1, "failed": []}
+
+    def delete_traces(
+        self,
+        *,
+        roots: set[str] | None = None,
+        prefixes: set[str] | None = None,
+        protected_dirs: set[Path] | None = None,
+    ) -> dict[str, Any]:
+        """Safely delete recorded telemetry traces across matching roots and optional AI prefixes."""
+        allowed_prefixes = _normalize_prefixes(prefixes)
+        protected_resolved: set[Path] = set()
+        for pdir in (protected_dirs or set()):
+            try:
+                protected_resolved.add(pdir.resolve())
+            except OSError:
+                continue
+        removed: list[str] = []
+        failed: list[dict[str, str]] = []
+        for root_key, root_path in self.roots.items():
+            if roots is not None and root_key not in roots:
+                continue
+            if not root_path.is_dir() or root_path.is_symlink():
+                continue
+            for path in sorted(root_path.rglob("*.jsonl")):
+                if not _is_trace_file(path, prefixes=allowed_prefixes):
+                    continue
+                if any(part in SKIP_DIR_PARTS for part in path.parts):
+                    continue
+                if path.is_symlink() or not path.is_file():
+                    continue
+                try:
+                    resolved = path.resolve()
+                    rel = resolved.relative_to(root_path)
+                except (OSError, ValueError):
+                    continue
+                if not resolved.is_relative_to(root_path):
+                    continue
+                trace_id = f"{root_key}/{rel.as_posix()}"
+                if any(resolved.is_relative_to(p) for p in protected_resolved):
+                    failed.append({"id": trace_id, "error": "Active match trace cannot be deleted while running."})
+                    continue
+                try:
+                    resolved.unlink()
+                    removed.append(trace_id)
+                except OSError as exc:
+                    failed.append({"id": trace_id, "error": str(exc)})
+        return {"removed": removed, "removed_count": len(removed), "failed": failed}
 
 
 class _LiveSession:

@@ -31,13 +31,25 @@ function countAiShortNames(ais) {
     return counts;
 }
 
-function formatAiChoiceLabel(ai, profile, shortNameCounts) {
-    return (shortNameCounts.get(ai.short_name) || 0) > 1
-        ? `${ai.name} (${ai.version}) · ${profile.name}`
-        : `${ai.name} · ${profile.name}`;
+function formatAiVersionTag(ai) {
+    if (ai?.is_current && ai?.pinned) return "Current, Pinned";
+    if (ai?.is_current) return "Current";
+    if (ai?.pinned) return "Pinned";
+    if (ai?.managed) return "Old";
+    return "";
 }
 
-function resolveInstalledAiChoice(savedValue, choiceValues) {
+function formatAiChoiceLabel(ai, profile, shortNameCounts) {
+    if ((shortNameCounts.get(ai.short_name) || 0) > 1) {
+        const tag = formatAiVersionTag(ai);
+        return tag
+            ? `${ai.name} (${ai.version} · ${tag}) · ${profile.name}`
+            : `${ai.name} (${ai.version}) · ${profile.name}`;
+    }
+    return `${ai.name} · ${profile.name}`;
+}
+
+function resolveInstalledAiChoice(savedValue, choiceValues, preferredCurrentValues = null) {
     let key = "";
     if (typeof savedValue === "string") {
         key = savedValue;
@@ -75,6 +87,10 @@ function resolveInstalledAiChoice(savedValue, choiceValues) {
     if (matches.length > 1 && /^1(?:-[0-9a-f]{16})?$/.test(oldVersion)) {
         const studioMatches = matches.filter(([, version]) => /^1(?:-[0-9a-f]{16})?$/.test(version));
         if (studioMatches.length === 1) return studioMatches[0][0];
+        if (Array.isArray(preferredCurrentValues)) {
+            const currentMatches = studioMatches.filter(([value]) => preferredCurrentValues.includes(value));
+            if (currentMatches.length === 1) return currentMatches[0][0];
+        }
     }
     return null;
 }

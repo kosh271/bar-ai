@@ -508,6 +508,17 @@ class InstallationTests(unittest.TestCase):
             self.assertEqual(status["status"], "up_to_date")
             self.assertEqual(status["pinned_versions"], [v1])
 
+            from app.installation import describe_managed_versions
+            desc = describe_managed_versions(self.data, self.engine, self.project.parent)
+            self.assertEqual(desc[(self.project.name, v1)], {"managed": True, "pinned": True, "is_current": False})
+            self.assertEqual(desc[(self.project.name, v2)], {"managed": True, "pinned": False, "is_current": True})
+
+            rows, issues = list_managed(self.data, (self.engine,), projects_root=self.project.parent)
+            self.assertEqual(issues, [])
+            by_ver = {row["version"]: row for row in rows if row["project"] == self.project.name}
+            self.assertEqual((by_ver[v1]["pinned"], by_ver[v1]["is_current"]), (True, False))
+            self.assertEqual((by_ver[v2]["pinned"], by_ver[v2]["is_current"]), (False, True))
+
             unpinned = unpin_version(self.data, self.engine, self.project.name, v1)
             self.assertEqual(unpinned, ())
             res3 = install(self.project, self.data, self.engine, lambda _msg: True)

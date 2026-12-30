@@ -510,3 +510,211 @@ class TelemetryTraceTests(unittest.TestCase):
             mgr.close_all()
             self.assertEqual(len(mgr._sessions), 0)
 
+    def test_catalog_delete_trace_and_delete_traces_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            studio_matches = root / "studio-matches"
+            local_traces = root / "local-traces"
+            saved_traces = root / "telemetry-traces"
+            active_run = studio_matches / "match-active"
+            old_run = studio_matches / "match-old"
+            for d in (active_run, old_run, local_traces, saved_traces):
+                d.mkdir(parents=True)
+
+            active_file = active_run / "zathras-ai0.jsonl"
+            old_file = old_run / "zathras-ai0.jsonl"
+            local_z = local_traces / "zathras-ai1-100-pid1.jsonl"
+            local_o = local_traces / "otherai-ai0-200-pid2.jsonl"
+            saved_z = saved_traces / "zathras-ai2-300-pid3.jsonl"
+            non_trace = local_traces / "notes.jsonl"
+            outside = root / "outside.jsonl"
+
+            for f in (active_file, old_file, local_z, local_o, saved_z, non_trace, outside):
+                f.write_text(json.dumps(_sample_events()[0]) + "\n", encoding="utf-8")
+
+            catalog = TraceCatalog(
+                root,
+                roots={
+                    "studio-matches": studio_matches,
+                    "local-traces": local_traces,
+                    "telemetry-traces": saved_traces,
+                },
+            )
+
+            # Path safety and guard checks
+            with self.assertRaises(TracePathError):
+                catalog.delete_trace("local-traces/../outside.jsonl")
+            with self.assertRaises(TracePathError):
+                catalog.delete_trace("unknown/zathras-ai0.jsonl")
+            with self.assertRaises(TracePathError):
+                catalog.delete_trace("local-traces/notes.jsonl")
+            with self.assertRaises(FileNotFoundError):
+                catalog.delete_trace("local-traces/zathras-ai99.jsonl")
+            with self.assertRaises(TracePathError):
+                catalog.delete_trace("studio-matches/match-active/zathras-ai0.jsonl", protected_dirs={active_run})
+
+            # Single delete succeeds
+            single = catalog.delete_trace("studio-matches/match-old/zathras-ai0.jsonl")
+            self.assertEqual(single["removed_count"], 1)
+            self.assertEqual(single["failed"], [])
+            self.assertFalse(old_file.exists())
+
+            # Scoped bulk delete removes Zathras traces across roots, protects active match, leaves otherai & non_trace
+            scoped = catalog.delete_traces(prefixes={"zathras"}, protected_dirs={active_run})
+            self.assertEqual(set(scoped["removed"]), {
+                "local-traces/zathras-ai1-100-pid1.jsonl",
+                "telemetry-traces/zathras-ai2-300-pid3.jsonl",
+            })
+            self.assertEqual(len(scoped["failed"]), 1)
+            self.assertEqual(scoped["failed"][0]["id"], "studio-matches/match-active/zathras-ai0.jsonl")
+            self.assertTrue(active_file.exists())
+            self.assertTrue(local_o.exists())
+            self.assertTrue(non_trace.exists())
+
+            # Unscoped delete on specific root removes remaining trace file
+            rest = catalog.delete_traces(roots={"local-traces"})
+            self.assertEqual(rest["removed"], ["local-traces/otherai-ai0-200-pid2.jsonl"])
+            self.assertFalse(local_o.exists())
+            self.assertTrue(non_trace.exists())
+
+    def test_http_telemetry_trace_delete_endpoints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            studio_root_dir = root / "studio"
+            studio_root_dir.mkdir()
+            (studio_root_dir / "index.html").write_text("ok", encoding="utf-8")
+            projects_dir = root / "projects"
+            projects_dir.mkdir()
+            for pname in ("Zathras", "OtherAI"):
+                pdir = projects_dir / pname
+                pdir.mkdir()
+                (pdir / "project.json").write_text(
+                    json.dumps({"name": pname, "short_name": pname, "default_profile": "default"}),
+                    encoding="utf-8",
+                )
+            local_dir = root / "local-traces"
+            saved_dir = root / "telemetry-traces"
+            local_dir.mkdir()
+            saved_dir.mkdir()
+            f_z1 = local_dir / "zathras-ai0-100-pid1.jsonl"
+            f_z2 = saved_dir / "zathras-ai1-200-pid2.jsonl"
+            f_o1 = local_dir / "otherai-ai0-300-pid3.jsonl"
+            for f in (f_z1, f_z2, f_o1):
+                f.write_text(json.dumps(_sample_events()[0]) + "\n", encoding="utf-8")
+
+            server = StudioServer(
+                ("127.0.0.1", 0),
+                projects_root=projects_dir,
+                settings_path=root / "settings.json",
+                studio_root=studio_root_dir,
+                telemetry_trace_roots={"local-traces": local_dir, "telemetry-traces": saved_dir},
+            )
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            self.addCleanup(lambda: (server.shutdown(), server.server_close(), t.join(timeout=2)))
+            base = f"http://127.0.0.1:{server.server_port}"
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+            def req(path, *, method="GET", body=None, token=True):
+                headers = {"X-Workshop-Token": server.session_token} if token else {}
+                data = None if body is None else json.dumps(body).encode("utf-8")
+                r = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+                try:
+                    resp = opener.open(r)
+                except urllib.error.HTTPError as err:
+                    resp = err
+                body_text = resp.read().decode("utf-8")
+                parsed = json.loads(body_text) if resp.headers.get_content_type() == "application/json" else body_text
+                return resp.status, parsed
+
+            self.assertEqual(req("/api/telemetry/trace/delete", method="POST", body={"all": True}, token=False)[0], 401)
+            self.assertEqual(req("/api/telemetry/trace/delete", method="POST", body={})[0], 400)
+            self.assertEqual(req("/api/telemetry/trace/delete", method="POST", body={"id": "local-traces/../escape.jsonl"})[0], 400)
+            self.assertEqual(req("/api/telemetry/trace/delete", method="POST", body={"id": "local-traces/zathras-ai99.jsonl"})[0], 404)
+            self.assertEqual(req("/api/telemetry/trace/delete", method="POST", body={"all": True, "project": 123})[0], 400)
+
+            # Single delete
+            st, res_one = req("/api/telemetry/trace/delete", method="POST", body={"id": "local-traces/zathras-ai0-100-pid1.jsonl"})
+            self.assertEqual(st, 200)
+            self.assertEqual(res_one["removed_count"], 1)
+            self.assertFalse(f_z1.exists())
+
+            # Scoped clear all removes only Zathras across remaining roots
+            st, res_scoped = req("/api/telemetry/trace/delete", method="POST", body={"all": True, "project": "Zathras"})
+            self.assertEqual(st, 200)
+            self.assertEqual(res_scoped["removed"], ["telemetry-traces/zathras-ai1-200-pid2.jsonl"])
+            self.assertFalse(f_z2.exists())
+            self.assertTrue(f_o1.exists())
+
+            # Full clear all removes remaining trace
+            st, res_all = req("/api/telemetry/trace/delete", method="POST", body={"all": True})
+            self.assertEqual(st, 200)
+            self.assertEqual(res_all["removed"], ["local-traces/otherai-ai0-300-pid3.jsonl"])
+            self.assertEqual(req("/api/telemetry/traces")[1]["traces"], [])
+
+    def test_detect_new_process_anomalies(self):
+        events = [
+            {
+                "v": 1, "seq": 1, "frame": 1, "ai": 0, "kind": "init",
+                "ai_name": "Zathras", "profile": "zathras", "faction": "leg",
+                "map_size": [3072, 2048], "base": [3024, 168],
+                "expected_hostiles": [[200, 1900]],
+                "enemy_start_boxes": [[0, 1400, 800, 2048]], "models": {},
+            },
+            # Factory facing North (2) into edge/corner instead of South (0)
+            {
+                "v": 1, "seq": 2, "frame": 990, "ai": 0, "kind": "order",
+                "unit_id": 1, "def_name": "legcom", "order_type": "build",
+                "task": "Factory", "target_def": "leglab", "pos": [2960, 400], "facing": 2,
+            },
+            # Undefended solar far from base in warzone
+            {
+                "v": 1, "seq": 3, "frame": 4470, "ai": 0, "kind": "order",
+                "unit_id": 2, "def_name": "legck", "order_type": "build",
+                "task": "Energy", "target_def": "legadvsol", "pos": [2048, 640], "facing": 0,
+            },
+            # Rapid attack<->move turret-range dancing by combat unit 4046
+            {"v": 1, "seq": 4, "frame": 7730, "ai": 0, "kind": "order", "unit_id": 4046, "def_name": "legcen", "order_type": "attack", "task": "attack", "target_unit": 5411},
+            {"v": 1, "seq": 5, "frame": 7740, "ai": 0, "kind": "order", "unit_id": 4046, "def_name": "legcen", "order_type": "move", "task": "move", "pos": [569, 1756]},
+            {"v": 1, "seq": 6, "frame": 7750, "ai": 0, "kind": "order", "unit_id": 4046, "def_name": "legcen", "order_type": "attack", "task": "attack", "target_unit": 5411},
+            {"v": 1, "seq": 7, "frame": 7760, "ai": 0, "kind": "order", "unit_id": 4046, "def_name": "legcen", "order_type": "move", "task": "move", "pos": [638, 1707]},
+            {"v": 1, "seq": 8, "frame": 7770, "ai": 0, "kind": "order", "unit_id": 4046, "def_name": "legcen", "order_type": "attack", "task": "attack", "target_unit": 5411},
+        ]
+        # Snapshot at 7740 with damaged Phobos near static LLT, outer mex undefended for >=90s
+        seq = 10
+        for f in range(7740, 11100, 300):
+            units = [
+                {"id": 1, "key": "1@-1", "def": "legcom", "x": 3024, "z": 168, "ready": True, "role": "commander", "hp": 2000, "max_hp": 3000, "cost_metal": 0},
+                {"id": 500, "key": "500@100", "def": "legmex", "x": 1976, "z": 1352, "ready": True, "role": "extractor", "hp": 500, "max_hp": 500, "cost_metal": 50},
+                {"id": 4046, "key": "4046@6000", "def": "legcen", "x": 450, "z": 1450, "ready": True, "role": "combat", "hp": 300, "max_hp": 840, "cost_metal": 140},
+            ]
+            if f == 7740:
+                for k in range(16):
+                    units.append({"id": 900 + k, "key": f"{900+k}@1", "def": "legcen", "x": 1000, "z": 1000, "ready": True, "role": "combat", "hp": 840, "max_hp": 840, "cost_metal": 140})
+            events.append({
+                "v": 1, "seq": seq, "frame": f, "ai": 0, "kind": "snapshot",
+                "economy": {"metal": 100.0, "energy": 500.0, "metal_income": 8.0, "energy_income": 100.0, "energy_usage": 50.0, "energy_capacity": 1000.0, "metal_capacity": 1000.0, "low_power": False, "needs_power": False, "workers_target": 1, "tower_limit": 0, "converter_limit": 0, "force_limit": 1},
+                "strategy": {"opening": "Expand", "air_started": False},
+                "units": units, "work": [], "defense_pending": [], "defense_sites": [], "factory_exits": [],
+                "cooldowns": {"retry_sites": [], "retry_spots": [], "resting": []},
+                "threats": [{"id": 5411, "def": "corllt", "x": 380, "z": 1420, "range": 435, "dps": 80, "stationary": True}],
+                "sightings": [], "enemy_economy": [], "squads": [],
+            })
+            seq += 1
+
+        parsed = parse_ndjson_lines([json.dumps(e) for e in events])
+        diag = parsed["diagnostics"]
+        kinds = {a["kind"] for a in diag["anomalies"]}
+        self.assertIn("factory_bad_facing", kinds)
+        self.assertIn("warzone_eco_placement", kinds)
+        self.assertIn("turret_range_dance", kinds)
+        self.assertIn("commander_frozen", kinds)
+        self.assertIn("low_reclaim", kinds)
+        self.assertIn("undefended_outer_mex", kinds)
+        self.assertIn("unrepaired_high_value", kinds)
+        cp = diag["combat_and_process"]
+        self.assertEqual(cp["warzone_eco_builds"], 1)
+        self.assertEqual(cp["turret_dance_units"], 1)
+        self.assertGreaterEqual(cp["command_freeze_seconds"], 60)
+
+

@@ -33,7 +33,7 @@ from .settings import (Settings, SettingsError, load_settings, load_studio_prefe
 from .studio_matches import MatchService
 from .studio_replays import ReplayHistory
 from .studio_runtime import RuntimeBuilds, describe
-from .telemetry_traces import LiveTraceManager, TraceCatalog, load_trace, normalize_ai_slug
+from .telemetry_traces import LiveTraceManager, TraceCatalog, TracePathError, load_trace, normalize_ai_slug
 
 APP_ROOT = Path(__file__).resolve().parent.parent
 PROJECTS_ROOT = APP_ROOT / "projects"
@@ -614,7 +614,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             "/api/profile/merge-preview", "/api/profile/merge",
             "/api/runtime", "/api/runtime/job", "/api/cpp", "/api/cpp/selected",
             "/api/preferences",
-            "/api/install", "/api/remove", "/api/installations/managed", "/api/settings",
+            "/api/install", "/api/remove", "/api/installations/managed", "/api/installations/pin", "/api/settings",
             "/api/match/cache", "/api/match/scan",
             "/api/catalog/start", "/api/catalog/cancel",
             "/api/match/start", "/api/match/cancel", "/api/match/cancel-game", "/api/match/replay/copy",
@@ -624,6 +624,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             "/api/experiment/delete",
             "/api/analysis/summarize", "/api/analysis/compare", "/api/analysis/search-logs",
             "/api/telemetry/live/connect", "/api/telemetry/live/disconnect", "/api/telemetry/live/save",
+            "/api/telemetry/trace/delete",
         }:
             return self._error(404, "Unknown API endpoint.")
         try:
@@ -681,6 +682,31 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     or next(iter(self.server.telemetry_traces.roots.values()))
                 )
                 return self._json(200, self.server.telemetry_live.save_session(self._string(payload["session_id"], "session_id"), target_dir))
+            if parsed.path == "/api/telemetry/trace/delete":
+                active_dirs = self.server.match_service.active_run_directories()
+                with self.server.write_lock:
+                    if set(payload) == {"id"}:
+                        trace_id = self._string(payload["id"], "id")
+                        try:
+                            return self._json(200, self.server.telemetry_traces.delete_trace(
+                                trace_id, protected_dirs=active_dirs,
+                            ))
+                        except FileNotFoundError as error:
+                            return self._error(404, str(error))
+                        except TracePathError as error:
+                            return self._error(400, str(error))
+                    if payload.get("all") is True and set(payload) <= {"all", "project"}:
+                        slugs: set[str] | None = None
+                        if "project" in payload and payload["project"] is not None:
+                            if not isinstance(payload["project"], str):
+                                raise ValueError("project must be a string.")
+                            project_key = payload["project"].strip()
+                            if project_key:
+                                slugs = self._telemetry_project_slugs_for_key(project_key)
+                        return self._json(200, self.server.telemetry_traces.delete_traces(
+                            prefixes=slugs, protected_dirs=active_dirs,
+                        ))
+                raise ValueError("Choose one trace ID or request deletion of all recorded traces.")
             if parsed.path in {"/api/client/heartbeat", "/api/client/close"}:
                 self._require_fields(payload, ("client_id",))
                 client_id = self._string(payload["client_id"], "client_id")
@@ -768,8 +794,42 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 root = Path(self._string(payload["bar_root"], "bar_root")).expanduser()
                 with self.server.write_lock:
                     found = discovery.discover(root)
-                    entries, issues = installation.list_managed(found.data, found.engines)
+                    entries, issues = installation.list_managed(
+                        found.data, found.engines, projects_root=self.server.projects_root,
+                    )
                 return self._json(200, {"installations": entries, "issues": issues})
+            if parsed.path == "/api/installations/pin":
+                self._require_fields(payload, ("project", "bar_root", "engine", "version", "pinned"))
+                if set(payload) != {"project", "bar_root", "engine", "version", "pinned"}:
+                    raise ValueError("Supply project, bar_root, engine, version, and pinned.")
+                short_name = self._string(payload["project"], "project")
+                bar_root = Path(self._string(payload["bar_root"], "bar_root")).expanduser()
+                engine = self._string(payload["engine"], "engine")
+                version = self._string(payload["version"], "version")
+                pinned = payload["pinned"]
+                if not isinstance(pinned, bool):
+                    raise ValueError("pinned must be a boolean.")
+                with self.server.write_lock:
+                    if self.server.match_service.is_busy("experiment"):
+                        raise MatchError("Wait for the experiment to finish before changing installed AIs.")
+                    if self.server.match_service.is_busy("match"):
+                        raise MatchError("Wait for the test queue to finish before changing installed AIs.")
+                    if self.server.match_service.is_busy("scan"):
+                        raise MatchError("Wait for the installed-content scan to finish before changing installed AIs.")
+                    found = discovery.discover(bar_root)
+                    if engine not in found.engines:
+                        raise ValueError("Selected engine is not installed.")
+                    if pinned:
+                        pinned_versions = installation.pin_version(found.data, engine, short_name, version)
+                    else:
+                        pinned_versions = installation.unpin_version(found.data, engine, short_name, version)
+                return self._json(200, {
+                    "project": short_name,
+                    "engine": engine,
+                    "version": version,
+                    "pinned": pinned,
+                    "pinned_versions": list(pinned_versions),
+                })
             if parsed.path in {"/api/install", "/api/remove"}:
                 with self.server.write_lock:
                     if self.server.match_service.is_busy("experiment"):
@@ -1619,6 +1679,19 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("Projects directory cannot be a link.")
         return projects.project_path(self.server.projects_root.resolve(), key)
 
+    def _telemetry_project_slugs_for_key(self, project_key: str) -> set[str] | None:
+        cleaned = project_key.strip()
+        if not cleaned:
+            return None
+        project_dir = self._project(cleaned)
+        metadata = projects._project_entry(project_dir)
+        slugs = {
+            slug
+            for value in (cleaned, metadata.get("short_name", ""), metadata.get("name", ""))
+            if (slug := normalize_ai_slug(value))
+        }
+        return slugs or None
+
     def _telemetry_project_slugs(self, query: str) -> set[str] | None:
         if not query:
             return None
@@ -1626,16 +1699,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         if set(parsed) - {"project"} or any(len(v) != 1 for v in parsed.values()):
             raise ValueError("Supply optional project key only.")
         project_key = parsed.get("project", [""])[0].strip()
-        if not project_key:
-            return None
-        project_dir = self._project(project_key)
-        metadata = projects._project_entry(project_dir)
-        slugs = {
-            slug
-            for value in (project_key, metadata.get("short_name", ""), metadata.get("name", ""))
-            if (slug := normalize_ai_slug(value))
-        }
-        return slugs or None
+        return self._telemetry_project_slugs_for_key(project_key)
 
     def _profile(self, payload: dict[str, Any], *, file_path: str | None = None,
                  metadata_only: bool = False) -> list[dict[str, str]]:

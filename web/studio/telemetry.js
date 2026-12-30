@@ -225,11 +225,25 @@
         return Array.isArray(trace?.snapshots) && trace.snapshots.some(s => isValidControlGrid(s?.control_grid));
     }
 
+    function terrainCellColor(ch) {
+        if (ch === "1") return "rgba(94, 200, 229, 0.08)";
+        if (ch === "2") return "rgba(250, 173, 20, 0.22)";
+        return "rgba(240, 90, 90, 0.22)";
+    }
+
     function controlCellColor(ch) {
         if (ch === "F" || ch === "1") return "rgba(74, 222, 128, 0.22)";
         if (ch === "H" || ch === "2") return "rgba(240, 90, 90, 0.22)";
         if (ch === "C" || ch === "3") return "rgba(250, 204, 21, 0.24)";
         return null;
+    }
+
+    function formatTraceSourceBadge(root) {
+        if (root === "studio-matches") return "Match";
+        if (root === "local-traces") return "Local BAR";
+        if (root === "telemetry-traces") return "Saved";
+        if (root === "matches") return "Legacy";
+        return String(root || "Trace");
     }
 
     function filterOnlineInstances(instances) {
@@ -252,7 +266,9 @@
         TERRAIN_LAYERS,
         availableTerrainLayers,
         hasControlGridData,
+        terrainCellColor,
         controlCellColor,
+        formatTraceSourceBadge,
         filterOnlineInstances,
         pickLiveInstancePort,
         formatClock,
@@ -469,8 +485,7 @@
                 for (let gz = 0; gz < rows.length; gz += 1) {
                     const row = rows[gz];
                     for (let gx = 0; gx < row.length; gx += 1) {
-                        const open = row[gx] === "1";
-                        ctx.fillStyle = open ? "rgba(94, 200, 229, 0.08)" : "rgba(240, 90, 90, 0.22)";
+                        ctx.fillStyle = terrainCellColor(row[gx]);
                         ctx.fillRect(ox + gx * cs, oy + gz * cs, cs + 0.5, cs + 0.5);
                     }
                 }
@@ -1298,6 +1313,11 @@
         }
     }
 
+    let activeRefreshTraces = null;
+    window.StudioTelemetry = {
+        refreshRecordedTraces: () => (activeRefreshTraces ? activeRefreshTraces() : Promise.resolve()),
+    };
+
     window.telemetryInspectorView = async function telemetryInspectorView(target) {
         stopTimers();
         const curKey = activeProjectKey();
@@ -1506,18 +1526,71 @@
                     for (const item of telemetryState.traces) {
                         const opt = document.createElement("option");
                         opt.value = item.id;
+                        const badge = formatTraceSourceBadge(item.root);
                         const aiTag = item.ai_name ? `${item.ai_name} · ` : "";
                         const rawRes = String(item.match?.result || "").split(/\r?\n/)[0].trim();
                         const resLabel = rawRes.length > 48 ? `${rawRes.slice(0, 47)}…` : (rawRes || "?");
                         const tag = item.match?.scenario
                             ? `${item.match.scenario} (${resLabel})`
                             : (item.match?.map ? `${item.match.map} (${resLabel})` : item.group);
-                        opt.textContent = `${aiTag}${tag} · ${item.filename} · ${item.faction || "?"}/${item.selected_factory || "?"} · f=${item.last_frame}`;
+                        opt.textContent = `[${badge}] ${aiTag}${tag} · ${item.filename} · ${item.faction || "?"}/${item.selected_factory || "?"} · f=${item.last_frame}`;
                         opt.selected = item.id === telemetryState.selectedTraceId;
                         select.append(opt);
                     }
                 }
-                select.addEventListener("change", () => { telemetryState.selectedTraceId = select.value; });
+                const deleteBtn = button("Delete", async () => {
+                    if (!telemetryState.selectedTraceId) return;
+                    if (!confirm("Permanently delete the selected recorded trace?")) return;
+                    try {
+                        const res = await api("/api/telemetry/trace/delete", {id: telemetryState.selectedTraceId});
+                        const failures = Array.isArray(res.failed) ? res.failed : [];
+                        await loadTraceList();
+                        if (telemetryState.selectedTraceId) {
+                            await loadSelectedTrace();
+                        } else {
+                            telemetryState.trace = null;
+                        }
+                        renderSourceBar();
+                        refreshAll();
+                        if (failures.length) {
+                            sourcePanel.append(notice(failures.map(f => `${f.id}: ${f.error}`).join(" "), true));
+                        }
+                    } catch (err) {
+                        sourcePanel.append(notice(errorText(err), true));
+                    }
+                }, "button subtle");
+                deleteBtn.disabled = !telemetryState.selectedTraceId;
+                const clearBtn = button("Clear all", async () => {
+                    if (!telemetryState.traces.length) return;
+                    const scopedProject = (!telemetryState.showAllAis && activeProjectKey()) ? activeProjectKey() : "";
+                    const promptMsg = scopedProject
+                        ? `Permanently delete all recorded traces for ${activeProjectLabel()} (including local BAR and saved snapshots)?`
+                        : "Permanently delete all recorded traces across all AIs (including match, local BAR, and saved snapshots)?";
+                    if (!confirm(promptMsg)) return;
+                    try {
+                        const body = scopedProject ? {all: true, project: scopedProject} : {all: true};
+                        const res = await api("/api/telemetry/trace/delete", body);
+                        const failures = Array.isArray(res.failed) ? res.failed : [];
+                        await loadTraceList();
+                        if (telemetryState.selectedTraceId) {
+                            await loadSelectedTrace();
+                        } else {
+                            telemetryState.trace = null;
+                        }
+                        renderSourceBar();
+                        refreshAll();
+                        if (failures.length) {
+                            sourcePanel.append(notice(failures.map(f => `${f.id}: ${f.error}`).join(" "), true));
+                        }
+                    } catch (err) {
+                        sourcePanel.append(notice(errorText(err), true));
+                    }
+                }, "button subtle");
+                clearBtn.disabled = !telemetryState.traces.length;
+                select.addEventListener("change", () => {
+                    telemetryState.selectedTraceId = select.value;
+                    deleteBtn.disabled = !telemetryState.selectedTraceId;
+                });
                 row.append(
                     select,
                     button("Load trace", async () => {
@@ -1536,6 +1609,8 @@
                             sourcePanel.append(notice(errorText(err), true));
                         }
                     }, "button subtle"),
+                    deleteBtn,
+                    clearBtn,
                 );
             } else {
                 const instSel = document.createElement("select");
@@ -1902,6 +1977,19 @@
 
             mapPanel.replaceChildren(toolbar, canvasEl, canvasStatusEl);
         }
+
+        activeRefreshTraces = async () => {
+            if (!shell.isConnected) return;
+            const prevId = telemetryState.selectedTraceId;
+            await loadTraceList();
+            if (!telemetryState.selectedTraceId) {
+                telemetryState.trace = null;
+            } else if (telemetryState.selectedTraceId !== prevId) {
+                await loadSelectedTrace();
+            }
+            renderSourceBar();
+            refreshAll();
+        };
 
         renderMapPanel();
         renderSourceBar();

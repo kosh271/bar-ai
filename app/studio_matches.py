@@ -237,6 +237,13 @@ class MatchService:
                         phase_elapsed_seconds=max(0.0, now - task.phase_started) if task.phase_started else None,
                         engine={"state": engine_state, "exit_code": code},
                     )
+            if (
+                self._scan_key is not None
+                and isinstance(snapshot.get("result"), dict)
+                and isinstance(snapshot["result"].get("content"), dict)
+            ):
+                scan_root, scan_engine = self._scan_key
+                self._enrich_managed_ais(snapshot["result"]["content"], scan_root / "data", scan_engine)
             return snapshot
 
     def cancel(self, expected_id: str | None = None) -> dict:
@@ -628,6 +635,24 @@ class MatchService:
         content["ais"] = kept
         return True
 
+    def _enrich_managed_ais(self, content: dict, data: Path, engine: str) -> None:
+        ais = content.get("ais")
+        if not isinstance(ais, list):
+            return
+        meta = installation.describe_managed_versions(data, engine, self.projects_root)
+        for ai in ais:
+            if not isinstance(ai, dict):
+                continue
+            info = meta.get((ai.get("short_name", ""), ai.get("version", "")))
+            if info is not None:
+                ai["managed"] = True
+                ai["pinned"] = info["pinned"]
+                ai["is_current"] = info["is_current"]
+            else:
+                ai.pop("managed", None)
+                ai.pop("pinned", None)
+                ai.pop("is_current", None)
+
     def cached_content(self, bar_root: str | Path, engine: str) -> dict | None:
         if not isinstance(bar_root, (str, Path)) or not str(bar_root).strip():
             raise headless.MatchError("BAR root is required.")
@@ -654,7 +679,9 @@ class MatchService:
                     settings.save_content_cache(path, data, engine, content)
                 except settings.SettingsError:
                     pass
-            return copy.deepcopy(content) if current_scan else content
+            result = copy.deepcopy(content) if current_scan else content
+            self._enrich_managed_ais(result, data, engine)
+            return result
 
     def sync_installed_ai(
         self, bar_root: str | Path, engine: str, short_name: str,
@@ -1485,6 +1512,42 @@ class MatchService:
             "total_runs": len(run_sizes),
             "total_bytes": sum(run_sizes.values()),
         }
+
+    def active_run_directories(self) -> set[Path]:
+        """Return resolved run directories currently owned by an active match or experiment."""
+        with self._lock:
+            if self._state["state"] not in ("running", "cancelling"):
+                return set()
+            matches_dir = self._matches_dir()
+            active: set[Path] = set()
+            for task in self._active_games.values():
+                if getattr(task, "path", None) is not None:
+                    try:
+                        active.add(Path(task.path).resolve())
+                    except OSError:
+                        pass
+                for key in ("run_id", "smoke_run_id"):
+                    rid = task.logs.get(key)
+                    if isinstance(rid, str) and _RUN_ID.fullmatch(rid):
+                        try:
+                            active.add((matches_dir / rid).resolve())
+                        except OSError:
+                            pass
+            for batch in self._batches:
+                for task in batch.games:
+                    if getattr(task, "path", None) is not None:
+                        try:
+                            active.add(Path(task.path).resolve())
+                        except OSError:
+                            pass
+            for key in ("run_id", "smoke_run_id"):
+                rid = self._state["logs"].get(key)
+                if isinstance(rid, str) and _RUN_ID.fullmatch(rid):
+                    try:
+                        active.add((matches_dir / rid).resolve())
+                    except OSError:
+                        pass
+            return active
 
     def delete_history(self, entry_id: str | None = None) -> dict:
         """Delete one saved match history entry or clear all match history along with associated run artifacts."""

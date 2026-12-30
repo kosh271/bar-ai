@@ -217,4 +217,29 @@ test("resolveInstalledAiChoice rebinds stale native AI versions and formatAiChoi
         vm.runInContext(`formatAiChoiceLabel({short_name: "BARb", version: "stable", name: "BARbarIAn"}, {name: "Hard"}, counts)`, context),
         "BARbarIAn · Hard",
     );
+
+    // Version tags disambiguate current, pinned, current+pinned, and old managed duplicates
+    assert.equal(
+        vm.runInContext(`formatAiChoiceLabel({short_name: "Zathras", version: "1-6d13fe1119ef1928", name: "Zathras", managed: true, is_current: true, pinned: false}, {name: "Zathras"}, counts)`, context),
+        "Zathras (1-6d13fe1119ef1928 · Current) · Zathras",
+    );
+    assert.equal(
+        vm.runInContext(`formatAiChoiceLabel({short_name: "Zathras", version: "1-9a497eb75a5eee87", name: "Zathras", managed: true, is_current: false, pinned: true}, {name: "Zathras"}, counts)`, context),
+        "Zathras (1-9a497eb75a5eee87 · Pinned) · Zathras",
+    );
+    assert.equal(
+        vm.runInContext(`formatAiChoiceLabel({short_name: "Zathras", version: "1-6d13fe1119ef1928", name: "Zathras", managed: true, is_current: true, pinned: true}, {name: "Zathras"}, counts)`, context),
+        "Zathras (1-6d13fe1119ef1928 · Current, Pinned) · Zathras",
+    );
+    assert.equal(
+        vm.runInContext(`formatAiChoiceLabel({short_name: "Zathras", version: "1-1111111111111111", name: "Zathras", managed: true, is_current: false, pinned: false}, {name: "Zathras"}, counts)`, context),
+        "Zathras (1-1111111111111111 · Old) · Zathras",
+    );
+
+    // preferredCurrentValues resolves ambiguity when two Studio native versions exist
+    context.preferredCurrent = [JSON.stringify(["Zathras", "1-1111111111111111", "zathras"])];
+    assert.equal(
+        vm.runInContext(`resolveInstalledAiChoice(${JSON.stringify(["Zathras", "1-02ed7e17a3178610", "zathras"])}, ambiguousChoices, preferredCurrent)`, context),
+        context.preferredCurrent[0],
+    );
 });
