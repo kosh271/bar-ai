@@ -59,6 +59,8 @@ window.StudioCustomDesign = (() => {
         layer: "bot",
         overlays: {
             metal: true,
+            geos: true,
+            zones: true,
             chokepoints: true,
             manualChokepoints: true,
             startBoxes: true,
@@ -438,6 +440,7 @@ window.StudioCustomDesign = (() => {
         const access = survey.access || {};
         const passages = Array.isArray(survey.passages) ? survey.passages : [];
         const deposits = Array.isArray(survey.deposits) ? survey.deposits : [];
+        const geoSpots = Array.isArray(survey.geo_spots) ? survey.geo_spots : [];
         const clusters = Array.isArray(survey.clusters) ? survey.clusters : [];
         const deadEnds = passages.filter(p => Boolean(p && p.leads_nowhere)).length;
         const primaryPassages = passages.filter(p => Boolean(p && p.primary)).length;
@@ -463,6 +466,10 @@ window.StudioCustomDesign = (() => {
             (survey.control_grid && Array.isArray(survey.control_grid.rows) && survey.control_grid.rows.length)
             || (Array.isArray(trace?.snapshots) && trace.snapshots.some(s => s?.control_grid?.rows?.length)),
         );
+        const tzZones = Array.isArray(survey.territory_zones?.zones) ? survey.territory_zones.zones : [];
+        const landZoneCount = tzZones.filter(z => z && z.domain === "land").length;
+        const vehicleZoneCount = tzZones.filter(z => z && z.domain === "vehicle").length;
+        const seaZoneCount = tzZones.filter(z => z && z.domain === "sea").length;
         return {
             mapName: resolveTraceMapName(trace, traceMeta),
             mapSize,
@@ -472,10 +479,14 @@ window.StudioCustomDesign = (() => {
             accessPreferred: access.preferred || "—",
             wetStart: Boolean(access.wet_start),
             depositCount: deposits.length,
+            geoCount: geoSpots.length,
             clusterCount: clusters.length,
             passageCount: passages.length,
             primaryPassages,
             deadEnds,
+            landZoneCount,
+            vehicleZoneCount,
+            seaZoneCount,
             availableLayers,
             hasControlGrid,
             snapshotCount: Array.isArray(trace?.snapshots) ? trace.snapshots.length : 0,
@@ -520,8 +531,14 @@ window.StudioCustomDesign = (() => {
                 {label: "Impassable (0)", color: "rgba(240, 90, 90, 0.65)", shape: "cell"},
             );
         }
+        if (overlays.zones) {
+            items.push({label: "Territory zones", color: "rgba(96, 165, 250, 0.45)", shape: "cell"});
+        }
         if (overlays.metal) {
             items.push({label: "Metal", color: "#5eead4", shape: "dot"});
+        }
+        if (overlays.geos) {
+            items.push({label: "Geothermal", color: "#fb923c", shape: "diamond"});
         }
         if (overlays.chokepoints) {
             items.push(
@@ -759,6 +776,65 @@ window.StudioCustomDesign = (() => {
         return null;
     }
 
+    function decodeZoneCells(b64, expectedLen = 0) {
+        if (!b64 || typeof b64 !== "string") return null;
+        const bytes = decodeBase64Bytes(b64);
+        if (!bytes || bytes.length < 2) return null;
+        const count = Math.floor(bytes.length / 2);
+        const len = expectedLen > 0 ? Math.min(expectedLen, count) : count;
+        const out = new Uint16Array(len);
+        for (let i = 0; i < len; i += 1) {
+            out[i] = bytes[i * 2] | (bytes[i * 2 + 1] << 8);
+        }
+        return out;
+    }
+
+    function getCachedZoneGrid(tz, key) {
+        if (!tz || typeof tz !== "object" || !tz.w || !tz.h) return null;
+        const cacheKey = key === "sea" ? "_seaU16" : (key === "vehicle" ? "_vehicleU16" : "_landU16");
+        const b64Key = key === "sea" ? "sea_cells_b64" : (key === "vehicle" ? "vehicle_cells_b64" : "land_cells_b64");
+        if (tz[cacheKey] === undefined) {
+            tz[cacheKey] = tz[b64Key] ? decodeZoneCells(tz[b64Key], tz.w * tz.h) : null;
+        }
+        return tz[cacheKey];
+    }
+
+    function zoneFillColor(zoneId, domain = "land", alpha = 0.24) {
+        const golden = 0.618033988749895;
+        let h = ((Number(zoneId) || 0) * golden + (domain === "sea" ? 0.55 : (domain === "vehicle" ? 0.28 : 0.08))) % 1.0;
+        let s = 62;
+        let l = 52;
+        if (domain === "sea") {
+            h = 0.50 + h * 0.18;
+            s = 70;
+            l = 48;
+        }
+        return `hsla(${Math.round(h * 360)}, ${s}%, ${l}%, ${alpha})`;
+    }
+
+    function zoneAtPoint(survey, wx, wz, mw, mh, layerId = "") {
+        const tz = survey?.territory_zones;
+        if (!tz || !tz.w || !tz.h || !Array.isArray(tz.zones) || !mw || !mh) return null;
+        const gx = Math.max(0, Math.min(tz.w - 1, Math.floor((wx / mw) * tz.w)));
+        const gz = Math.max(0, Math.min(tz.h - 1, Math.floor((wz / mh) * tz.h)));
+        const wantSea = layerId === "sea_shallow" || layerId === "sea_deep";
+        const wantVeh = layerId === "vehicle";
+        const grids = wantSea
+            ? [getCachedZoneGrid(tz, "sea"), getCachedZoneGrid(tz, "land")]
+            : (wantVeh
+                ? [getCachedZoneGrid(tz, "vehicle"), getCachedZoneGrid(tz, "land"), getCachedZoneGrid(tz, "sea")]
+                : [getCachedZoneGrid(tz, "land"), getCachedZoneGrid(tz, "sea")]);
+        for (const grid of grids) {
+            if (!grid) continue;
+            const val = grid[gz * tz.w + gx];
+            if (val && val !== 0xFFFF) {
+                const zid = val - 1;
+                return tz.zones.find(z => z && z.id === zid) || null;
+            }
+        }
+        return null;
+    }
+
     function sampleHeightAt(heightmap, wx, wz, mw, mh) {
         if (!heightmap || !heightmap.w || !heightmap.h || !mw || !mh) return null;
         if (!heightmap._bytes && heightmap.values_b64) {
@@ -881,6 +957,72 @@ window.StudioCustomDesign = (() => {
             }
         }
 
+        // 1b. Enclosed Territory Zones overlay (land &/or sea)
+        if (terrainState.overlays.zones && survey.territory_zones && survey.territory_zones.w && survey.territory_zones.h) {
+            const tz = survey.territory_zones;
+            const zw = Number(tz.w) || 0;
+            const zh = Number(tz.h) || 0;
+            const zcsW = (mw / Math.max(1, zw)) * scale;
+            const zcsH = (mh / Math.max(1, zh)) * scale;
+            const zById = new Map();
+            for (const z of (tz.zones || [])) {
+                if (z && z.id !== undefined) zById.set(z.id, z);
+            }
+            const showSea = terrainState.layer === "sea_shallow" || terrainState.layer === "sea_deep" || terrainState.layer === "off" || terrainState.layer === "heightmap";
+            const vg = terrainState.layer === "vehicle" ? getCachedZoneGrid(tz, "vehicle") : null;
+            const showVehicle = Boolean(vg);
+            const showLand = !showVehicle && terrainState.layer !== "sea_shallow" && terrainState.layer !== "sea_deep";
+            const gridsToDraw = [];
+            if (showVehicle) {
+                gridsToDraw.push(["vehicle", vg, 0.24]);
+            } else if (showLand) {
+                const lg = getCachedZoneGrid(tz, "land");
+                if (lg) gridsToDraw.push(["land", lg, 0.24]);
+            }
+            if (showSea) {
+                const sg = getCachedZoneGrid(tz, "sea");
+                if (sg) gridsToDraw.push(["sea", sg, 0.26]);
+            }
+            ctx.save();
+            for (const [domDefault, cells, alpha] of gridsToDraw) {
+                for (let gz = 0; gz < zh; gz += 1) {
+                    const row = gz * zw;
+                    for (let gx = 0; gx < zw; gx += 1) {
+                        const val = cells[row + gx];
+                        if (!val) continue;
+                        if (val === 0xFFFF) {
+                            ctx.fillStyle = "rgba(255, 255, 255, 0.42)";
+                            ctx.fillRect(ox + gx * zcsW, oy + gz * zcsH, zcsW + 0.4, zcsH + 0.4);
+                            continue;
+                        }
+                        const zid = val - 1;
+                        const zObj = zById.get(zid);
+                        const dom = zObj?.domain || domDefault;
+                        const isBorder = (gx + 1 < zw && cells[row + gx + 1] && cells[row + gx + 1] !== val && cells[row + gx + 1] !== 0xFFFF)
+                            || (gz + 1 < zh && cells[row + zw + gx] && cells[row + zw + gx] !== val && cells[row + zw + gx] !== 0xFFFF);
+                        ctx.fillStyle = zoneFillColor(zid, dom, isBorder ? 0.72 : alpha);
+                        ctx.fillRect(ox + gx * zcsW, oy + gz * zcsH, zcsW + 0.5, zcsH + 0.5);
+                    }
+                }
+            }
+            ctx.font = "bold 10px ui-monospace, Menlo, Consolas, monospace";
+            const totalZones = (tz.zones || []).length;
+            const minArea = totalZones > 25 ? (0.012 * mw * mh) / Math.max(1, terrainState.camera.zoom) : 0;
+            for (const z of (tz.zones || [])) {
+                if (!z || (z.domain === "sea" && !showSea) || (z.domain === "vehicle" && !showVehicle) || (z.domain === "land" && !showLand)) continue;
+                if ((Number(z.area) || 0) < minArea) continue;
+                const zx = toX(z.x);
+                const zy = toY(z.z);
+                const lbl = `Z${z.id}`;
+                ctx.strokeStyle = "rgba(11, 17, 24, 0.9)";
+                ctx.lineWidth = 2.6;
+                ctx.strokeText(lbl, zx - 6, zy + 3);
+                ctx.fillStyle = "rgba(248, 250, 252, 0.92)";
+                ctx.fillText(lbl, zx - 6, zy + 3);
+            }
+            ctx.restore();
+        }
+
         // 2. Enemy start boxes
         if (terrainState.overlays.startBoxes) {
             for (const box of (init.enemy_start_boxes || [])) {
@@ -915,13 +1057,46 @@ window.StudioCustomDesign = (() => {
             }
         }
 
-        // 4. Zathras chokepoints (bad ones are hidden from the map!)
+        // 3b. Geothermal spots
+        if (terrainState.overlays.geos) {
+            for (const g of (survey.geo_spots || [])) {
+                const gx = toX(g.x);
+                const gy = toY(g.z);
+                const r = 6.5;
+                ctx.save();
+                ctx.beginPath();
+                ctx.arc(gx, gy, r + 3.5, 0, Math.PI * 2);
+                ctx.fillStyle = "rgba(251, 146, 60, 0.35)";
+                ctx.fill();
+                ctx.beginPath();
+                ctx.moveTo(gx, gy - r);
+                ctx.lineTo(gx + r, gy);
+                ctx.lineTo(gx, gy + r);
+                ctx.lineTo(gx - r, gy);
+                ctx.closePath();
+                ctx.fillStyle = "#f97316";
+                ctx.fill();
+                ctx.strokeStyle = "#0b1118";
+                ctx.lineWidth = 1.6;
+                ctx.stroke();
+                ctx.beginPath();
+                ctx.arc(gx, gy, 2.0, 0, Math.PI * 2);
+                ctx.fillStyle = "#fff7ed";
+                ctx.fill();
+                ctx.restore();
+            }
+        }
+
+        // 4. Zathras chokepoints (bad ones are hidden; non-matching domains dimmed when a domain layer is active!)
         if (terrainState.overlays.chokepoints) {
+            const activeDomain = layerToDomain(terrainState.layer);
             const zRows = Array.isArray(options.zathrasRows)
                 ? options.zathrasRows
                 : (survey.passages || []).map(p => ({...p, status: "ok"}));
             for (const p of zRows) {
                 if (p.status === "bad") continue;
+                const pDomains = normalizeDomains(p.domains, p.domain);
+                const matchesLayer = !activeDomain || pDomains.includes(activeDomain);
                 const px = toX(p.x);
                 const py = toY(p.z);
                 const deadEnd = Boolean(p.leads_nowhere);
@@ -932,22 +1107,28 @@ window.StudioCustomDesign = (() => {
                         : p.domain === "amphibious"
                             ? "rgba(45, 212, 191, 0.9)"
                             : "rgba(250, 204, 21, 0.95)";
+                ctx.save();
+                if (!matchesLayer) {
+                    ctx.globalAlpha = 0.25;
+                    ctx.setLineDash([4, 4]);
+                }
                 if (Array.isArray(p.anchors) && p.anchors.length === 2) {
                     ctx.beginPath();
                     ctx.moveTo(toX(p.anchors[0][0]), toY(p.anchors[0][1]));
                     ctx.lineTo(px, py);
                     ctx.lineTo(toX(p.anchors[1][0]), toY(p.anchors[1][1]));
                     ctx.strokeStyle = stroke;
-                    ctx.lineWidth = 2.0;
+                    ctx.lineWidth = matchesLayer ? 2.0 : 1.4;
                     ctx.stroke();
                 }
                 ctx.beginPath();
-                ctx.arc(px, py, 4.5, 0, Math.PI * 2);
+                ctx.arc(px, py, matchesLayer ? 4.5 : 3.2, 0, Math.PI * 2);
                 ctx.fillStyle = deadEnd ? "#64748b" : "#fde047";
                 ctx.fill();
                 ctx.strokeStyle = "#0b1118";
                 ctx.lineWidth = 1.4;
                 ctx.stroke();
+                ctx.restore();
             }
         }
 
@@ -1401,7 +1582,9 @@ window.StudioCustomDesign = (() => {
 
         const overlayBar = createEl("div", "zathras-overlay-bar");
         for (const [key, label] of [
+            ["zones", "Territory zones"],
             ["metal", "Metal & clusters"],
+            ["geos", "Geothermal spots"],
             ["chokepoints", "Zathras chokes"],
             ["manualChokepoints", "Manual chokes"],
             ["startBoxes", "Enemy start boxes"],
@@ -1557,7 +1740,21 @@ window.StudioCustomDesign = (() => {
                     }
                 }
             }
-            return {inBounds: true, wx, wz, text: `World (${wx}, ${wz})e${hInfo}${cellInfo}`};
+            const zInfoObj = zoneAtPoint(survey, wx, wz, t.mw, t.mh, terrainState.layer);
+            const zInfo = zInfoObj
+                ? ` · Zone #${zInfoObj.id} (${zInfoObj.domain}, ${((Number(zInfoObj.area) || 0) / 1e6).toFixed(2)}M e², ${zInfoObj.mex_count || 0} mex${zInfoObj.geo_count ? `, ${zInfoObj.geo_count} geo` : ""}, ${(zInfoObj.chokes || []).length} chokes)`
+                : "";
+            let geoInfo = "";
+            const geoList = Array.isArray(survey.geo_spots) ? survey.geo_spots : [];
+            let bestGeoD = 200;
+            geoList.forEach((g, idx) => {
+                const dg = Math.hypot((Number(g?.x) || 0) - wx, (Number(g?.z) || 0) - wz);
+                if (dg <= bestGeoD) {
+                    bestGeoD = dg;
+                    geoInfo = ` · Geothermal #${g.id ?? idx}`;
+                }
+            });
+            return {inBounds: true, wx, wz, text: `World (${wx}, ${wz})e${hInfo}${cellInfo}${zInfo}${geoInfo}`};
         }
         canvas.addEventListener("pointerdown", e => {
             dragging = true;
@@ -1998,8 +2195,9 @@ window.StudioCustomDesign = (() => {
                 ["Map", `${s.mapName} (${mw}×${mh}e)`],
                 ["Grid", s.cellSize ? `${s.gridDims[0]}×${s.gridDims[1]} @ ${s.cellSize}e` : "—"],
                 ["Access", `${s.accessSelected} (pref: ${s.accessPreferred}${s.wetStart ? ", wet" : ""})`],
-                ["Deposits / Clusters", `${s.depositCount} / ${s.clusterCount}`],
+                ["Metal / Geo / Clusters", `${s.depositCount} / ${s.geoCount} / ${s.clusterCount}`],
                 ["Zathras / Bad / Manual", `${zathrasRows.length} / ${badCount} / ${manualRows.length}`],
+                ["Territory zones", (s.landZoneCount || s.vehicleZoneCount || s.seaZoneCount) ? `${s.landZoneCount}L${s.vehicleZoneCount ? ` / ${s.vehicleZoneCount}V` : ""} / ${s.seaZoneCount}S` : "—"],
                 ["Elevation range", terrainState.heightmap ? `${terrainState.heightmap.min_height}..${terrainState.heightmap.max_height}e` : "—"],
             ];
             summaryStrip.replaceChildren(...items.map(([label, val]) => {
@@ -2013,7 +2211,8 @@ window.StudioCustomDesign = (() => {
             const items = brainLegendItems(terrainState.layer, terrainState.overlays, terrainState.heightmap);
             legendBar.replaceChildren(...items.map(item => {
                 const entry = createEl("span", "zathras-legend-item");
-                const swatch = createEl("span", `zathras-swatch${item.shape === "dot" ? " is-dot" : (item.shape === "box" ? " is-box" : "")}`);
+                const shapeCls = item.shape === "dot" ? " is-dot" : (item.shape === "box" ? " is-box" : (item.shape === "diamond" ? " is-diamond" : ""));
+                const swatch = createEl("span", `zathras-swatch${shapeCls}`);
                 if (item.shape === "box") swatch.style.borderColor = item.color;
                 else swatch.style.backgroundColor = item.color;
                 entry.append(swatch, createEl("span", "", item.label));
@@ -2463,7 +2662,7 @@ window.StudioCustomDesign = (() => {
                         ["Chokepoints & anchors", "Yellow lines mark land/bot passages between anchor points; grey markers flag passages marked leads_nowhere."],
                     ],
                     glossary: [
-                        ["map_survey", "Telemetry event emitted by Zathras at match start containing deposits, clusters, passages, access, and terrain_grid."],
+                        ["map_survey", "Telemetry event emitted by Zathras at match start containing deposits, geo_spots, clusters, passages, access, and terrain_grid."],
                         ["Elmo", "One unit of in-game distance in Beyond All Reason."],
                     ],
                 },
@@ -2542,6 +2741,8 @@ window.StudioCustomDesign = (() => {
         reconcileChokepoints,
         formatChokepointsForChat,
         sampleHeightAt,
+        decodeZoneCells,
+        zoneAtPoint,
         humanizeKey,
     };
 })();

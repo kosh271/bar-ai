@@ -1432,6 +1432,12 @@ dialog:has(.played-game-details) { max-width: 1120px; }
   background: transparent;
   border-width: 1.5px;
 }
+.zathras-swatch.is-diamond {
+  width: 9px;
+  height: 9px;
+  transform: rotate(45deg);
+  border-color: rgba(11, 17, 24, 0.85);
+}
 .zathras-brain-readout,
 .zathras-brain-hover,
 .zathras-brain-pinned {

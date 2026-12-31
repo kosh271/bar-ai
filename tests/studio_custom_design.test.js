@@ -151,7 +151,63 @@ test("brainLegendItems reflects active layer, heightmap, manual chokes, and over
     const controlLabels = CustomDesign.brainLegendItems("map_control", {}).map(i => i.label);
     assert.deepEqual(controlLabels, ["Friendly", "Hostile", "Contested"]);
 
+    const zoneLabels = CustomDesign.brainLegendItems("off", {zones: true}).map(i => i.label);
+    assert.deepEqual(zoneLabels, ["Territory zones"]);
+
     assert.deepEqual(CustomDesign.brainLegendItems("off", {}), []);
+});
+
+test("decodeZoneCells, zoneAtPoint, and extractSpatialSummary handle territory_zones", () => {
+    // 2x2 grid: [1, 0xFFFF, 2, 0] -> little-endian uint16
+    const buf = Buffer.alloc(8);
+    buf.writeUInt16LE(1, 0);
+    buf.writeUInt16LE(0xFFFF, 2);
+    buf.writeUInt16LE(2, 4);
+    buf.writeUInt16LE(0, 6);
+    const b64 = buf.toString("base64");
+    const decoded = CustomDesign.decodeZoneCells(b64, 4);
+    assert.deepEqual(Array.from(decoded), [1, 0xFFFF, 2, 0]);
+
+    const vbuf = Buffer.alloc(8);
+    vbuf.writeUInt16LE(3, 0);
+    vbuf.writeUInt16LE(3, 2);
+    vbuf.writeUInt16LE(0, 4);
+    vbuf.writeUInt16LE(0, 6);
+    const vb64 = vbuf.toString("base64");
+
+    const survey = {
+        territory_zones: {
+            w: 2,
+            h: 2,
+            cell_size: 500,
+            zones: [
+                {id: 0, domain: "land", x: 250, z: 250, area: 250000, mex_count: 2, geo_count: 1, chokes: [0], neighbors: [1]},
+                {id: 1, domain: "land", x: 250, z: 750, area: 250000, mex_count: 1, geo_count: 0, chokes: [0], neighbors: [0]},
+                {id: 2, domain: "vehicle", x: 500, z: 250, area: 500000, mex_count: 2, geo_count: 1, chokes: [], neighbors: []},
+            ],
+            land_cells_b64: b64,
+            vehicle_cells_b64: vb64,
+            sea_cells_b64: "",
+        },
+    };
+    assert.equal(CustomDesign.zoneAtPoint(survey, 100, 100, 1000, 1000, "bot")?.id, 0);
+    assert.equal(CustomDesign.zoneAtPoint(survey, 100, 100, 1000, 1000, "bot")?.geo_count, 1);
+    assert.equal(CustomDesign.zoneAtPoint(survey, 900, 100, 1000, 1000, "bot"), null); // choke boundary
+    assert.equal(CustomDesign.zoneAtPoint(survey, 100, 900, 1000, 1000, "bot")?.id, 1);
+    assert.equal(CustomDesign.zoneAtPoint(survey, 900, 900, 1000, 1000, "bot"), null); // impassable
+    assert.equal(CustomDesign.zoneAtPoint(survey, 100, 100, 1000, 1000, "vehicle")?.id, 2);
+    assert.equal(CustomDesign.zoneAtPoint(survey, 900, 100, 1000, 1000, "vehicle")?.id, 2);
+
+    const sum = CustomDesign.extractSpatialSummary({init: {map_size: [1000, 1000]}, map_survey: {...survey, geo_spots: [{id: 0, x: 100, z: 100}, {id: 1, x: 900, z: 100}]}});
+    assert.equal(sum.landZoneCount, 2);
+    assert.equal(sum.vehicleZoneCount, 1);
+    assert.equal(sum.seaZoneCount, 0);
+    assert.equal(sum.geoCount, 2);
+
+    const geoLegend = CustomDesign.brainLegendItems("bot", {metal: true, geos: true});
+    const geoItem = geoLegend.find(i => i.label === "Geothermal");
+    assert.ok(geoItem, "expected Geothermal legend item");
+    assert.equal(geoItem.shape, "diamond");
 });
 
 test("reconcileChokepoints preserves bad marks, hides fixed old chokes, and keeps overlapping manuals", () => {
