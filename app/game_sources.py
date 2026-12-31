@@ -10,7 +10,7 @@ import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Iterator
+from typing import Iterable, Iterator
 
 
 class GameSourceError(Exception):
@@ -73,6 +73,55 @@ def list_package_sources(data: Path, indices: tuple[Path, ...]) -> list[GameSour
         source.label.casefold(),
     ))
     return sources
+
+
+def _game_version_key(name: str) -> tuple[tuple[int, int | str], ...]:
+    return tuple(
+        (1, int(part)) if part.isdecimal() else (0, part)
+        for part in re.split(r"([0-9]+)", name.casefold())
+    )
+
+
+def preferred_game_name(
+    data: Path,
+    available_games: Iterable[str] | None = None,
+    *,
+    fallback: str = "Beyond All Reason $VERSION",
+) -> str:
+    """Return the official rapid BAR game name (`byar:test`, then `byar:stable`, then newest git)."""
+    try:
+        rapid_sources = list_package_sources(data, tuple(sorted((data / "rapid").glob("*/byar/versions.gz"))))
+    except (GameSourceError, OSError):
+        rapid_sources = []
+
+    rapid_by_tag: dict[int, list[GameSource]] = {0: [], 1: [], 2: []}
+    for source in rapid_sources:
+        tag_rank = 0 if source.tag == "byar:test" else 1 if source.tag == "byar:stable" else 2
+        rapid_by_tag[tag_rank].append(source)
+    ordered_rapid: list[GameSource] = []
+    for tag_rank in (0, 1, 2):
+        group = rapid_by_tag[tag_rank]
+        group.sort(key=lambda source: _game_version_key(source.game_name), reverse=True)
+        ordered_rapid.extend(group)
+
+    if available_games is not None:
+        available = [g for g in available_games if isinstance(g, str) and g.strip()]
+        if not available:
+            return ""
+        available_set = set(available)
+        for source in ordered_rapid:
+            if source.game_name in available_set:
+                return source.game_name
+        versioned = [g for g in available if "$VERSION" not in g]
+        if versioned:
+            official = [g for g in versioned if re.match(r"^Beyond All Reason test-\d+(?:-|$)", g, re.IGNORECASE)]
+            candidates = official if official else versioned
+            return max(candidates, key=_game_version_key)
+        return available[0]
+
+    if ordered_rapid:
+        return ordered_rapid[0].game_name
+    return fallback
 
 
 def list_game_sources(data: Path, unpacked: Path | None) -> tuple[list[GameSource], GameSource | None]:

@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from app.game_sources import GameSourceError, _package_entries, list_game_sources, stock_directory
+from app.game_sources import GameSourceError, _package_entries, list_game_sources, preferred_game_name, stock_directory
 from app.projects import create_project
 
 TEST_DIR = Path(__file__).resolve().parent
@@ -128,6 +128,48 @@ class GameSourceTests(unittest.TestCase):
             with stock_directory(suggested, projects):
                 pass
         self.assertEqual(list(projects.iterdir()), [])
+
+    def test_preferred_game_name_prefers_rapid_test_over_stable_git_and_unpacked(self):
+        self.make_package()
+        for idx, tag, game_name in (
+            (1, "byar:stable", "Beyond All Reason test-900-stable"),
+            (2, "byar:git:def", "Beyond All Reason test-999-git"),
+        ):
+            digest = f"{idx:032x}"
+            (self.data / "packages" / f"{digest}.sdp").write_bytes(
+                (self.data / "packages" / f"{self.digest}.sdp").read_bytes()
+            )
+            index = self.data / "rapid" / "repo" / "byar" / "versions.gz"
+            with gzip.open(index, "at", encoding="utf-8") as file:
+                file.write(f"{tag},{digest},,{game_name}\n")
+
+        self.assertEqual(preferred_game_name(self.data), "Beyond All Reason test-42")
+        available = [
+            "Beyond All Reason $VERSION",
+            "Beyond All Reason test-900-stable",
+            "Beyond All Reason test-999-git",
+            "Beyond All Reason test-42",
+        ]
+        self.assertEqual(preferred_game_name(self.data, available), "Beyond All Reason test-42")
+        self.assertEqual(
+            preferred_game_name(self.data, available[:3]),
+            "Beyond All Reason test-900-stable",
+        )
+        self.assertEqual(
+            preferred_game_name(self.data, [available[0], available[2]]),
+            "Beyond All Reason test-999-git",
+        )
+
+    def test_preferred_game_name_falls_back_when_no_rapid_packages(self):
+        self.assertEqual(preferred_game_name(self.data), "Beyond All Reason $VERSION")
+        self.assertEqual(
+            preferred_game_name(self.data, ["Beyond All Reason $VERSION", "Beyond All Reason test-9", "Beyond All Reason test-12"]),
+            "Beyond All Reason test-12",
+        )
+        self.assertEqual(
+            preferred_game_name(self.data, ["Beyond All Reason $VERSION"]),
+            "Beyond All Reason $VERSION",
+        )
 
 
 if __name__ == "__main__":

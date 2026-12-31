@@ -4266,7 +4266,7 @@ function matchView(target) {
         if (!content.games.length || !content.maps.length || !content.ais.length) {
             panel.append(notice("The scan found no games, maps, or AIs to select.", true));
         } else {
-            if (!content.games.includes(m.game)) m.game = content.games[0];
+            if (!content.games.includes(m.game)) m.game = preferredExperimentGame(content.games) || content.games[0];
             if (!content.maps.some(map => map.name === m.map)) m.map = content.maps[0].name;
             const shortNameCounts = countAiShortNames(content.ais);
             const orderedAis = [...content.ais].sort((a, b) => {

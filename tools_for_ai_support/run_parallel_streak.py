@@ -14,7 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from app import match_presets, studio_matches  # noqa: E402
+from app import game_sources, match_presets, studio_matches  # noqa: E402
 
 CONFIGS: list[tuple[str, str, bool, str | None, int | None, int | None]] = [
     ("E/W unmodded", "east_west", False, None, 1000, 1000),
@@ -139,15 +139,21 @@ def main(argv: list[str] | None = None) -> int:
     if not bar_root or not engine:
         parser.error("data/settings.json must contain non-empty 'bar_root' and 'engine' values.")
 
+    svc = studio_matches.MatchService(REPO_ROOT)
+    cached_games = (svc.cached_content(bar_root, engine) or {}).get("games")
     game_name = args.game
     if not game_name:
-        prefs_path = REPO_ROOT / "data" / "studio-preferences.json"
-        if prefs_path.is_file():
-            try:
-                prefs = json.loads(prefs_path.read_text(encoding="utf-8"))
-                game_name = (prefs.get("match") or {}).get("game") or None
-            except (OSError, json.JSONDecodeError):
-                game_name = None
+        preferred = game_sources.preferred_game_name(Path(bar_root) / "data", cached_games, fallback="")
+        if preferred:
+            game_name = preferred
+        else:
+            prefs_path = REPO_ROOT / "data" / "studio-preferences.json"
+            if prefs_path.is_file():
+                try:
+                    prefs = json.loads(prefs_path.read_text(encoding="utf-8"))
+                    game_name = (prefs.get("match") or {}).get("game") or None
+                except (OSError, json.JSONDecodeError):
+                    game_name = None
     if not game_name:
         game_name = "Beyond All Reason $VERSION"
 
@@ -158,7 +164,6 @@ def main(argv: list[str] | None = None) -> int:
     else:
         ai_version = "1"
 
-    svc = studio_matches.MatchService(REPO_ROOT)
     wins = 0
     loss_detected = False
     stop_requested = False

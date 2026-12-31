@@ -2,7 +2,7 @@
 
 pub mod sys;
 
-use std::ffi::{CStr, CString, c_char, c_int, c_short};
+use std::ffi::{CStr, CString, c_char, c_float, c_int, c_short};
 
 /// Standard Recoil error offset returned by `init`, `release`, and `handleEvent` on failure.
 pub const ERROR_SHIFT: c_int = 100;
@@ -1879,6 +1879,30 @@ impl Callback {
         self.send_engine_cmd(sys::COMMAND_UNIT_SELF_DESTROY, &mut cmd)
     }
 
+    pub fn unit_custom(
+        &self,
+        unit_id: c_int,
+        cmd_id: c_int,
+        params: &mut [c_float],
+        options: c_short,
+        timeout: c_int,
+    ) -> c_int {
+        let mut cmd = sys::SCustomUnitCommand {
+            unitId: unit_id,
+            groupId: -1,
+            options,
+            timeOut: timeout,
+            cmdId: cmd_id,
+            params: if params.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                params.as_mut_ptr()
+            },
+            params_size: params.len() as c_int,
+        };
+        self.send_engine_cmd(sys::COMMAND_UNIT_CUSTOM, &mut cmd)
+    }
+
     pub fn send_resources(&self, res_id: c_int, amount: f32, receiving_team_id: c_int) -> bool {
         let mut cmd = sys::SSendResourcesCommand {
             resourceId: res_id,
@@ -2163,5 +2187,39 @@ mod tests {
         assert_eq!(cb.friendly_units(), vec![42, 77]);
         assert_eq!(cb.enemy_units_in_radar_and_los(), vec![42, 77]);
         assert_eq!(cb.unit_def_build_options(1), vec![3, 9, 12]);
+    }
+
+    #[test]
+    fn unit_custom_sends_bar_priority_command() {
+        use std::sync::Mutex;
+        static CAPTURED: Mutex<Option<(c_int, c_int, c_int, c_int, f32)>> = Mutex::new(None);
+        unsafe extern "C" fn mock_cmd(
+            _id: c_int,
+            _to: c_int,
+            _cid: c_int,
+            topic: c_int,
+            data: *mut c_void,
+        ) -> c_int {
+            if topic == sys::COMMAND_UNIT_CUSTOM {
+                let cmd = &*(data as *const sys::SCustomUnitCommand);
+                let first = if !cmd.params.is_null() && cmd.params_size > 0 {
+                    *cmd.params
+                } else {
+                    -1.0
+                };
+                *CAPTURED.lock().unwrap() =
+                    Some((topic, cmd.unitId, cmd.cmdId, cmd.params_size, first));
+            }
+            0
+        }
+        let mut raw: sys::SSkirmishAICallback = unsafe { std::mem::zeroed() };
+        raw.Engine_handleCommand = Some(mock_cmd);
+        let cb = unsafe { Callback::new(0, &raw) };
+        let mut params = [0.0_f32];
+        assert_eq!(cb.unit_custom(42, 34571, &mut params, 0, i32::MAX), 0);
+        assert_eq!(
+            *CAPTURED.lock().unwrap(),
+            Some((sys::COMMAND_UNIT_CUSTOM, 42, 34571, 1, 0.0))
+        );
     }
 }
