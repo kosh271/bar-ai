@@ -655,6 +655,13 @@ window.StudioCustomDesign = (() => {
                 domains,
                 primary: Boolean(p?.primary),
                 leads_nowhere: Boolean(p?.leads_nowhere),
+                tier: typeof p?.tier === "string" ? p.tier : "",
+                detour_ratio: Number.isFinite(Number(p?.detour_ratio)) ? Math.round(Number(p.detour_ratio) * 100) / 100 : null,
+                group_detour_ratio: Number.isFinite(Number(p?.group_detour_ratio)) ? Math.round(Number(p.group_detour_ratio) * 100) / 100 : null,
+                siblings: Array.isArray(p?.siblings) ? p.siblings : [],
+                one_way_advantage: Number.isFinite(Number(p?.one_way_advantage)) ? Math.round(Number(p.one_way_advantage) * 10) / 10 : null,
+                flank_overlook_delta: Number.isFinite(Number(p?.flank_overlook_delta)) ? Math.round(Number(p.flank_overlook_delta) * 10) / 10 : null,
+                offensive_value: Number.isFinite(Number(p?.offensive_value)) ? Math.round(Number(p.offensive_value) * 100) / 100 : null,
                 anchors: Array.isArray(p?.anchors) && p.anchors.length === 2
                     ? [[Number(p.anchors[0][0]) || 0, Number(p.anchors[0][1]) || 0], [Number(p.anchors[1][0]) || 0, Number(p.anchors[1][1]) || 0]]
                     : [],
@@ -708,7 +715,7 @@ window.StudioCustomDesign = (() => {
                 const status = zr.status === "bad" ? "BAD" : "OK";
                 const note = zr.notes ? ` — ${zr.notes}` : "";
                 const domStr = normalizeDomains(zr.domains, zr.domain).join("+");
-                lines.push(`- [${status}] (${Math.round(zr.x)}, ${Math.round(zr.z)}) w=${Math.round(zr.width)}e domains=${domStr}${zr.primary ? " primary" : ""}${note}`);
+                lines.push(`- [${status}] (${Math.round(zr.x)}, ${Math.round(zr.z)}) w=${Math.round(zr.width)}e domains=${domStr}${note}`);
             }
         }
         if (Array.isArray(manualRows) && manualRows.length) {
@@ -931,11 +938,11 @@ window.StudioCustomDesign = (() => {
                     ctx.lineTo(px, py);
                     ctx.lineTo(toX(p.anchors[1][0]), toY(p.anchors[1][1]));
                     ctx.strokeStyle = stroke;
-                    ctx.lineWidth = p.primary ? 2.6 : 1.7;
+                    ctx.lineWidth = 2.0;
                     ctx.stroke();
                 }
                 ctx.beginPath();
-                ctx.arc(px, py, p.primary ? 5.8 : 4.2, 0, Math.PI * 2);
+                ctx.arc(px, py, 4.5, 0, Math.PI * 2);
                 ctx.fillStyle = deadEnd ? "#64748b" : "#fde047";
                 ctx.fill();
                 ctx.strokeStyle = "#0b1118";
@@ -2033,7 +2040,19 @@ window.StudioCustomDesign = (() => {
                 const tr = createEl("tr", zr.status === "bad" ? "is-bad-choke" : "");
                 const srcTd = createEl("td");
                 srcTd.append(createEl("span", `zathras-tag ${zr.status === "bad" ? "is-bad" : "is-zathras"}`, zr.status === "bad" ? "Zathras · BAD" : "Zathras"));
-                if (zr.primary) srcTd.append(createEl("span", "zathras-tag is-subtle", "primary"));
+                if (zr.tier) srcTd.append(createEl("span", "zathras-tag is-subtle", zr.tier));
+                if (zr.leads_nowhere) srcTd.append(createEl("span", "zathras-tag is-subtle", "dead-end"));
+                if (zr.detour_ratio !== null && zr.detour_ratio > 1.05) {
+                    const label = zr.detour_ratio >= 9.0 ? "cut" : `x${zr.detour_ratio.toFixed(1)}`;
+                    srcTd.append(createEl("span", "zathras-tag is-subtle", `detour ${label}`));
+                }
+                if (zr.one_way_advantage !== null && Math.abs(zr.one_way_advantage) >= 25) {
+                    const sign = zr.one_way_advantage > 0 ? "+" : "";
+                    srcTd.append(createEl("span", "zathras-tag is-subtle", `1-way ${sign}${Math.round(zr.one_way_advantage)}e`));
+                }
+                if (Array.isArray(zr.siblings) && zr.siblings.length > 0) {
+                    srcTd.append(createEl("span", "zathras-tag is-subtle", `${zr.siblings.length} sib`));
+                }
                 const coordText = zr.anchors.length === 2
                     ? `(${Math.round(zr.anchors[0][0])},${Math.round(zr.anchors[0][1])}) → (${Math.round(zr.anchors[1][0])},${Math.round(zr.anchors[1][1])})`
                     : `(${Math.round(zr.x)}, ${Math.round(zr.z)})`;

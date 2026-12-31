@@ -156,7 +156,7 @@ test("brainLegendItems reflects active layer, heightmap, manual chokes, and over
 
 test("reconcileChokepoints preserves bad marks, hides fixed old chokes, and keeps overlapping manuals", () => {
     const passages = [
-        {x: 4840, z: 3496, width: 288, domain: "bot", primary: true, anchors: [[4840, 3352], [4840, 3640]]},
+        {x: 4840, z: 3496, width: 288, domain: "bot", domains: ["bot", "vehicle"], tier: "tight", detour_ratio: 2.4, one_way_advantage: 45, siblings: [1], primary: true, anchors: [[4840, 3352], [4840, 3640]]},
         {x: 2000, z: 2000, width: 200, domain: "bot", primary: false, anchors: [[1900, 2000], [2100, 2000]]},
     ];
     const annotations = {
@@ -176,6 +176,11 @@ test("reconcileChokepoints preserves bad marks, hides fixed old chokes, and keep
     assert.equal(zathrasRows.length, 2);
     assert.equal(zathrasRows[0].status, "bad");
     assert.equal(zathrasRows[0].notes, "Open south");
+    assert.deepEqual(zathrasRows[0].domains, ["bot", "vehicle"]);
+    assert.equal(zathrasRows[0].tier, "tight");
+    assert.equal(zathrasRows[0].detour_ratio, 2.4);
+    assert.equal(zathrasRows[0].one_way_advantage, 45);
+    assert.deepEqual(zathrasRows[0].siblings, [1]);
     assert.equal(zathrasRows[1].status, "ok");
     assert.equal(manualRows.length, 2);
     assert.equal(manualRows[0].matchesZathras, true);
