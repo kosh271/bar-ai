@@ -334,14 +334,19 @@ def create_server(studio: StudioClient):
                                               "path": path, "sha256": sha256, "text": text})
 
     @register_tool(annotations=changes_state)
-    def generate_ai_dll(project: str, restart: str | None = None, fast: bool = False) -> dict[str, Any]:
+    def generate_ai_dll(project: str, restart: str | None = None, fast: bool = False,
+                        engine: str | None = None) -> dict[str, Any]:
         """Build from the open AI project's native source folder (cpp/ or rust/) and activate its DLL.
-        Set fast=True for faster inner-loop Rust builds (opt-level=2, no LTO). Restart only with confirmation."""
+        Set fast=True for faster inner-loop Rust builds (opt-level=2, no LTO).
+        Optionally pass engine (e.g. 'recoil_2026.11.06' or 'recoil_2026.09.03') to target a specific supported Recoil engine.
+        Restart only with confirmation."""
         payload: dict[str, Any] = {"project": project, "action": "build"}
         if restart is not None:
             payload["restart"] = restart
         if fast:
             payload["fast"] = True
+        if engine is not None:
+            payload["engine"] = engine
         return studio.request(_SELECTED_CPP, payload)
 
     @register_tool(annotations=read_only)

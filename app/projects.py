@@ -375,10 +375,11 @@ def _create_native_template_project(
     return target
 
 
-def create_scratch_project(root: Path, name: str) -> Path:
+def create_scratch_project(root: Path, name: str, *, engine: str = "") -> Path:
     """Create a minimal from-scratch native C++ AI project using Recoil's OOAICallback template."""
     from . import cpp_workspace, native_build
 
+    target = native_build.resolve_engine(engine)
     return _create_native_template_project(
         root,
         name,
@@ -387,15 +388,16 @@ def create_scratch_project(root: Path, name: str) -> Path:
         enable_workspace=cpp_workspace.enable,
         capture_workspace=cpp_workspace.capture,
         write_snapshot=cpp_workspace.write_snapshot,
-        engine=native_build.ENGINE,
+        engine=target.engine,
         source_revision=cpp_workspace.SCRATCH_TEMPLATE_REVISION,
     )
 
 
-def create_rust_project(root: Path, name: str) -> Path:
+def create_rust_project(root: Path, name: str, *, engine: str = "") -> Path:
     """Create a minimal from-scratch native Rust AI project using Recoil's C AI interface."""
-    from . import rust_build, rust_workspace
+    from . import native_build, rust_workspace
 
+    target = native_build.resolve_engine(engine)
     return _create_native_template_project(
         root,
         name,
@@ -404,7 +406,7 @@ def create_rust_project(root: Path, name: str) -> Path:
         enable_workspace=rust_workspace.enable,
         capture_workspace=rust_workspace.capture,
         write_snapshot=rust_workspace.write_snapshot,
-        engine=rust_build.ENGINE,
+        engine=target.engine,
         source_revision=rust_workspace.SCRATCH_TEMPLATE_REVISION,
     )
 

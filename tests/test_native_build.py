@@ -359,6 +359,68 @@ class NativeBuildTest(unittest.TestCase):
             inputs.append(archive_path.read_bytes())
         self.assertEqual(inputs[0], inputs[1])
 
+    def test_supports_multiple_pinned_recoil_engines_with_distinct_caches(self):
+        target_new = native_build.resolve_engine("recoil_2026.11.06")
+        target_old = native_build.resolve_engine("recoil_2026.09.03")
+        self.assertEqual(target_new.version, "2026.11.06")
+        self.assertEqual(target_new.revision, "62c096dd46a2f81012f0098f70149d74ee0531d1")
+        self.assertEqual(target_new.commit_time, 1795517711)
+        self.assertNotEqual(native_build._managed_image(target_new), native_build._managed_image(target_old))
+        self.assertNotEqual(
+            native_build._compiler_cache_volume(target_new),
+            native_build._compiler_cache_volume(target_old),
+        )
+        with (patch("app.native_build.shutil.which", return_value="docker"),
+              patch("app.native_build.subprocess.run") as run):
+            run.return_value = subprocess.CompletedProcess([], 0, stdout="linux buildx\n")
+            prereqs = native_build.prerequisites()
+        self.assertIn("recoil_2026.09.03", prereqs["supported_engines"])
+        self.assertIn("recoil_2026.11.06", prereqs["supported_engines"])
+
+        manifest = "sha256:" + "c" * 64
+        captured = []
+        built_image = False
+
+        def run_build(args, _log, _stop, _deadline, *, capture=None, capture_limit=0):
+            nonlocal built_image
+            captured.append(args)
+            if args[1:3] == ["image", "inspect"]:
+                return 0 if built_image and args[-1] == manifest else 1
+            if args[1:3] == ["buildx", "build"]:
+                context = Path(args[-1])
+                dockerfile = (context / "Dockerfile").read_text(encoding="utf-8").splitlines()
+                self.assertIn("RECOIL_VERSION=2026.11.06", dockerfile[2])
+                self.assertEqual(json.loads(dockerfile[-1].removeprefix("RUN "))[-1], target_new.revision)
+                Path(args[args.index("--metadata-file") + 1]).write_text(
+                    json.dumps({"containerimage.digest": manifest}), encoding="ascii"
+                )
+                built_image = True
+                return 0
+            if args[1] == "run":
+                self.assertIn(f"SOURCE_DATE_EPOCH={target_new.commit_time}", args)
+                mounts = [args[i + 1] for i, arg in enumerate(args) if arg == "--mount"]
+                self.assertIn(
+                    f"type=volume,source={native_build._compiler_cache_volume(target_new)},target=/build/cache",
+                    mounts,
+                )
+                capture.write_bytes(_built(b"validated 2026.11.06 fixture"))
+            return 0
+
+        runtime_new = SimpleNamespace(**{**vars(self.runtime), "engine": "recoil_2026.11.06"})
+        with (patch("app.native_build._run", side_effect=run_build),
+              patch("app.native_build._remove_container"),
+              patch("app.native_runtime.validate_dll")):
+            receipt = native_build.build(
+                runtime_new, self.root / "new.dll", self.log, stop=self.stop,
+                managed=True, image_cache=self.root / "images", compiler_cache=True,
+            )
+        self.assertEqual(receipt["engine"], "recoil_2026.11.06")
+        self.assertEqual(receipt["engine_revision"], target_new.revision)
+        self.assertTrue(any(
+            args[1:3] == ["buildx", "build"] and native_build._managed_image(target_new) in args
+            for args in captured
+        ))
+
 
 if __name__ == "__main__":
     unittest.main()

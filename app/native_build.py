@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import ctypes
 from ctypes import wintypes
+from dataclasses import dataclass
 import hashlib
 import io
 import json
@@ -24,9 +25,32 @@ from uuid import uuid4
 from . import native_runtime, projects
 
 
+@dataclass(frozen=True)
+class EngineTarget:
+    engine: str
+    version: str
+    revision: str
+    commit_time: int
+
+
+SUPPORTED_ENGINES: dict[str, EngineTarget] = {
+    "recoil_2026.09.03": EngineTarget(
+        engine="recoil_2026.09.03",
+        version="2026.09.03",
+        revision="8688dcc2690a8db4e6624dd516ef5da8cf3c5ec8",
+        commit_time=1794862867,
+    ),
+    "recoil_2026.11.06": EngineTarget(
+        engine="recoil_2026.11.06",
+        version="2026.11.06",
+        revision="62c096dd46a2f81012f0098f70149d74ee0531d1",
+        commit_time=1795517711,
+    ),
+}
+
 ENGINE = "recoil_2026.09.03"
-ENGINE_REVISION = "8688dcc2690a8db4e6624dd516ef5da8cf3c5ec8"
-ENGINE_COMMIT_TIME = 1794862867
+ENGINE_REVISION = SUPPORTED_ENGINES[ENGINE].revision
+ENGINE_COMMIT_TIME = SUPPORTED_ENGINES[ENGINE].commit_time
 RECIPE = native_runtime.RECOIL_WINDOWS_X64
 COMPILER_IMAGE = (
     "ghcr.io/beyond-all-reason/recoil-build-amd64-windows"
@@ -59,7 +83,7 @@ git fetch --depth=1 origin "$1" >&2
 git checkout --quiet --detach FETCH_HEAD
 test "$(git rev-parse HEAD)" = "$1"
 git submodule update --init --recursive --depth 1 --jobs 4 >&2
-printf '%s\n' '2026.09.03' > VERSION
+printf '%s\n' "${RECOIL_VERSION:-2026.09.03}" > VERSION
 tar --format=gnu --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \\
     --exclude=.git --exclude=./AI/Skirmish/BARb -cf - .
 """
@@ -89,15 +113,48 @@ tar -cf - -C /build/artifacts -- SkirmishAI.dll SkirmishAI.symbols.dll
 """
 
 _MANAGED_ENGINE_ARCHIVE = "/opt/studio-recoil.tar"
-_MANAGED_DOCKERFILE = (
-    f"FROM {COMPILER_IMAGE}\nUSER root\nENV SOURCE_DATE_EPOCH={ENGINE_COMMIT_TIME}\nRUN "
-    + json.dumps(["bash", "-c", f"{{\n{_FETCH_ENGINE}}} > {_MANAGED_ENGINE_ARCHIVE}\n"
-                  f"chmod 644 {_MANAGED_ENGINE_ARCHIVE}", "studio-recoil", ENGINE_REVISION])
-    + "\n"
-)
-_MANAGED_RECIPE = hashlib.sha256(_MANAGED_DOCKERFILE.encode()).hexdigest()[:24]
-MANAGED_IMAGE = f"bar-ai-studio/recoil:{_MANAGED_RECIPE}"
-COMPILER_CACHE_VOLUME = f"bar-ai-studio-ccache-{_MANAGED_RECIPE}"
+
+
+def supported_engines() -> tuple[str, ...]:
+    return tuple(SUPPORTED_ENGINES)
+
+
+def resolve_engine(engine: str | None = None) -> EngineTarget:
+    if not engine:
+        return SUPPORTED_ENGINES[ENGINE]
+    target = SUPPORTED_ENGINES.get(engine)
+    if target is None:
+        supported = ", ".join(SUPPORTED_ENGINES)
+        raise BuildError(f"Unsupported Recoil engine {engine!r}. Supported engines: {supported}.")
+    return target
+
+
+def _managed_dockerfile(target: EngineTarget) -> str:
+    return (
+        f"FROM {COMPILER_IMAGE}\nUSER root\n"
+        f"ENV SOURCE_DATE_EPOCH={target.commit_time} RECOIL_VERSION={target.version}\nRUN "
+        + json.dumps(["bash", "-c", f"{{\n{_FETCH_ENGINE}}} > {_MANAGED_ENGINE_ARCHIVE}\n"
+                      f"chmod 644 {_MANAGED_ENGINE_ARCHIVE}", "studio-recoil", target.revision])
+        + "\n"
+    )
+
+
+def _managed_recipe(target: EngineTarget) -> str:
+    return hashlib.sha256(_managed_dockerfile(target).encode()).hexdigest()[:24]
+
+
+def _managed_image(target: EngineTarget) -> str:
+    return f"bar-ai-studio/recoil:{_managed_recipe(target)}"
+
+
+def _compiler_cache_volume(target: EngineTarget) -> str:
+    return f"bar-ai-studio-ccache-{_managed_recipe(target)}"
+
+
+_MANAGED_DOCKERFILE = _managed_dockerfile(SUPPORTED_ENGINES[ENGINE])
+_MANAGED_RECIPE = _managed_recipe(SUPPORTED_ENGINES[ENGINE])
+MANAGED_IMAGE = _managed_image(SUPPORTED_ENGINES[ENGINE])
+COMPILER_CACHE_VOLUME = _compiler_cache_volume(SUPPORTED_ENGINES[ENGINE])
 _IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}\Z")
 DOCKER_INSTALL_URL = (
     "https://docs.docker.com/desktop/setup/install/windows-install/" if os.name == "nt"
@@ -107,7 +164,9 @@ _DOCKER_INFO = '{{.OSType}}{{range .ClientInfo.Plugins}}{{if and (eq .Name "buil
 
 
 def prerequisites() -> dict:
-    result = {"ready": False, "legacy_ready": False, "engine": ENGINE, "install_url": DOCKER_INSTALL_URL,
+    result = {"ready": False, "legacy_ready": False, "engine": ENGINE,
+              "supported_engines": list(supported_engines()),
+              "install_url": DOCKER_INSTALL_URL,
               "install_command": "winget install --id Docker.DockerDesktop --exact" if os.name == "nt" else ""}
     if shutil.which("docker") is None:
         return {**result, "message": "Install Docker to generate DLLs."}
@@ -347,7 +406,8 @@ def _container(name: str, network: str) -> list[str]:
     ]
 
 
-def _pack_sources(runtime: native_runtime.Runtime, archive: Path, extracted: Path) -> None:
+def _pack_sources(runtime: native_runtime.Runtime, archive: Path, extracted: Path,
+                  *, commit_time: int = ENGINE_COMMIT_TIME) -> None:
     source = runtime.source
     if source is None:
         raise BuildError("Attach a native source ZIP before building.")
@@ -376,7 +436,7 @@ def _pack_sources(runtime: native_runtime.Runtime, archive: Path, extracted: Pat
     def normalized(entry: tarfile.TarInfo) -> tarfile.TarInfo:
         entry.uid = entry.gid = 0
         entry.uname = entry.gname = ""
-        entry.mtime = ENGINE_COMMIT_TIME
+        entry.mtime = commit_time
         entry.mode = 0o755 if entry.isdir() else 0o644
         return entry
 
@@ -413,28 +473,30 @@ def _read_image_id(path: Path) -> str:
 
 
 def _prepare_managed_image(scratch: Path, log: _BuildLog, stop: threading.Event, deadline: float,
-                           image_cache: Path | None) -> str:
+                           image_cache: Path | None,
+                           target: EngineTarget = SUPPORTED_ENGINES[ENGINE]) -> str:
     def image_available(image_id: str) -> bool:
         return _run(["docker", "image", "inspect", "--format", "{{.Id}}", image_id],
                     log, stop, deadline) == 0
 
+    recipe_hash = _managed_recipe(target)
     recorded = None
     if image_cache is not None:
         image_cache.mkdir(parents=True, exist_ok=True)
         if projects._is_link(image_cache):
             raise BuildError("The Docker image cache cannot be a link.")
-        recorded = image_cache / f"{_MANAGED_RECIPE}.iid"
+        recorded = image_cache / f"{recipe_hash}.iid"
         cached_id = _read_image_id(recorded)
         if cached_id and image_available(cached_id):
             return cached_id
 
     context = scratch / "image"
     context.mkdir()
-    (context / "Dockerfile").write_text(_MANAGED_DOCKERFILE, encoding="utf-8", newline="\n")
+    (context / "Dockerfile").write_text(_managed_dockerfile(target), encoding="utf-8", newline="\n")
     metadata_file = scratch / "image.json"
-    log.write(b"Preparing the Studio image with the pinned Recoil source and Windows compiler.\n")
+    log.write(f"Preparing the Studio image with pinned Recoil {target.version} source and Windows compiler.\n".encode("utf-8"))
     _require(_run([
-        "docker", "buildx", "build", "--platform=linux/amd64", "--load", "--tag", MANAGED_IMAGE,
+        "docker", "buildx", "build", "--platform=linux/amd64", "--load", "--tag", _managed_image(target),
         "--metadata-file", str(metadata_file), str(context),
     ], log, stop, deadline), "Preparing the Studio Docker image")
     try:
@@ -468,8 +530,7 @@ def build(runtime: native_runtime.Runtime, output: Path, log: Path, *,
     _check_stop(stop, deadline)
     if runtime.recipe != RECIPE:
         raise BuildError("This native runtime does not use a Studio-supported build recipe.")
-    if runtime.engine != ENGINE:
-        raise BuildError(f"This recipe builds against Recoil 2026.09.03 ({ENGINE}).")
+    target = resolve_engine(runtime.engine)
     if runtime.dll is not None:
         raise BuildError("This runtime already supplies a DLL.")
     if os.path.lexists(output):
@@ -482,13 +543,13 @@ def build(runtime: native_runtime.Runtime, output: Path, log: Path, *,
             scratch = Path(temporary)
             writer = _BuildLog(log_file)
             packed_sources, packed_engine = scratch / "source.tar", scratch / "engine.tar"
-            _pack_sources(runtime, packed_sources, scratch / "unpacked")
+            _pack_sources(runtime, packed_sources, scratch / "unpacked", commit_time=target.commit_time)
             if managed:
-                image = _prepare_managed_image(scratch, writer, stop, deadline, image_cache)
+                image = _prepare_managed_image(scratch, writer, stop, deadline, image_cache, target=target)
                 engine_mount = []
                 compile_args = ["studio-recoil", _MANAGED_ENGINE_ARCHIVE]
             else:
-                _fetch_engine(packed_engine, writer, stop, deadline)
+                _fetch_engine(packed_engine, writer, stop, deadline, target=target)
                 image = COMPILER_IMAGE
                 engine_mount = ["--mount", _readonly_mount(packed_engine, "/input-engine.tar")]
                 compile_args = []
@@ -500,7 +561,7 @@ def build(runtime: native_runtime.Runtime, output: Path, log: Path, *,
             cache_args = (
                 [
                     "--env", f"CCACHE_MAXSIZE={COMPILER_CACHE_MAX_SIZE}",
-                    "--mount", f"type=volume,source={COMPILER_CACHE_VOLUME},target=/build/cache",
+                    "--mount", f"type=volume,source={_compiler_cache_volume(target)},target=/build/cache",
                 ]
                 if compiler_cache
                 else ["--env", "CCACHE_DISABLE=1"]
@@ -514,7 +575,7 @@ def build(runtime: native_runtime.Runtime, output: Path, log: Path, *,
                     "--tmpfs", "/build/artifacts:rw,exec,nosuid,nodev,mode=1777,size=3g",
                     "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777,size=512m",
                     "--env", f"BUILD_JOBS={jobs}",
-                    "--env", f"SOURCE_DATE_EPOCH={ENGINE_COMMIT_TIME}",
+                    "--env", f"SOURCE_DATE_EPOCH={target.commit_time}",
                     *cache_args,
                     *engine_mount,
                     "--mount", _readonly_mount(packed_sources, "/input-source.tar"),
@@ -539,24 +600,27 @@ def build(runtime: native_runtime.Runtime, output: Path, log: Path, *,
     except (OSError, subprocess.SubprocessError, tarfile.TarError, UnicodeError, projects.ProjectError) as error:
         raise BuildError(f"Cannot build native runtime: {error}") from error
     return {
-        "recipe": RECIPE, "engine": ENGINE, "engine_revision": ENGINE_REVISION,
+        "recipe": RECIPE, "engine": target.engine, "engine_revision": target.revision,
         "compiler_image": COMPILER_IMAGE, "build_type": "Release",
         "source_sha256": runtime.source_sha256, "dll_sha256": digest,
     }
 
 
-def _fetch_engine(archive: Path, log: _BuildLog, stop: threading.Event, deadline: float) -> None:
+def _fetch_engine(archive: Path, log: _BuildLog, stop: threading.Event, deadline: float,
+                  target: EngineTarget = SUPPORTED_ENGINES[ENGINE]) -> None:
     log.write(b"Preparing the pinned Windows compiler image.\n")
     if _run(["docker", "image", "inspect", "--format", "{{.Id}}", COMPILER_IMAGE], log, stop, deadline):
         _require(_run(["docker", "pull", COMPILER_IMAGE], log, stop, deadline),
                  "Downloading the pinned Docker image")
     _check_stop(stop, deadline)
-    log.write(b"Fetching the pinned Recoil release and its submodules.\n")
+    log.write(f"Fetching the pinned Recoil {target.version} release and its submodules.\n".encode("utf-8"))
     name = "bar-ai-engine-" + uuid4().hex
     try:
         _require(_run(
-            [*_container(name, "bridge"), "--env", f"SOURCE_DATE_EPOCH={ENGINE_COMMIT_TIME}",
-             COMPILER_IMAGE, "bash", "-c", _FETCH_ENGINE, "studio-recoil", ENGINE_REVISION],
+            [*_container(name, "bridge"),
+             "--env", f"SOURCE_DATE_EPOCH={target.commit_time}",
+             "--env", f"RECOIL_VERSION={target.version}",
+             COMPILER_IMAGE, "bash", "-c", _FETCH_ENGINE, "studio-recoil", target.revision],
             log, stop, deadline, capture=archive, capture_limit=MAX_ENGINE_ARCHIVE_BYTES,
         ), "Fetching the pinned Recoil sources")
     finally:

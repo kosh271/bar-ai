@@ -114,6 +114,7 @@ def prerequisites() -> dict:
         "ready": False,
         "legacy_ready": False,
         "engine": ENGINE,
+        "supported_engines": list(native_build.supported_engines()),
         "toolchain": "rust",
         "install_url": RUST_INSTALL_URL,
         "install_command": "winget install --id Rustlang.Rustup --exact" if os.name == "nt" else "",
@@ -340,8 +341,7 @@ def build(
     native_build._check_stop(stop, deadline)
     if runtime.recipe != RECIPE:
         raise native_build.BuildError("This native runtime does not use Studio's Rust build recipe.")
-    if runtime.engine != ENGINE:
-        raise native_build.BuildError(f"This recipe builds against Recoil 2026.09.03 ({ENGINE}).")
+    target = native_build.resolve_engine(runtime.engine)
     if runtime.dll is not None:
         raise native_build.BuildError("This runtime already supplies a DLL.")
     if os.path.lexists(output):
@@ -423,8 +423,8 @@ def build(
         raise native_build.BuildError(f"Cannot build Rust runtime: {error}") from error
     return {
         "recipe": RECIPE,
-        "engine": ENGINE,
-        "engine_revision": ENGINE_REVISION,
+        "engine": target.engine,
+        "engine_revision": target.revision,
         "compiler_image": f"local:{info.get('rustc_version') or info.get('target') or 'cargo'}",
         "build_type": "ReleaseFast" if fast else "Release",
         "source_sha256": runtime.source_sha256,

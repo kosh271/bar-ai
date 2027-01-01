@@ -2104,6 +2104,78 @@ class StudioInstallSeriesHistoryTests(unittest.TestCase):
         status, info = self._request("/api/install-status?project=ExampleAI")
         self.assertEqual((status, info["status"]), (200, "modified_externally"))
 
+    def test_cpp_build_engine_selection_and_install_status_mismatch_metadata(self):
+        from app import cpp_workspace, native_build, native_runtime
+
+        bar_root, data, old_engine = self._setup_bar()
+        new_engine = "recoil_2026.11.06"
+        for eng in ("recoil_2026.09.03", new_engine):
+            eng_dir = data / "engine" / eng / "AI" / "Skirmish" / "BARb" / "stable"
+            eng_dir.mkdir(parents=True, exist_ok=True)
+            (eng_dir / "SkirmishAI.dll").write_bytes(b"stock")
+            (eng_dir / "AIInfo.lua").write_text("", encoding="utf-8")
+            (data / "engine" / eng / "spring-headless.exe").write_bytes(b"exe")
+
+        project = self.projects / "ExampleAI"
+        cpp_workspace.enable(project)
+        save_settings(self.settings, Settings(str(bar_root), new_engine))
+
+        def fake_build(runtime, output, log, **_kwargs):
+            dll = bytearray(512)
+            dll[:2] = b"MZ"
+            struct.pack_into("<I", dll, 0x3c, 0x80)
+            dll[0x80:0x84] = b"PE\0\0"
+            struct.pack_into("<HHIIIHH", dll, 0x84, 0x8664, 1, 0, 0, 0, 0xf0, 0x2022)
+            struct.pack_into("<H", dll, 0x98, 0x20b)
+            output.write_bytes(dll)
+            log.write_text(f"Built for {runtime.engine}", encoding="utf-8")
+            target = native_build.resolve_engine(runtime.engine)
+            return {
+                "recipe": runtime.recipe, "engine": target.engine, "engine_revision": target.revision,
+                "compiler_image": "fixture", "build_type": "Release",
+                "source_sha256": runtime.source_sha256, "dll_sha256": hashlib.sha256(dll).hexdigest(),
+            }
+
+        prereqs = {
+            "ready": True, "engine": native_build.ENGINE,
+            "supported_engines": list(native_build.supported_engines()),
+        }
+        with (patch("app.studio_server.native_build.prerequisites", return_value=prereqs),
+              patch("app.studio_runtime.native_build.build", side_effect=fake_build)):
+            # Default build follows settings.json (recoil_2026.11.06)
+            status, body = self._request("/api/cpp", method="POST", body={"project": "ExampleAI", "action": "build"})
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body["build"]["engine"], new_engine)
+            self.server.runtime_builds.worker.join(10)
+            self.assertEqual(native_runtime.attached(project).engine, new_engine)
+
+            # Unsupported engine returns 400
+            bad_status, bad_body = self._request("/api/cpp", method="POST", body={
+                "project": "ExampleAI", "action": "build", "engine": "recoil_9999.01.01",
+            })
+            self.assertEqual(bad_status, 400)
+            self.assertIn("Unsupported Recoil engine", bad_body["error"])
+
+            # Explicit older engine builds for recoil_2026.09.03
+            status, body = self._request("/api/cpp", method="POST", body={
+                "project": "ExampleAI", "action": "build", "engine": "recoil_2026.09.03",
+            })
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body["build"]["engine"], "recoil_2026.09.03")
+            self.server.runtime_builds.worker.join(10)
+            self.assertEqual(native_runtime.attached(project).engine, "recoil_2026.09.03")
+
+        # Install status exposes mismatch metadata while settings.json targets recoil_2026.11.06
+        status, info = self._request("/api/install-status?project=ExampleAI")
+        self.assertEqual(status, 200)
+        self.assertEqual(info["status"], "incompatible_engine")
+        self.assertEqual(info["selected_engine"], new_engine)
+        self.assertEqual(info["runtime_engine"], "recoil_2026.09.03")
+        self.assertTrue(info["runtime_engine_installed"])
+        self.assertTrue(info["can_rebuild"])
+        self.assertEqual(info["rebuild_language"], "cpp")
+        self.assertIn(new_engine, info["supported_build_engines"])
+
     def test_pin_unpin_managed_metadata_and_remove_old_version(self):
         from app import native_runtime
         from app.settings import save_content_cache

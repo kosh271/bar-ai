@@ -452,6 +452,7 @@ class StudioMcpTests(unittest.IsolatedAsyncioTestCase):
         })
         await mcp.call_tool("generate_ai_dll", {"project": "Zathras"})
         await mcp.call_tool("generate_ai_dll", {"project": "Zathras", "fast": True})
+        await mcp.call_tool("generate_ai_dll", {"project": "Zathras", "engine": "recoil_2026.11.06"})
 
         match_path, match_payload = requests[0]
         self.assertEqual(match_path, "/api/match/start")
@@ -462,7 +463,12 @@ class StudioMcpTests(unittest.IsolatedAsyncioTestCase):
         build_default_path, build_default_payload = requests[1]
         self.assertEqual(build_default_path, "/api/cpp/selected")
         self.assertNotIn("fast", build_default_payload)
+        self.assertNotIn("engine", build_default_payload)
 
         build_fast_path, build_fast_payload = requests[2]
         self.assertEqual(build_fast_path, "/api/cpp/selected")
         self.assertTrue(build_fast_payload["fast"])
+
+        build_engine_path, build_engine_payload = requests[3]
+        self.assertEqual(build_engine_path, "/api/cpp/selected")
+        self.assertEqual(build_engine_payload["engine"], "recoil_2026.11.06")

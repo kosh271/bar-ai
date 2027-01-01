@@ -176,8 +176,8 @@ function installBadgeInfo() {
     if (statusName === "up_to_date") return {hidden: false, text: "Installed · Up to date", cls: "install-badge ok"};
     if (statusName === "out_of_date") return {hidden: false, text: "Out of date · Saved changes not installed", cls: "install-badge warn"};
     if (statusName === "modified_externally") return {hidden: false, text: "Modified externally", cls: "install-badge error"};
-    if (statusName === "build_required") return {hidden: false, text: "Native DLL needs a build", cls: "install-badge warn"};
-    if (statusName === "incompatible_engine") return {hidden: false, text: "Native DLL targets another engine", cls: "install-badge warn"};
+    if (statusName === "build_required") return {hidden: false, text: "Native DLL needs a build", cls: "install-badge warn", action: "runtime"};
+    if (statusName === "incompatible_engine") return {hidden: false, text: "Native DLL targets another engine", cls: "install-badge warn", action: "runtime"};
     if (statusName === "not_installed") return {hidden: false, text: "Not installed", cls: "install-badge neutral"};
     if (statusName === "not_configured") return {hidden: false, text: "Not configured", cls: "install-badge neutral"};
     return {hidden: true, text: "", cls: "install-badge"};
@@ -189,10 +189,21 @@ function status() {
     if (badge) {
         const info = installBadgeInfo();
         badge.hidden = info.hidden;
-        badge.className = info.cls;
+        badge.className = info.cls + (info.action ? " is-actionable" : "");
         badge.textContent = info.text;
-        badge.title = state.installStatus?.pending_profiles?.find(item => item.key === state.profile)?.message ||
+        const baseTitle = state.installStatus?.pending_profiles?.find(item => item.key === state.profile)?.message ||
             state.installStatus?.message || "";
+        if (info.action === "runtime") {
+            badge.dataset.action = "runtime";
+            badge.setAttribute("role", "button");
+            badge.tabIndex = 0;
+            badge.title = baseTitle ? `${baseTitle} — click to open AI runtime` : "Click to open AI runtime";
+        } else {
+            delete badge.dataset.action;
+            badge.removeAttribute("role");
+            badge.removeAttribute("tabindex");
+            badge.title = baseTitle;
+        }
     }
     $("save").disabled = !count || state.saving;
     window.StudioDefenseTemplates?.refreshSaveStatus();
@@ -5443,6 +5454,16 @@ function nativeRuntimePanel(project) {
     const cppKeys = {project};
     const cppUrl = `/api/cpp?${query}`;
     const setup = element("div", "native-runtime-setup");
+    let chosenBuildEngine = "";
+    const buildEngineSelect = element("select");
+    describeControl(buildEngineSelect, "Choose which Recoil engine version Studio builds the native DLL against. Match your selected BAR engine to install it.");
+    const buildEngineField = element("label", "field", "Build target engine");
+    buildEngineField.append(buildEngineSelect);
+    buildEngineField.hidden = true;
+    buildEngineSelect.addEventListener("change", () => {
+        chosenBuildEngine = buildEngineSelect.value;
+        renderRequirements();
+    });
     const cpp = button("Enable C++", () => {
         const enabling = !cppStatus.enabled;
         return run(async () => {
@@ -5453,7 +5474,12 @@ function nativeRuntimePanel(project) {
             if (restart && !confirm(`Cancel the current compilation and restart it using the current ${sourceLabel} source files?`)) {
                 return null;
             }
-            return api("/api/cpp", {...cppKeys, action: "build", ...(restart ? {restart} : {})});
+            const payload = {...cppKeys, action: "build", ...(restart ? {restart} : {})};
+            if (hasSupportedBuildEngines()) {
+                const targetEngine = preferredBuildEngine();
+                if (targetEngine) payload.engine = targetEngine;
+            }
+            return api("/api/cpp", payload);
         }, false, enabling ? "Enabling C++…" : "Starting DLL build…", !enabling);
     }, "button primary native-runtime-build-btn");
     cpp.disabled = true;
@@ -5471,8 +5497,13 @@ function nativeRuntimePanel(project) {
         const binary = dll.files[0], archive = source.files[0], target = engine.value.trim();
         if (!target || (!binary && !archive)) throw Error("Enter the target engine and choose a DLL or source ZIP.");
         if (ownsAttachment && !confirm("Replace this runtime’s saved DLL and source ZIP?")) return null;
+        const knownEngines = supportedBuildEngines();
+        const recipeEngines = knownEngines.length ? knownEngines : ["recoil_2026.09.03"];
+        const recipe = archive && recipeEngines.includes(target)
+            ? (cppStatus?.language === "rust" ? "rust-windows-x64" : "recoil-windows-x64")
+            : "";
         const header = {
-            engine: target, recipe: archive && target === "recoil_2026.09.03" ? "recoil-windows-x64" : "",
+            engine: target, recipe,
             source_url: repo.value.trim(), source_revision: commit.value.trim(),
             dll_bytes: binary?.size || 0, source_bytes: archive?.size || 0
         };
@@ -5484,7 +5515,7 @@ function nativeRuntimePanel(project) {
     }, true, "Saving runtime attachment…"), "button primary");
     attachment.append(element("summary", "", "Attach or replace runtime"), engineLabel, dllLabel, sourceLabel,
         repoLabel, commitLabel, attach);
-    body.append(cpp, statusCard, log, setup, info, controls, attachment);
+    body.append(buildEngineField, cpp, statusCard, log, setup, info, controls, attachment);
     panel.append(head, body);
     let busy = false, refreshTimer, elapsedTimer, previousJob = "", completedJob = "", announcedBuildId = "";
     let ownsAttachment = false;
@@ -5765,6 +5796,38 @@ function nativeRuntimePanel(project) {
             updateLegacyBuild();
         }
     }
+    function supportedBuildEngines() {
+        if (Array.isArray(requirements?.supported_engines) && requirements.supported_engines.length) {
+            return requirements.supported_engines;
+        }
+        return [];
+    }
+    function hasSupportedBuildEngines() {
+        return supportedBuildEngines().length > 0;
+    }
+    function preferredBuildEngine() {
+        const supported = supportedBuildEngines();
+        if (!supported.length) return requirements?.engine || "";
+        if (chosenBuildEngine && supported.includes(chosenBuildEngine)) return chosenBuildEngine;
+        if (state.settings?.engine && supported.includes(state.settings.engine)) return state.settings.engine;
+        const runtimeEngine = runtimeStatus?.runtime?.engine;
+        if (runtimeEngine && supported.includes(runtimeEngine)) return runtimeEngine;
+        if (requirements?.engine && supported.includes(requirements.engine)) return requirements.engine;
+        return supported[0];
+    }
+    function syncBuildEngineSelect() {
+        const supported = supportedBuildEngines();
+        const show = Boolean(cppStatus?.enabled && supported.length);
+        buildEngineField.hidden = !show;
+        buildEngineSelect.disabled = busy || !show;
+        if (!show) return;
+        const selected = preferredBuildEngine();
+        const options = supported.map(value => {
+            const note = value === state.settings?.engine ? " (selected BAR engine)" : "";
+            return [value, `${value}${note}`];
+        });
+        selectOptions(buildEngineSelect, options, selected);
+    }
     function updateCppButton() {
         const running = activeBuild()?.state === "running";
         cpp.textContent = cppStatus?.enabled ? "Generate DLL" : "Enable C++";
@@ -5776,25 +5839,35 @@ function nativeRuntimePanel(project) {
             (!cppStatus.valid || !requirements?.ready || cppStatus.busy || cppStatus.build?.restarting));
     }
     function renderRequirements() {
+        syncBuildEngineSelect();
         updateCppButton();
         const isRust = cppStatus?.language === "rust";
         const directory = cppStatus?.directory || "cpp";
+        const supported = supportedBuildEngines();
+        const selectedEngine = state.settings?.engine;
+        const runtime = runtimeStatus?.runtime;
         setup.replaceChildren();
         setup.append(element("p", "", isRust ? "Rust sources for this AI" : "C++ sources for this AI"));
         if (cppStatus?.enabled) {
             setup.append(element("p", "path", `projects/${project}/${directory}`),
                 element("p", "muted", "A successful build replaces the DLL used by all profiles of this AI."));
         }
+        if (runtime?.dll_sha256 && selectedEngine && runtime.engine !== selectedEngine) {
+            const mismatchText = supported.includes(selectedEngine)
+                ? `The current DLL targets ${runtime.engine}, but your BAR installation uses ${selectedEngine}. Build target engine is set to ${preferredBuildEngine()} — click Generate DLL to rebuild for ${selectedEngine}.`
+                : `The current DLL targets ${runtime.engine}, but your BAR installation uses ${selectedEngine}, which is not a built-in build target. Use AI install / remove to switch engines, or attach a matching DLL under Attach or replace runtime.`;
+            setup.append(element("p", "notice warning", mismatchText));
+        }
         if (cppStatus?.dll_stale) {
             setup.append(element("p", "notice warning",
                 `The built DLL is out of sync with the current ${isRust ? "Rust" : "C++"} sources. Generate the DLL again to apply these files.`));
         }
         if (cppStatus?.error) setup.append(element("p", "", cppStatus.error));
-        if (requirements?.engine) {
-            const selectedEngine = state.settings?.engine;
-            const detail = selectedEngine && selectedEngine !== requirements.engine
-                ? `The DLL will target ${requirements.engine}. Your BAR installation selection uses ${selectedEngine}.`
-                : `DLL target ${requirements.engine}`;
+        const targetEngine = preferredBuildEngine() || requirements?.engine;
+        if (targetEngine) {
+            const detail = selectedEngine && selectedEngine !== targetEngine
+                ? `The DLL will target ${targetEngine}. Your BAR installation selection uses ${selectedEngine}.`
+                : `DLL target ${targetEngine}`;
             setup.append(element("p", "", detail));
         }
         if (prerequisiteError) setup.append(element("p", "", prerequisiteError));
@@ -6543,6 +6616,63 @@ function manageAIs(target) {
             ? `Target engine: ${selectedEngine.engine} · ${selectedEngine.bar_root}`
             : "Save an installation selection above to enable these actions."),
         notice("Install deploys the selected project's saved files. Remove only affects an installation previously managed by this editor. Close BAR before either action."));
+    const deploymentStatus = element("p", "deployment-status");
+    deploymentStatus.hidden = true;
+    deploymentStatus.setAttribute("role", "status");
+    deploymentStatus.setAttribute("aria-live", "polite");
+    const installInfo = state.installStatus;
+    const mismatchPending = installInfo?.pending_profiles?.find(item => item.status === "incompatible_engine");
+    const hasEngineMismatch = Boolean(
+        project && selectedEngine && (installInfo?.status === "incompatible_engine" || mismatchPending)
+    );
+    if (hasEngineMismatch) {
+        const mismatchBanner = element("div", "notice warning legacy-native-banner");
+        const mismatchCopy = element("div", "legacy-native-banner-copy");
+        mismatchCopy.append(
+            element("strong", "", "Native DLL targets another engine. "),
+            document.createTextNode(mismatchPending?.message || installInfo.message || "")
+        );
+        const mismatchActions = element("div", "row");
+        if (installInfo.can_rebuild && selectedEngine.engine) {
+            mismatchActions.append(button(`Rebuild DLL for ${selectedEngine.engine}`, async event => {
+                const control = event.currentTarget;
+                control.disabled = true;
+                deploymentStatus.hidden = false;
+                deploymentStatus.className = "deployment-status";
+                deploymentStatus.textContent = `Starting ${selectedEngine.engine} DLL build for ${project.name}...`;
+                try {
+                    await api("/api/cpp", {project: project.key, action: "build", engine: selectedEngine.engine});
+                    navigate("runtime");
+                } catch (error) {
+                    deploymentStatus.className = "deployment-status error";
+                    deploymentStatus.textContent = errorText(error);
+                    control.disabled = false;
+                }
+            }, "button primary"));
+        }
+        mismatchActions.append(button("Open AI runtime", () => navigate("runtime")));
+        if (installInfo.runtime_engine && installInfo.runtime_engine_installed && installInfo.runtime_engine !== selectedEngine.engine) {
+            mismatchActions.append(button(`Switch BAR engine to ${installInfo.runtime_engine}`, async event => {
+                const control = event.currentTarget;
+                control.disabled = true;
+                try {
+                    const saved = await api("/api/settings", {bar_root: selectedEngine.bar_root, engine: installInfo.runtime_engine});
+                    setSettings(saved);
+                    await loadIconStatus();
+                    await loadCachedMatchContent();
+                    await loadInstallStatus();
+                    render();
+                } catch (error) {
+                    deploymentStatus.hidden = false;
+                    deploymentStatus.className = "deployment-status error";
+                    deploymentStatus.textContent = errorText(error);
+                    control.disabled = false;
+                }
+            }));
+        }
+        mismatchBanner.append(mismatchCopy, mismatchActions);
+        actions.append(mismatchBanner);
+    }
     const installButton = button("Install / update selected AI", () => manageSelectedAI(
         false, deploymentStatus, installButton, removeButton, managed?.load
     ), "button primary");
@@ -6553,10 +6683,6 @@ function manageAIs(target) {
     removeButton.disabled = !ready;
     const controls = element("div", "row");
     controls.append(installButton, removeButton);
-    const deploymentStatus = element("p", "deployment-status");
-    deploymentStatus.hidden = true;
-    deploymentStatus.setAttribute("role", "status");
-    deploymentStatus.setAttribute("aria-live", "polite");
     actions.append(controls, deploymentStatus);
     if (state.projectIssues.length) target.append(projectInventoryIssues());
     target.append(setup, actions);
@@ -7156,6 +7282,17 @@ $("profile").addEventListener("change", async event => {
     catch (error) { message(errorText(error), true); }
     finally { state.saving = false; status(); }
 });
+if ($("install-status")) {
+    $("install-status").addEventListener("click", () => {
+        if ($("install-status").dataset.action === "runtime") navigate("runtime");
+    });
+    $("install-status").addEventListener("keydown", event => {
+        if ((event.key === "Enter" || event.key === " ") && $("install-status").dataset.action === "runtime") {
+            event.preventDefault();
+            navigate("runtime");
+        }
+    });
+}
 document.querySelectorAll("#navigation button[data-page]").forEach(b => b.addEventListener("click", () => navigate(b.dataset.page)));
 window.addEventListener("beforeunload", event => { if (dirty().length) { event.preventDefault(); event.returnValue = ""; } });
 clientId = crypto.randomUUID();

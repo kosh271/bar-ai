@@ -1353,6 +1353,12 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             raise game_sources.GameSourceError("Selected game source is no longer available.")
         return matches[0]
 
+    def _default_build_engine(self) -> str:
+        configured = load_settings(self.server.settings_path)
+        if configured is not None and configured.engine in native_build.SUPPORTED_ENGINES:
+            return configured.engine
+        return native_build.ENGINE
+
     def _create_project(self, payload: dict[str, Any]) -> dict[str, str]:
         template = self._string(payload["template"], "template") if "template" in payload else "bar"
         if template in ("scratch", "rust"):
@@ -1360,10 +1366,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 raise ValueError("Invalid fields for the from-scratch AI template.")
             self._require_fields(payload, ("name",))
             name = self._string(payload["name"], "name")
+            target_engine = self._default_build_engine()
             created = (
-                projects.create_rust_project(self.server.projects_root, name)
+                projects.create_rust_project(self.server.projects_root, name, engine=target_engine)
                 if template == "rust"
-                else projects.create_scratch_project(self.server.projects_root, name)
+                else projects.create_scratch_project(self.server.projects_root, name, engine=target_engine)
             )
             default_profile = "default"
         elif template == "bar":
@@ -1664,13 +1671,14 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         action = payload["action"]
         if action == "enable" and payload.keys() == fields:
             cpp_workspace.enable(project)
-        elif action == "build" and fields <= payload.keys() <= fields | {"restart", "fast"}:
+        elif action == "build" and fields <= payload.keys() <= fields | {"restart", "fast", "engine"}:
             restart = self._string(payload["restart"], "restart") if "restart" in payload else ""
             fast = payload.get("fast", False)
             if type(fast) is not bool:
                 raise ValueError("fast must be a boolean.")
+            target_engine = self._string(payload["engine"], "engine") if "engine" in payload else self._default_build_engine()
             self.server.runtime_builds.start_cpp(project, self.server.begin_request, self.server.end_request,
-                                                 restart=restart, fast=fast)
+                                                 restart=restart, fast=fast, engine=target_engine)
         elif selected and action == "save" and payload.keys() == fields | {"path", "sha256", "text"}:
             relative = self._string(payload["path"], "path")
             revision = self._string(payload["sha256"], "sha256")
@@ -1984,7 +1992,23 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     "target": None,
                     "message": f"Configured engine {configured.engine!r} is not installed.",
                 }
-            return installation.inspect_status(project_dir, found.data, configured.engine)
+            result = installation.inspect_status(project_dir, found.data, configured.engine)
+            try:
+                attached = native_runtime.attached(project_dir)
+            except (OSError, projects.ProjectError):
+                attached = None
+            has_cpp = cpp_workspace.enabled(project_dir)
+            has_rust = rust_workspace.enabled(project_dir)
+            rebuild_language = "rust" if has_rust and not has_cpp else ("cpp" if has_cpp and not has_rust else None)
+            result.update(
+                selected_engine=configured.engine,
+                runtime_engine=attached.engine if attached is not None else None,
+                runtime_engine_installed=bool(attached is not None and attached.engine in found.engines),
+                supported_build_engines=list(native_build.supported_engines()),
+                can_rebuild=bool(rebuild_language and configured.engine in native_build.SUPPORTED_ENGINES),
+                rebuild_language=rebuild_language,
+            )
+            return result
         except discovery.DiscoveryError as error:
             return {
                 "installed": False,

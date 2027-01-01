@@ -35,9 +35,12 @@ after(async () => { await browser?.close(); });
 
 async function workshop(t, options = {}) {
     const errors = [], requests = [];
+    const settings = options.settings ?? {bar_root: "Fixture BAR", engine: "Fixture Engine"};
     const fixture = {
         snapshot: {state: "idle"},
+        settings,
         preferences: options.preferences,
+        installStatus: options.installStatus ?? null,
         project: options.newProject ? [] : (options.projects ?? [{
             key: "fixture", name: "Fixture Project", history_error: "Fixture history unavailable",
             default_profile: "hard", profiles: options.profiles ?? [{key: "hard", name: "Hard"}]
@@ -47,7 +50,8 @@ async function workshop(t, options = {}) {
             ready: true, engine: "recoil_2026.09.03",
             install_url: "https://docs.docker.com/desktop/setup/install/windows-install/",
             install_command: "winget install --id Docker.DockerDesktop --exact", message: "Start Docker."
-        }},
+        }, ...options.cpp},
+        runtime: options.runtime ?? null,
     };
     const records = [{kind: "match", state: "completed", run_dir: "match-fixture", map: "Fixture Map",
         outcome: "timeout", players: [], start_options: startOptions}];
@@ -68,9 +72,14 @@ async function workshop(t, options = {}) {
         };
         if (pathname === "/api/state") return json({projects: fixture.project,
             project_issues: [{project: "broken-project", message: "Fixture project metadata failed."}],
-            settings: options.newProject ? null : settings, default_bar_root: settings.bar_root,
+            settings: options.newProject ? null : fixture.settings, default_bar_root: fixture.settings.bar_root,
             preferences: fixture.preferences,
             game_capacity: {processor_cores: 8, parallel_games: 1}});
+        if (pathname === "/api/install-status") return json(fixture.installStatus ?? {});
+        if (pathname === "/api/settings") {
+            fixture.settings = {bar_root: data.bar_root, engine: data.engine};
+            return json(fixture.settings);
+        }
         if (pathname === "/api/preferences") {
             fixture.preferences = {...fixture.preferences, ...data};
             return json({ok: true});
@@ -632,6 +641,72 @@ test("AI C++ enables before Docker is ready and persists across profile switchin
         {project: "fixture", action: "build", restart: "build-cpp"}
     ]);
     assert.equal(fixture.preferences.workspace.profile, "hard");
+});
+
+test("multi-engine controls rebuild mismatched DLL for recoil_2026.11.06 from manage and runtime views", async t => {
+    const {fixture, page, requests} = await workshop(t, {
+        settings: {bar_root: "Fixture BAR", engine: "recoil_2026.11.06"},
+        cpp: {
+            enabled: true,
+            build: null,
+            prerequisites: {
+                ready: true,
+                engine: "recoil_2026.09.03",
+                supported_engines: ["recoil_2026.09.03", "recoil_2026.11.06"],
+                install_url: "https://www.rust-lang.org/tools/install",
+                install_command: "",
+                message: "Rust ready."
+            }
+        },
+        runtime: {
+            scope: "project",
+            runtime: {
+                engine: "recoil_2026.09.03",
+                recipe: "rust-windows-x64",
+                dll_sha256: "abc123",
+                source_sha256: "def456",
+            },
+            build: null
+        },
+        installStatus: {
+            installed: false,
+            managed: false,
+            status: "incompatible_engine",
+            target: null,
+            message: "This native runtime targets recoil_2026.09.03, but recoil_2026.11.06 is selected.",
+            selected_engine: "recoil_2026.11.06",
+            runtime_engine: "recoil_2026.09.03",
+            runtime_engine_installed: true,
+            supported_build_engines: ["recoil_2026.09.03", "recoil_2026.11.06"],
+            can_rebuild: true,
+            rebuild_language: "rust"
+        }
+    });
+
+    await nav(page, "AI runtime").click();
+    const runtime = page.locator(".native-runtime");
+    const select = runtime.getByLabel("Build target engine");
+    await select.waitFor();
+    assert.equal(await select.inputValue(), "recoil_2026.11.06");
+    await runtime.getByText(/The current DLL targets recoil_2026\.09\.03, but your BAR installation uses recoil_2026\.11\.06/).waitFor();
+    await select.selectOption("recoil_2026.09.03");
+    await runtime.getByText("The DLL will target recoil_2026.09.03. Your BAR installation selection uses recoil_2026.11.06.", {exact: true}).waitFor();
+    await select.selectOption("recoil_2026.11.06");
+    await runtime.getByRole("button", {name: "Generate DLL", exact: true}).click();
+    await runtime.getByText("Building", {exact: true}).waitFor();
+
+    await nav(page, "AI install / remove").click();
+    await page.getByText("Native DLL targets another engine.", {exact: false}).waitFor();
+    await page.getByRole("button", {name: "Switch BAR engine to recoil_2026.09.03", exact: true}).waitFor();
+    fixture.cpp.build = null;
+    await page.getByRole("button", {name: "Rebuild DLL for recoil_2026.11.06", exact: true}).click();
+    await runtime.getByText("Building", {exact: true}).waitFor();
+
+    const builds = requests.filter(r => r.pathname === "/api/cpp" && r.data?.action === "build").map(r => r.data);
+    assert.deepEqual(builds, [
+        {project: "fixture", action: "build", engine: "recoil_2026.11.06"},
+        {project: "fixture", action: "build", engine: "recoil_2026.11.06"}
+    ]);
 });
 
 test("Studio publishes a profile selection after loading it and keeps the prior selection on failure", async t => {

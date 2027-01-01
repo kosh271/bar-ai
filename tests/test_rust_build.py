@@ -406,6 +406,46 @@ class RustBuildTest(unittest.TestCase):
         self.assertIn("profile.release.opt-level=2", args)
         self.assertEqual(receipt["build_type"], "ReleaseFast")
 
+    def test_build_supports_recoil_2026_11_06_target(self):
+        def probe_msvc(args, **_kwargs):
+            if args == ["rustc", "-vV"]:
+                return subprocess.CompletedProcess(args, 0, "rustc 1.93.1\nhost: x86_64-pc-windows-msvc\n", "")
+            return subprocess.CompletedProcess(args, 0, "cargo 1.93.1\n", "")
+
+        with (
+            patch("app.rust_build.shutil.which", return_value="C:/cargo.exe"),
+            patch("app.rust_build._probe", side_effect=probe_msvc),
+            patch("app.rust_build._msvc_linker_ready", return_value=True),
+        ):
+            prereqs = rust_build.prerequisites()
+        self.assertIn("recoil_2026.09.03", prereqs["supported_engines"])
+        self.assertIn("recoil_2026.11.06", prereqs["supported_engines"])
+
+        dll_bytes = b"rust 2026.11.06 dll"
+
+        def run(_args, _log, _stop, _deadline, *, capture=None, capture_limit=0, env=None, cwd=None):
+            target_dir = Path(env["CARGO_TARGET_DIR"])
+            built = target_dir / "release" / "skirmish_ai.dll"
+            built.parent.mkdir(parents=True, exist_ok=True)
+            built.write_bytes(dll_bytes)
+            capture.write_text(json.dumps({
+                "reason": "compiler-artifact",
+                "target": {"crate_types": ["cdylib"]},
+                "filenames": [str(built)],
+            }) + "\n", encoding="utf-8")
+            return 0
+
+        runtime_new = SimpleNamespace(**{**vars(self.runtime), "engine": "recoil_2026.11.06"})
+        with (
+            patch("app.rust_build.prerequisites", return_value=prereqs),
+            patch("app.native_build._run", side_effect=run),
+            patch("app.native_runtime.validate_dll"),
+        ):
+            receipt = rust_build.build(runtime_new, self.dll, self.log, stop=self.stop)
+
+        self.assertEqual(receipt["engine"], "recoil_2026.11.06")
+        self.assertEqual(receipt["engine_revision"], native_build.resolve_engine("recoil_2026.11.06").revision)
+
 
 if __name__ == "__main__":
     unittest.main()

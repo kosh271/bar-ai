@@ -76,11 +76,7 @@ def _build_cpp(
     build_root: Path,
     log_path: Path,
 ) -> native_runtime.Runtime:
-    if engine != native_build.ENGINE:
-        raise projects.ProjectError(
-            f"The managed Recoil C++ build recipe targets {native_build.ENGINE}, "
-            f"but engine {engine!r} was requested."
-        )
+    target = native_build.resolve_engine(engine)
     build_root.mkdir(parents=True, exist_ok=True)
     if projects._is_link(build_root):
         raise projects.ProjectError(f"Native build storage cannot be a link: {build_root}")
@@ -98,7 +94,7 @@ def _build_cpp(
 
         source_runtime = native_runtime.create_bundle(
             scratch / "runtime",
-            engine=native_build.ENGINE,
+            engine=target.engine,
             recipe=native_build.RECIPE,
             source=archive,
             source_url=source_url,

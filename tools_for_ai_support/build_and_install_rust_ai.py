@@ -33,8 +33,10 @@ def _build_rust(
     build_root: Path,
     log_path: Path,
     *,
+    engine: str,
     fast: bool = False,
 ) -> tuple[native_runtime.Runtime, float]:
+    target = native_build.resolve_engine(engine)
     build_root.mkdir(parents=True, exist_ok=True)
     if projects._is_link(build_root):
         raise projects.ProjectError(f"Native build storage cannot be a link: {build_root}")
@@ -50,7 +52,7 @@ def _build_rust(
 
         source_runtime = native_runtime.create_bundle(
             scratch / "runtime",
-            engine=rust_build.ENGINE,
+            engine=target.engine,
             recipe=rust_build.RECIPE,
             source=archive,
             source_url=source_url,
@@ -142,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
     build_root = REPO_ROOT / "data" / "native-builds"
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     log_path = build_root / f"cli-{project.name}-rust-{timestamp}.log"
-    runtime, elapsed = _build_rust(project, build_root, log_path, fast=args.fast)
+    runtime, elapsed = _build_rust(project, build_root, log_path, engine=engine, fast=args.fast)
     _prune_build_logs(build_root, project.name, args.keep_logs)
 
     def confirm(msg: str) -> bool:
